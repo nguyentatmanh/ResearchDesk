@@ -1,0 +1,105 @@
+﻿<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ResearchDesk Terminal — System &amp; Agent Log</title>
+  <link rel="icon" type="image/svg+xml" href="../assets/icons/medicine-icon-svgrepo-com.svg" />
+  <link rel="stylesheet" href="log.css" />
+</head>
+<body>
+  <div class="term-shell">
+    <!-- Top Terminal Status Bar -->
+    <header class="term-header">
+      <div class="term-brand">
+        <span class="term-dots" aria-hidden="true">
+          <i class="dot red"></i>
+          <i class="dot yellow"></i>
+          <i class="dot green"></i>
+        </span>
+        <span class="term-title">researchdesk@localhost:~/web/log$</span>
+        <span class="sse-pill connecting" id="sseStatusPill">CONNECTING</span>
+      </div>
+
+      <div class="term-metrics">
+        <span class="metric-chip">MODE: <strong id="sysMode">—</strong></span>
+        <span class="metric-chip">KAGGLE: <strong id="sysKaggle">—</strong></span>
+        <span class="metric-chip err">ERR: <strong id="errCount">0</strong></span>
+        <span class="metric-chip warn">WARN: <strong id="warnCount">0</strong></span>
+        <span class="metric-chip">LINES: <strong id="lineCount">0</strong></span>
+      </div>
+
+      <div class="term-actions">
+        <button class="t-btn accent" id="copyAiCtxBtn" title="Copy JSON/Markdown snapshot cho AI chẩn đoán lỗi">
+          Copy AI Debug Context
+        </button>
+        <a class="t-btn" href="/" title="Quay lại giao diện chính">← Workspace</a>
+      </div>
+    </header>
+
+    <!-- Filter & Command Bar -->
+    <div class="term-toolbar">
+      <div class="filter-group" id="levelFilterGroup">
+        <button class="f-btn active" data-level="ALL">ALL</button>
+        <button class="f-btn" data-level="INFO">INFO</button>
+        <button class="f-btn warn" data-level="WARNING">WARN</button>
+        <button class="f-btn err" data-level="ERROR">ERROR</button>
+      </div>
+
+      <select id="componentFilter" class="t-select" title="Lọc theo thành phần / Agent">
+        <option value="ALL">Component: ALL</option>
+        <option value="API">API</option>
+        <option value="SUPERVISOR">SUPERVISOR</option>
+        <option value="RETRIEVAL">RETRIEVAL</option>
+        <option value="READER">READER</option>
+        <option value="SUMMARIZER">SUMMARIZER</option>
+        <option value="CRITIC">CRITIC</option>
+        <option value="WRITER">WRITER</option>
+        <option value="KAGGLE">KAGGLE</option>
+        <option value="CORE">CORE</option>
+        <option value="UVICORN">UVICORN</option>
+      </select>
+
+      <input
+        type="text"
+        id="searchInput"
+        class="t-input"
+        placeholder="grep keyword hoặc run_id (vd: run_2065205e65)..."
+        autocomplete="off"
+      />
+
+      <div class="toolbar-right">
+        <button class="t-btn" id="pauseBtn">Pause</button>
+        <button class="t-btn active" id="autoScrollBtn">Auto-scroll: ON</button>
+        <button class="t-btn danger" id="clearLogsBtn">Clear</button>
+      </div>
+    </div>
+
+    <!-- Split Main Area: Terminal Stream + Right Live Diagnostics -->
+    <div class="term-body">
+      <main class="term-stream" id="logStream" aria-live="polite"></main>
+
+      <aside class="term-sidebar">
+        <section class="diag-section">
+          <div class="diag-title">
+            <span>ACTIVE &amp; RECENT RUNS</span>
+            <button class="mini-btn" id="refreshSnapBtn" title="Làm mới snapshot">↻</button>
+          </div>
+          <div id="runsPanel" class="diag-list">
+            <div class="diag-empty">Đang tải trạng thái runs...</div>
+          </div>
+        </section>
+
+        <section class="diag-section">
+          <div class="diag-title">
+            <span>SYSTEM SNAPSHOT</span>
+          </div>
+          <pre id="sysSnapshotBox" class="diag-pre">Đang kết nối...</pre>
+        </section>
+      </aside>
+    </div>
+  </div>
+
+  <script src="log.js"></script>
+</body>
+</html>
