@@ -1,0 +1,54 @@
+{
+  "artifact_type": "regression_baseline",
+  "title": "Live 25-Query Regression Baseline (Wave 16.5 + Zero-Shot Blind Test)",
+  "claim_boundary": "This artifact documents a 25-query empirical regression baseline on fixed documents and commit SHA; it is NOT an absolute guarantee of zero hallucination on arbitrary unseen queries or corpora.",
+  "evaluated_commit_sha": "1819c5c004f4d38383ea7860c826049eeef7955a",
+  "evaluated_branch": "tatmanh",
+  "evaluated_date": "2026-12-01",
+  "runtime_profile": {
+    "mode": "hybrid",
+    "worker_backend": "Kaggle Dual T4 (Qwen3-32B-AWQ + BGE-M3 + MiniLM Reranker)",
+    "local_engine": "PyMuPDF + SQLite FTS5 + BM25 + Hard Citation Audit"
+  },
+  "pass_criteria": [
+    "All emitted numeric metrics, tables, and formulas match source PDF verbatim within tolerance",
+    "All inline citations resolve to audited SourceUnit page/bbox anchors in Citation Audit",
+    "Out-of-document trap queries abstain cleanly without fabricating numbers or external claims",
+    "Multi-document queries cover every required attached PDF without cross-document attribution swaps"
+  ],
+  "suites": [
+    {
+      "name": "Wave 16.5 Live Verification Suite",
+      "query_count": 15,
+      "passed": 15,
+      "observed_hallucinations": 0,
+      "categories": [
+        "LaTeX formula extraction and variable definitions",
+        "Multi-column academic tables and exact numeric formatting",
+        "Inline citation linking and bounding-box highlight alignment",
+        "Unanswerable abstention guardrails"
+      ]
+    },
+    {
+      "name": "Zero-Shot Blind Test (6 Unseen Domains)",
+      "query_count": 10,
+      "passed": 10,
+      "observed_hallucinations": 0,
+      "domains": [
+        "Adam Optimizer Math Paper (arXiv:1412.6980)",
+        "BioBERT Oxford Biomedical Table Benchmark",
+        "IEEE Technical Survey",
+        "ML4H 2025 Clinical Oncology Paper",
+        "DeepMind GraphCast (102-page, 40MB atmospheric modeling paper)",
+        "Oct 2026 Brazil Econometrics Working Paper"
+      ]
+    }
+  ],
+  "aggregate": {
+    "total_queries": 25,
+    "passed_queries": 25,
+    "pass_rate": 1.0,
+    "observed_hallucination_count": 0,
+    "observed_hallucination_rate": 0.0
+  }
+}

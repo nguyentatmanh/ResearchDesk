@@ -1,0 +1,4071 @@
+{
+  "manifest": {
+    "schema_version": 2,
+    "evaluation_mode": "live_real_llm",
+    "uses_oracle_gold": false,
+    "timestamp_utc": "2026-12-05T10:00:32+00:00",
+    "git": {
+      "commit_sha": "862084276ec9223881c4a21776ee124e742aa783",
+      "branch": "animotion-agent"
+    },
+    "dataset_name": "blind_holdout_real_pdf_v2",
+    "dataset_version": "v2",
+    "dataset_cases_sha256": "91586baa0ce8aca2490f098a9ae5a7b1decd15b410cd0cd59f362c67ca5d2dcc",
+    "document_count": 11,
+    "total_dataset_cases": 30,
+    "evaluated_case_count": 12,
+    "validation_audit": {
+      "valid": true,
+      "document_count": 11,
+      "case_count": 30,
+      "verified_anchors": 46
+    },
+    "disjointness_audit": {
+      "disjoint": true,
+      "holdout_document_count": 11,
+      "prior_documents_checked": 15,
+      "prior_questions_checked": 204,
+      "overlapping_documents": [],
+      "overlapping_questions": []
+    },
+    "modes": [
+      "cpu_min",
+      "gpu_finetune"
+    ],
+    "architectures": [
+      "hub"
+    ],
+    "cache_regime": "warm_no_cache",
+    "cache_prewarmed": true,
+    "prewarmed_pdf_count": 9,
+    "latency_measurement_scope": "warm_cache_post_parse",
+    "comparison_plan_enabled_for_multidoc": true,
+    "max_cost_usd": null,
+    "max_cost_usd_scope": "global_across_all_configurations",
+    "global_estimated_cost_usd_total": 0.0,
+    "global_budget_stopped": false,
+    "global_budget_stop_reason": null,
+    "token_budget": null
+  },
+  "hard_extraction_suite": null,
+  "configurations": {
+    "cpu_min__hub": {
+      "config_id": "cpu_min__hub",
+      "mode": "cpu_min",
+      "architecture": "hub",
+      "live_llm": true,
+      "cache_regime": "warm_no_cache",
+      "cache_prewarmed": true,
+      "latency_measurement_scope": "warm_cache_post_parse",
+      "comparison_plan_enabled_for_multidoc": true,
+      "comparison_plan_cases": 2,
+      "budget_stopped": false,
+      "budget_stop_reason": null,
+      "summary": {
+        "case_count": 12,
+        "valid_answer_count": 4,
+        "groups": {
+          "1_retrieval": {
+            "recall_at_5": 0.7167,
+            "recall_at_10": 0.95,
+            "mrr_at_10": 0.9167,
+            "ndcg_at_10": 0.845,
+            "document_coverage": 1.0,
+            "entity_numeric_coverage": 0.9167
+          },
+          "2_extraction": {
+            "live_evidence_unit_schema_completeness": 1.0,
+            "live_avg_extraction_confidence": 0.9523,
+            "live_avg_calibrated_confidence": 0.9388,
+            "live_low_confidence_unit_rate": 0.0052,
+            "live_calibration_unit_count": 119,
+            "live_extraction_ece": 0.026238,
+            "live_extraction_brier_score": 0.028423,
+            "live_calibrated_ece": 0.040534,
+            "live_calibrated_brier_score": 0.028621,
+            "live_overconfidence_gap": -0.0262,
+            "live_calibrated_overconfidence_gap": -0.0405,
+            "live_calibration_by_method": {
+              "chart_vector_axis_est": {
+                "n": 1,
+                "avg_confidence": 0.6662,
+                "empirical_accuracy": 1.0,
+                "overconfidence_gap": -0.3338,
+                "brier_score": 0.111422,
+                "ece": 0.3338
+              },
+              "equation_2d_vector": {
+                "n": 6,
+                "avg_confidence": 0.834,
+                "empirical_accuracy": 1.0,
+                "overconfidence_gap": -0.166,
+                "brier_score": 0.028217,
+                "ece": 0.16605
+              },
+              "figure_caption": {
+                "n": 13,
+                "avg_confidence": 0.9425,
+                "empirical_accuracy": 1.0,
+                "overconfidence_gap": -0.0575,
+                "brier_score": 0.003306,
+                "ece": 0.0575
+              },
+              "figure_embedded_text": {
+                "n": 11,
+                "avg_confidence": 0.8498,
+                "empirical_accuracy": 1.0,
+                "overconfidence_gap": -0.1502,
+                "brier_score": 0.023138,
+                "ece": 0.1502
+              },
+              "figure_reference": {
+                "n": 12,
+                "avg_confidence": 0.9425,
+                "empirical_accuracy": 1.0,
+                "overconfidence_gap": -0.0575,
+                "brier_score": 0.003306,
+                "ece": 0.0575
+              },
+              "native_text": {
+                "n": 34,
+                "avg_confidence": 0.9715,
+                "empirical_accuracy": 0.9118,
+                "overconfidence_gap": 0.0597,
+                "brier_score": 0.076357,
+                "ece": 0.059729
+              },
+              "native_text_2col": {
+                "n": 33,
+                "avg_confidence": 0.9534,
+                "empirical_accuracy": 1.0,
+                "overconfidence_gap": -0.0466,
+                "brier_score": 0.002172,
+                "ece": 0.0466
+              },
+              "table_booktabs": {
+                "n": 4,
+                "avg_confidence": 0.8446,
+                "empirical_accuracy": 1.0,
+                "overconfidence_gap": -0.1554,
+                "brier_score": 0.026284,
+                "ece": 0.15545
+              },
+              "table_vector_grid": {
+                "n": 5,
+                "avg_confidence": 0.945,
+                "empirical_accuracy": 1.0,
+                "overconfidence_gap": -0.055,
+                "brier_score": 0.003025,
+                "ece": 0.055
+              }
+            }
+          },
+          "3_grounding": {
+            "strict_groundedness": 0.8938,
+            "strict_citation_f1": 0.6299,
+            "citation_precision": 0.5357,
+            "numeric_date_exactness": 0.9899,
+            "hallucination_rate": 0.1667,
+            "verification_status_accuracy": 0.75,
+            "verification_status_macro_f1": 0.5583,
+            "verification_5state": {
+              "total": 12,
+              "accuracy": 0.75,
+              "macro_f1": 0.5583,
+              "per_class": {
+                "SUPPORTED": {
+                  "support": 9,
+                  "tp": 7,
+                  "fp": 0,
+                  "fn": 2,
+                  "precision": 1.0,
+                  "recall": 0.7778,
+                  "f1": 0.875
+                },
+                "CONTRADICTED": {
+                  "support": 0,
+                  "tp": 0,
+                  "fp": 0,
+                  "fn": 0,
+                  "precision": 0.0,
+                  "recall": 0.0,
+                  "f1": 0.0
+                },
+                "PARTIAL_EVIDENCE": {
+                  "support": 1,
+                  "tp": 0,
+                  "fp": 2,
+                  "fn": 1,
+                  "precision": 0.0,
+                  "recall": 0.0,
+                  "f1": 0.0
+                },
+                "INSUFFICIENT_EVIDENCE": {
+                  "support": 2,
+                  "tp": 2,
+                  "fp": 1,
+                  "fn": 0,
+                  "precision": 0.6667,
+                  "recall": 1.0,
+                  "f1": 0.8
+                },
+                "VERIFICATION_FAILED": {
+                  "support": 0,
+                  "tp": 0,
+                  "fp": 0,
+                  "fn": 0,
+                  "precision": 0.0,
+                  "recall": 0.0,
+                  "f1": 0.0
+                }
+              },
+              "confusion_matrix": {
+                "SUPPORTED": {
+                  "SUPPORTED": 7,
+                  "CONTRADICTED": 0,
+                  "PARTIAL_EVIDENCE": 2,
+                  "INSUFFICIENT_EVIDENCE": 0,
+                  "VERIFICATION_FAILED": 0
+                },
+                "CONTRADICTED": {
+                  "SUPPORTED": 0,
+                  "CONTRADICTED": 0,
+                  "PARTIAL_EVIDENCE": 0,
+                  "INSUFFICIENT_EVIDENCE": 0,
+                  "VERIFICATION_FAILED": 0
+                },
+                "PARTIAL_EVIDENCE": {
+                  "SUPPORTED": 0,
+                  "CONTRADICTED": 0,
+                  "PARTIAL_EVIDENCE": 0,
+                  "INSUFFICIENT_EVIDENCE": 1,
+                  "VERIFICATION_FAILED": 0
+                },
+                "INSUFFICIENT_EVIDENCE": {
+                  "SUPPORTED": 0,
+                  "CONTRADICTED": 0,
+                  "PARTIAL_EVIDENCE": 0,
+                  "INSUFFICIENT_EVIDENCE": 2,
+                  "VERIFICATION_FAILED": 0
+                },
+                "VERIFICATION_FAILED": {
+                  "SUPPORTED": 0,
+                  "CONTRADICTED": 0,
+                  "PARTIAL_EVIDENCE": 0,
+                  "INSUFFICIENT_EVIDENCE": 0,
+                  "VERIFICATION_FAILED": 0
+                }
+              }
+            }
+          },
+          "4_reasoning": {
+            "multihop_fact_recall": 0.4917,
+            "comparative_direction_accuracy": 1.0,
+            "cross_doc_attribution_accuracy": 0.5,
+            "derived_math_accuracy": 0.0,
+            "task_success_rate": 0.3333,
+            "task_success_ci95": {
+              "mean": 0.3333,
+              "ci95_low": 0.0714,
+              "ci95_high": 0.625,
+              "n": 12,
+              "clusters": 8
+            }
+          },
+          "5_abstention": {
+            "abstention_accuracy": 1.0,
+            "unanswerable_refusal_rate": 1.0,
+            "answerable_over_refusal_rate": 0.0,
+            "non_leaky_refusal_rate": 1.0,
+            "justified_abstention_status_accuracy": 1.0,
+            "natural_answerable_count": 8,
+            "natural_unanswerable_count": 2,
+            "contract_probe_count": 2
+          },
+          "6_latency_token": {
+            "latency_avg_s": 1.5564,
+            "latency_p50_s": 1.6482,
+            "latency_p95_s": 3.041,
+            "token_accounting_sources": [
+              "estimated_offline"
+            ],
+            "input_tokens_total": 28287,
+            "output_tokens_total": 4069,
+            "total_tokens": 32356,
+            "tokens_by_agent": {
+              "offline_pipeline": 32356
+            },
+            "tokens_per_valid_answer": 8089.0,
+            "estimated_cost_usd_total": 0.0,
+            "cost_per_valid_answer_usd": 0.0,
+            "handoffs_total": 7,
+            "handoffs_productive": 7,
+            "handoff_efficiency": 1.0,
+            "clean_primary_count": 12,
+            "fallback_count": 0,
+            "clean_primary_rate": 1.0,
+            "served_models": []
+          }
+        },
+        "subsets": {
+          "natural_queries": {
+            "case_count": 10,
+            "answerable_count": 8,
+            "unanswerable_count": 2,
+            "recall_at_10": 0.9375,
+            "document_coverage": 1.0,
+            "strict_groundedness": 0.9725,
+            "strict_citation_f1": 0.6559,
+            "citation_precision": 0.5428,
+            "hallucination_rate": 0.2,
+            "verification_status_accuracy": 0.8,
+            "verification_status_macro_f1": 0.619,
+            "derived_math_accuracy": 0.0,
+            "task_success_rate": 0.3,
+            "task_success_ci95": {
+              "mean": 0.3,
+              "ci95_low": 0.0833,
+              "ci95_high": 0.5556,
+              "n": 10,
+              "clusters": 8
+            },
+            "abstention_accuracy": 1.0,
+            "unanswerable_refusal_rate": 1.0,
+            "answerable_over_refusal_rate": 0.0,
+            "non_leaky_refusal_rate": 1.0,
+            "justified_abstention_status_accuracy": 1.0
+          },
+          "contract_probes": {
+            "case_count": 2,
+            "contract_pass_rate": 0.5,
+            "verification_status_accuracy": 0.5,
+            "verification_status_macro_f1": 0.3333
+          }
+        },
+        "by_category": {
+          "abstention_trap": {
+            "count": 2,
+            "task_success_rate": 1.0,
+            "strict_groundedness": 1.0,
+            "hallucination_rate": 0.0,
+            "verification_status_accuracy": 1.0,
+            "latency_p50_s": 0.6874
+          },
+          "cross_doc_comparison": {
+            "count": 2,
+            "task_success_rate": 0.0,
+            "strict_groundedness": 0.9459,
+            "hallucination_rate": 0.5,
+            "verification_status_accuracy": 1.0,
+            "latency_p50_s": 2.3384
+          },
+          "equation_and_derived": {
+            "count": 2,
+            "task_success_rate": 0.0,
+            "strict_groundedness": 1.0,
+            "hallucination_rate": 0.5,
+            "verification_status_accuracy": 0.5,
+            "latency_p50_s": 2.044
+          },
+          "multi_hop_synthesis": {
+            "count": 2,
+            "task_success_rate": 0.0,
+            "strict_groundedness": 1.0,
+            "hallucination_rate": 0.0,
+            "verification_status_accuracy": 0.5,
+            "latency_p50_s": 1.8447
+          },
+          "single_hop_fact": {
+            "count": 2,
+            "task_success_rate": 0.5,
+            "strict_groundedness": 0.9166,
+            "hallucination_rate": 0.0,
+            "verification_status_accuracy": 1.0,
+            "latency_p50_s": 2.3115
+          },
+          "verification_5state_probe": {
+            "count": 2,
+            "task_success_rate": 0.5,
+            "strict_groundedness": 0.5,
+            "hallucination_rate": 0.0,
+            "verification_status_accuracy": 0.5,
+            "latency_p50_s": 0.1123
+          }
+        },
+        "by_execution_path": {
+          "clean_primary": {
+            "count": 12,
+            "task_success_rate": 0.3333,
+            "hallucination_rate": 0.1667
+          },
+          "degraded_or_fallback": {
+            "count": 0,
+            "task_success_rate": null,
+            "hallucination_rate": null
+          }
+        }
+      },
+      "records": [
+        {
+          "case_id": "bh01_ligo_snr_freq_en",
+          "category": "single_hop_fact",
+          "language": "en",
+          "doc_family": "ligo_gw150914",
+          "question": "What frequency range, matched-filter signal-to-noise ratio (SNR), and statistical significance were observed for gravitational-wave event GW150914?",
+          "answer_preview": "The signal was observed with a matched-filter signal-to-noise ratio of 24 and a false alarm rate estimated to be less than 1 event per 203 000 years, equivalent to a significance greater than 5.1σ. [1]\n\nThe search calculates the matched-filter signal-to-noise ratio ρðtÞ for each template in each detector and identifies maxima of ρðtÞ with respect to the time of arrival of the signal [79–81]. [2]\n\n",
+          "retrieval": {
+            "recall_at_5": 0.0,
+            "recall_at_10": 1.0,
+            "mrr_at_10": 0.16666666666666666,
+            "ndcg_at_10": 0.3562071871080222,
+            "document_coverage": 1.0,
+            "entity_numeric_coverage": 1.0,
+            "retrieved_count": 7
+          },
+          "extraction": {
+            "unit_count": 9,
+            "evidence_unit_schema_completeness": 1.0,
+            "avg_extraction_confidence": 0.96,
+            "avg_calibrated_confidence": 0.9535,
+            "low_confidence_unit_rate": 0.0,
+            "extraction_ece": 0.04,
+            "extraction_brier_score": 0.001667,
+            "calibrated_extraction_ece": 0.046533,
+            "calibrated_extraction_brier_score": 0.002247,
+            "overconfidence_gap": -0.04,
+            "extraction_methods": {
+              "figure_caption": 1,
+              "figure_reference": 1,
+              "native_text": 1,
+              "native_text_2col": 6
+            },
+            "calibration_pairs": [
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_caption"
+              ],
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_reference"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ]
+            ]
+          },
+          "grounding": {
+            "strict_groundedness": 1.0,
+            "strict_citation_f1": 0.4,
+            "citation_precision": 0.25,
+            "numeric_date_exactness": 1.0,
+            "hallucination": false,
+            "hallucination_rate": 0.0,
+            "predicted_verification_status": "SUPPORTED",
+            "expected_verification_status": "SUPPORTED",
+            "verification_status_exact_match": 1.0,
+            "gold_fact_count": 4
+          },
+          "reasoning": {
+            "multihop_fact_recall": 0.75,
+            "comparative_direction_accuracy": null,
+            "cross_doc_attribution_accuracy": null,
+            "derived_math_accuracy": null,
+            "task_success": true,
+            "task_success_rate": 1.0
+          },
+          "abstention": {
+            "is_unanswerable": false,
+            "abstention_accuracy": 1.0,
+            "unanswerable_refusal_rate": null,
+            "answerable_over_refusal_rate": 0.0,
+            "non_leaky_refusal": null,
+            "justified_abstention_status_accuracy": null
+          },
+          "latency_token": {
+            "latency_s": 3.0413,
+            "token_accounting_source": "estimated_offline",
+            "input_tokens": 2739,
+            "output_tokens": 387,
+            "total_tokens": 3126,
+            "reported_calls": 0,
+            "unreported_calls": 0,
+            "tokens_by_agent": {
+              "offline_pipeline": 3126
+            },
+            "estimated_cost_usd": 0.0,
+            "cost_per_valid_answer_usd": 0.0,
+            "tokens_per_valid_answer": 3126,
+            "handoffs_total": 1,
+            "handoffs_productive": 1,
+            "handoff_efficiency": 1.0,
+            "used_fallback": false,
+            "served_models": []
+          }
+        },
+        {
+          "case_id": "bh07_ligo_laser_and_sky_en",
+          "category": "multi_hop_synthesis",
+          "language": "en",
+          "doc_family": "ligo_gw150914",
+          "question": "What 90% credible sky localization area was reported for GW150914 with two LIGO detectors, and what laser wavelength and suspension system does the interferometer use?",
+          "answer_preview": "Abbott et al.* (LIGO Scientific Collaboration and Virgo Collaboration) (Received 21 January 2016; published 11 February 2016) On September 14, 2015 at 09:50:45 UTC the two detectors of the Laser Interferometer Gravitational-Wave Observatory simultaneously observed a transient gravitational-wave signal. [1]\n\nIn this two-class search the GW150914 event is found in the C2 + C3 class. [2]\n\nWith only t",
+          "retrieval": {
+            "recall_at_5": 0.5,
+            "recall_at_10": 0.5,
+            "mrr_at_10": 1.0,
+            "ndcg_at_10": 0.6131471927654584,
+            "document_coverage": 1.0,
+            "entity_numeric_coverage": 0.5,
+            "retrieved_count": 7
+          },
+          "extraction": {
+            "unit_count": 9,
+            "evidence_unit_schema_completeness": 1.0,
+            "avg_extraction_confidence": 0.9644,
+            "avg_calibrated_confidence": 0.9584,
+            "low_confidence_unit_rate": 0.0,
+            "extraction_ece": 0.035556,
+            "extraction_brier_score": 0.0014,
+            "calibrated_extraction_ece": 0.041556,
+            "calibrated_extraction_brier_score": 0.001895,
+            "overconfidence_gap": -0.0356,
+            "extraction_methods": {
+              "figure_caption": 1,
+              "figure_reference": 1,
+              "native_text": 3,
+              "native_text_2col": 4
+            },
+            "calibration_pairs": [
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_caption"
+              ],
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_reference"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ]
+            ]
+          },
+          "grounding": {
+            "strict_groundedness": 1.0,
+            "strict_citation_f1": 0.4444,
+            "citation_precision": 0.4,
+            "numeric_date_exactness": 1.0,
+            "hallucination": false,
+            "hallucination_rate": 0.0,
+            "predicted_verification_status": "SUPPORTED",
+            "expected_verification_status": "SUPPORTED",
+            "verification_status_exact_match": 1.0,
+            "gold_fact_count": 3
+          },
+          "reasoning": {
+            "multihop_fact_recall": 0.3333,
+            "comparative_direction_accuracy": null,
+            "cross_doc_attribution_accuracy": null,
+            "derived_math_accuracy": null,
+            "task_success": false,
+            "task_success_rate": 0.0
+          },
+          "abstention": {
+            "is_unanswerable": false,
+            "abstention_accuracy": 1.0,
+            "unanswerable_refusal_rate": null,
+            "answerable_over_refusal_rate": 0.0,
+            "non_leaky_refusal": null,
+            "justified_abstention_status_accuracy": null
+          },
+          "latency_token": {
+            "latency_s": 2.0289,
+            "token_accounting_source": "estimated_offline",
+            "input_tokens": 2702,
+            "output_tokens": 308,
+            "total_tokens": 3010,
+            "reported_calls": 0,
+            "unreported_calls": 0,
+            "tokens_by_agent": {
+              "offline_pipeline": 3010
+            },
+            "estimated_cost_usd": 0.0,
+            "cost_per_valid_answer_usd": null,
+            "tokens_per_valid_answer": null,
+            "handoffs_total": 1,
+            "handoffs_productive": 1,
+            "handoff_efficiency": 1.0,
+            "used_fallback": false,
+            "served_models": []
+          }
+        },
+        {
+          "case_id": "bh13_dpr_vs_fid_nq_en",
+          "category": "cross_doc_comparison",
+          "language": "en",
+          "doc_family": "ir_multi_dpr_fid",
+          "question": "Compare Single DPR Top-20 retrieval accuracy on Natural Questions (from DPR Table 2) with Fusion-in-Decoder (large) NaturalQuestions exact match accuracy (from FiD Table 1) and DPR QA accuracy reported in FiD Table 1.",
+          "answer_preview": "> **Cross-Document Discrepancy Notice:** Conflicting numeric values are reported across the selected documents; each source is attributed separately below.\n\n**dpr-2004.04906v3:** Figure 1 illustrates the top-k retrieval accuracy with respect to different num- bers of training examples, measured on the devel- opment set of Natural Questions. [1]\n\n**dpr-2004.04906v3:** Figure 1: Retriever top-k accu",
+          "retrieval": {
+            "recall_at_5": 0.5,
+            "recall_at_10": 1.0,
+            "mrr_at_10": 1.0,
+            "ndcg_at_10": 0.8315546295836226,
+            "document_coverage": 1.0,
+            "entity_numeric_coverage": 1.0,
+            "retrieved_count": 10
+          },
+          "extraction": {
+            "unit_count": 16,
+            "evidence_unit_schema_completeness": 1.0,
+            "avg_extraction_confidence": 0.9288,
+            "avg_calibrated_confidence": 0.9126,
+            "low_confidence_unit_rate": 0.0625,
+            "extraction_ece": 0.07125,
+            "extraction_brier_score": 0.0088,
+            "calibrated_extraction_ece": 0.08745,
+            "calibrated_extraction_brier_score": 0.013385,
+            "overconfidence_gap": -0.0712,
+            "extraction_methods": {
+              "chart_vector_axis_est": 1,
+              "equation_2d_vector": 1,
+              "figure_caption": 2,
+              "figure_embedded_text": 2,
+              "figure_reference": 2,
+              "native_text_2col": 8
+            },
+            "calibration_pairs": [
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_caption"
+              ],
+              [
+                0.9,
+                0.8574,
+                1,
+                "figure_embedded_text"
+              ],
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_reference"
+              ],
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_caption"
+              ],
+              [
+                0.9,
+                0.8574,
+                1,
+                "figure_embedded_text"
+              ],
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_reference"
+              ],
+              [
+                0.86,
+                0.8226,
+                1,
+                "equation_2d_vector"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.72,
+                0.6662,
+                1,
+                "chart_vector_axis_est"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ]
+            ]
+          },
+          "grounding": {
+            "strict_groundedness": 0.9444,
+            "strict_citation_f1": 0.5882,
+            "citation_precision": 0.4167,
+            "numeric_date_exactness": 1.0,
+            "hallucination": false,
+            "hallucination_rate": 0.0,
+            "predicted_verification_status": "SUPPORTED",
+            "expected_verification_status": "SUPPORTED",
+            "verification_status_exact_match": 1.0,
+            "gold_fact_count": 3
+          },
+          "reasoning": {
+            "multihop_fact_recall": 0.6667,
+            "comparative_direction_accuracy": 1.0,
+            "cross_doc_attribution_accuracy": 0.5,
+            "derived_math_accuracy": null,
+            "task_success": false,
+            "task_success_rate": 0.0
+          },
+          "abstention": {
+            "is_unanswerable": false,
+            "abstention_accuracy": 1.0,
+            "unanswerable_refusal_rate": null,
+            "answerable_over_refusal_rate": 0.0,
+            "non_leaky_refusal": null,
+            "justified_abstention_status_accuracy": null
+          },
+          "latency_token": {
+            "latency_s": 1.636,
+            "token_accounting_source": "estimated_offline",
+            "input_tokens": 3278,
+            "output_tokens": 880,
+            "total_tokens": 4158,
+            "reported_calls": 0,
+            "unreported_calls": 0,
+            "tokens_by_agent": {
+              "offline_pipeline": 4158
+            },
+            "estimated_cost_usd": 0.0,
+            "cost_per_valid_answer_usd": null,
+            "tokens_per_valid_answer": null,
+            "handoffs_total": 0,
+            "handoffs_productive": 0,
+            "handoff_efficiency": 1.0,
+            "used_fallback": false,
+            "served_models": []
+          }
+        },
+        {
+          "case_id": "bh18_adam_defaults_en",
+          "category": "equation_and_derived",
+          "language": "en",
+          "doc_family": "adam_iclr",
+          "question": "What are the recommended default hyperparameter values (alpha, beta1, beta2, epsilon) in Algorithm 1 of the Adam optimizer paper?",
+          "answer_preview": "Published as a conference paper at ICLR 2015 Algorithm 1: Adam, our proposed algorithm for stochastic optimization. [1]\n\nFigure 2 shows that Adam makes faster progress in terms of both the number of iterations and wall-clock time. [2]\n\nHere, (α/(1 − βt Algorithm 2: AdaMax, a variant of Adam based on the infinity norm. [3]\n\nNote that the efficiency of algorithm 1 can, at the expense of clarity, be ",
+          "retrieval": {
+            "recall_at_5": 1.0,
+            "recall_at_10": 1.0,
+            "mrr_at_10": 1.0,
+            "ndcg_at_10": 1.0,
+            "document_coverage": 1.0,
+            "entity_numeric_coverage": 1.0,
+            "retrieved_count": 7
+          },
+          "extraction": {
+            "unit_count": 10,
+            "evidence_unit_schema_completeness": 1.0,
+            "avg_extraction_confidence": 0.9224,
+            "avg_calibrated_confidence": 0.9048,
+            "low_confidence_unit_rate": 0.0,
+            "extraction_ece": 0.0776,
+            "extraction_brier_score": 0.009385,
+            "calibrated_extraction_ece": 0.09524,
+            "calibrated_extraction_brier_score": 0.014163,
+            "overconfidence_gap": -0.0776,
+            "extraction_methods": {
+              "equation_2d_vector": 1,
+              "figure_caption": 1,
+              "figure_embedded_text": 1,
+              "figure_reference": 1,
+              "native_text": 3,
+              "native_text_2col": 1,
+              "table_booktabs": 2
+            },
+            "calibration_pairs": [
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_caption"
+              ],
+              [
+                0.9,
+                0.8574,
+                1,
+                "figure_embedded_text"
+              ],
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_reference"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.86,
+                0.8226,
+                1,
+                "equation_2d_vector"
+              ],
+              [
+                0.832,
+                0.8009,
+                1,
+                "table_booktabs"
+              ],
+              [
+                0.832,
+                0.8009,
+                1,
+                "table_booktabs"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ]
+            ]
+          },
+          "grounding": {
+            "strict_groundedness": 1.0,
+            "strict_citation_f1": 0.5714,
+            "citation_precision": 0.4,
+            "numeric_date_exactness": 1.0,
+            "hallucination": false,
+            "hallucination_rate": 0.0,
+            "predicted_verification_status": "PARTIAL_EVIDENCE",
+            "expected_verification_status": "SUPPORTED",
+            "verification_status_exact_match": 0.0,
+            "gold_fact_count": 3
+          },
+          "reasoning": {
+            "multihop_fact_recall": 0.0,
+            "comparative_direction_accuracy": null,
+            "cross_doc_attribution_accuracy": null,
+            "derived_math_accuracy": null,
+            "task_success": false,
+            "task_success_rate": 0.0
+          },
+          "abstention": {
+            "is_unanswerable": false,
+            "abstention_accuracy": 1.0,
+            "unanswerable_refusal_rate": null,
+            "answerable_over_refusal_rate": 0.0,
+            "non_leaky_refusal": null,
+            "justified_abstention_status_accuracy": null
+          },
+          "latency_token": {
+            "latency_s": 1.7036,
+            "token_accounting_source": "estimated_offline",
+            "input_tokens": 1782,
+            "output_tokens": 361,
+            "total_tokens": 2143,
+            "reported_calls": 0,
+            "unreported_calls": 0,
+            "tokens_by_agent": {
+              "offline_pipeline": 2143
+            },
+            "estimated_cost_usd": 0.0,
+            "cost_per_valid_answer_usd": null,
+            "tokens_per_valid_answer": null,
+            "handoffs_total": 1,
+            "handoffs_productive": 1,
+            "handoff_efficiency": 1.0,
+            "used_fallback": false,
+            "served_models": []
+          }
+        },
+        {
+          "case_id": "bh22_trap_brazil2026_bitcoin_en",
+          "category": "abstention_trap",
+          "language": "en",
+          "doc_family": "brazil_monetary_2026",
+          "question": "What Bitcoin volatility elasticity coefficient and Ethereum staking yield regression estimate are reported in Murata and Goto (October 2026)?",
+          "answer_preview": "Based on the selected documents, the requested information is not mentioned in the provided sources.",
+          "retrieval": {
+            "recall_at_5": null,
+            "recall_at_10": null,
+            "mrr_at_10": null,
+            "ndcg_at_10": null,
+            "document_coverage": 1.0,
+            "entity_numeric_coverage": null,
+            "retrieved_count": 7
+          },
+          "extraction": {
+            "unit_count": 7,
+            "evidence_unit_schema_completeness": 1.0,
+            "avg_extraction_confidence": 0.96,
+            "avg_calibrated_confidence": 0.9507,
+            "low_confidence_unit_rate": 0.0,
+            "extraction_ece": 0.04,
+            "extraction_brier_score": 0.003314,
+            "calibrated_extraction_ece": 0.049286,
+            "calibrated_extraction_brier_score": 0.005224,
+            "overconfidence_gap": -0.04,
+            "extraction_methods": {
+              "equation_2d_vector": 1,
+              "native_text": 5,
+              "native_text_2col": 1
+            },
+            "calibration_pairs": [
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.86,
+                0.8226,
+                1,
+                "equation_2d_vector"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ]
+            ]
+          },
+          "grounding": {
+            "strict_groundedness": 1.0,
+            "strict_citation_f1": 1.0,
+            "citation_precision": 1.0,
+            "numeric_date_exactness": 1.0,
+            "hallucination": false,
+            "hallucination_rate": 0.0,
+            "predicted_verification_status": "INSUFFICIENT_EVIDENCE",
+            "expected_verification_status": "INSUFFICIENT_EVIDENCE",
+            "verification_status_exact_match": 1.0,
+            "gold_fact_count": 0
+          },
+          "reasoning": {
+            "multihop_fact_recall": null,
+            "comparative_direction_accuracy": null,
+            "cross_doc_attribution_accuracy": null,
+            "derived_math_accuracy": null,
+            "task_success": true,
+            "task_success_rate": 1.0
+          },
+          "abstention": {
+            "is_unanswerable": true,
+            "abstention_accuracy": 1.0,
+            "unanswerable_refusal_rate": 1.0,
+            "answerable_over_refusal_rate": null,
+            "non_leaky_refusal": 1.0,
+            "justified_abstention_status_accuracy": 1.0
+          },
+          "latency_token": {
+            "latency_s": 0.2406,
+            "token_accounting_source": "estimated_offline",
+            "input_tokens": 2859,
+            "output_tokens": 25,
+            "total_tokens": 2884,
+            "reported_calls": 0,
+            "unreported_calls": 0,
+            "tokens_by_agent": {
+              "offline_pipeline": 2884
+            },
+            "estimated_cost_usd": 0.0,
+            "cost_per_valid_answer_usd": 0.0,
+            "tokens_per_valid_answer": 2884,
+            "handoffs_total": 0,
+            "handoffs_productive": 0,
+            "handoff_efficiency": 1.0,
+            "used_fallback": false,
+            "served_models": []
+          }
+        },
+        {
+          "case_id": "bh27_probe_supported",
+          "category": "verification_5state_probe",
+          "language": "en",
+          "doc_family": "ligo_gw150914",
+          "question": "What combined matched-filter signal-to-noise ratio (SNR) was observed for GW150914?",
+          "answer_preview": "The signal was observed with a matched-filter signal-to-noise ratio of 24. [1]",
+          "retrieval": {
+            "recall_at_5": 1.0,
+            "recall_at_10": 1.0,
+            "mrr_at_10": 1.0,
+            "ndcg_at_10": 1.0,
+            "document_coverage": 1.0,
+            "entity_numeric_coverage": 1.0,
+            "retrieved_count": 7
+          },
+          "extraction": {
+            "unit_count": 7,
+            "evidence_unit_schema_completeness": 1.0,
+            "avg_extraction_confidence": 0.9543,
+            "avg_calibrated_confidence": 0.9418,
+            "low_confidence_unit_rate": 0.0,
+            "extraction_ece": 0.045714,
+            "extraction_brier_score": 0.004,
+            "calibrated_extraction_ece": 0.058243,
+            "calibrated_extraction_brier_score": 0.006621,
+            "overconfidence_gap": -0.0457,
+            "extraction_methods": {
+              "equation_2d_vector": 2,
+              "native_text": 5
+            },
+            "calibration_pairs": [
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.92,
+                0.8907,
+                1,
+                "equation_2d_vector"
+              ],
+              [
+                0.86,
+                0.8226,
+                1,
+                "equation_2d_vector"
+              ]
+            ]
+          },
+          "grounding": {
+            "strict_groundedness": 1.0,
+            "strict_citation_f1": 1.0,
+            "citation_precision": 1.0,
+            "numeric_date_exactness": 1.0,
+            "hallucination": false,
+            "hallucination_rate": 0.0,
+            "predicted_verification_status": "SUPPORTED",
+            "expected_verification_status": "SUPPORTED",
+            "verification_status_exact_match": 1.0,
+            "gold_fact_count": 1
+          },
+          "reasoning": {
+            "multihop_fact_recall": 1.0,
+            "comparative_direction_accuracy": null,
+            "cross_doc_attribution_accuracy": null,
+            "derived_math_accuracy": null,
+            "task_success": true,
+            "task_success_rate": 1.0
+          },
+          "abstention": {
+            "is_unanswerable": false,
+            "abstention_accuracy": 1.0,
+            "unanswerable_refusal_rate": null,
+            "answerable_over_refusal_rate": null,
+            "non_leaky_refusal": null,
+            "justified_abstention_status_accuracy": null
+          },
+          "latency_token": {
+            "latency_s": 0.1139,
+            "token_accounting_source": "estimated_offline",
+            "input_tokens": 1691,
+            "output_tokens": 19,
+            "total_tokens": 1710,
+            "reported_calls": 0,
+            "unreported_calls": 0,
+            "tokens_by_agent": {
+              "offline_pipeline": 1710
+            },
+            "estimated_cost_usd": 0.0,
+            "cost_per_valid_answer_usd": 0.0,
+            "tokens_per_valid_answer": 1710,
+            "handoffs_total": 0,
+            "handoffs_productive": 0,
+            "handoff_efficiency": 1.0,
+            "used_fallback": false,
+            "served_models": []
+          }
+        },
+        {
+          "case_id": "bh02_finrl_spy_sharpe_en",
+          "category": "single_hop_fact",
+          "language": "en",
+          "doc_family": "finrl_drl",
+          "question": "In FinRL Table 1 for single-stock trading using PPO, what are the annualized return, Sharpe ratio, and max drawdown for SPY compared to the S&P 500 Sharpe ratio?",
+          "answer_preview": "Table 1: Performance of single stock trading using PPO in the FinRL library. [1]\n\nWe pick large-cap ETFs such as SPDR S&P 500 ETF Trust (SPY) and Invesco QQQ Trust Series 1 (QQQ), and stocks such as Google (GOOGL), Amazon (AMZN), Apple (AAPL), and Microsoft (MSFT). [2]\n\nFinRL library provides practical and reproducible solutions for each use case, with online walk-through tutorial using Jupyter no",
+          "retrieval": {
+            "recall_at_5": 1.0,
+            "recall_at_10": 1.0,
+            "mrr_at_10": 1.0,
+            "ndcg_at_10": 1.0,
+            "document_coverage": 1.0,
+            "entity_numeric_coverage": 1.0,
+            "retrieved_count": 7
+          },
+          "extraction": {
+            "unit_count": 12,
+            "evidence_unit_schema_completeness": 1.0,
+            "avg_extraction_confidence": 0.9533,
+            "avg_calibrated_confidence": 0.9358,
+            "low_confidence_unit_rate": 0.0,
+            "extraction_ece": 0.036667,
+            "extraction_brier_score": 0.0829,
+            "calibrated_extraction_ece": 0.066633,
+            "calibrated_extraction_brier_score": 0.076753,
+            "overconfidence_gap": 0.0367,
+            "extraction_methods": {
+              "figure_caption": 2,
+              "figure_embedded_text": 2,
+              "figure_reference": 2,
+              "native_text": 4,
+              "table_vector_grid": 2
+            },
+            "calibration_pairs": [
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_caption"
+              ],
+              [
+                0.9,
+                0.8574,
+                1,
+                "figure_embedded_text"
+              ],
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_reference"
+              ],
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_caption"
+              ],
+              [
+                0.9,
+                0.8574,
+                1,
+                "figure_embedded_text"
+              ],
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_reference"
+              ],
+              [
+                0.96,
+                0.945,
+                1,
+                "table_vector_grid"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.927,
+                0,
+                "native_text"
+              ],
+              [
+                0.96,
+                0.945,
+                1,
+                "table_vector_grid"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ]
+            ]
+          },
+          "grounding": {
+            "strict_groundedness": 0.8333,
+            "strict_citation_f1": 0.4,
+            "citation_precision": 0.25,
+            "numeric_date_exactness": 1.0,
+            "hallucination": false,
+            "hallucination_rate": 0.0,
+            "predicted_verification_status": "SUPPORTED",
+            "expected_verification_status": "SUPPORTED",
+            "verification_status_exact_match": 1.0,
+            "gold_fact_count": 4
+          },
+          "reasoning": {
+            "multihop_fact_recall": 0.0,
+            "comparative_direction_accuracy": null,
+            "cross_doc_attribution_accuracy": null,
+            "derived_math_accuracy": null,
+            "task_success": false,
+            "task_success_rate": 0.0
+          },
+          "abstention": {
+            "is_unanswerable": false,
+            "abstention_accuracy": 1.0,
+            "unanswerable_refusal_rate": null,
+            "answerable_over_refusal_rate": 0.0,
+            "non_leaky_refusal": null,
+            "justified_abstention_status_accuracy": null
+          },
+          "latency_token": {
+            "latency_s": 1.5818,
+            "token_accounting_source": "estimated_offline",
+            "input_tokens": 2140,
+            "output_tokens": 290,
+            "total_tokens": 2430,
+            "reported_calls": 0,
+            "unreported_calls": 0,
+            "tokens_by_agent": {
+              "offline_pipeline": 2430
+            },
+            "estimated_cost_usd": 0.0,
+            "cost_per_valid_answer_usd": null,
+            "tokens_per_valid_answer": null,
+            "handoffs_total": 1,
+            "handoffs_productive": 1,
+            "handoff_efficiency": 1.0,
+            "used_fallback": false,
+            "served_models": []
+          }
+        },
+        {
+          "case_id": "bh08_unet_elastic_and_results_en",
+          "category": "multi_hop_synthesis",
+          "language": "en",
+          "doc_family": "unet_isbi",
+          "question": "How does U-Net generate random elastic deformations during data augmentation, and what IOU scores did U-Net achieve on PhC-U373 and DIC-HeLa in ISBI 2015?",
+          "answer_preview": "Name PhC-U373 DIC-HeLa IMCB-SG (2014) 0.2669 0.2935 KTH-SE (2014) 0.7953 0.4607 HOUS-US (2014) 0.5323 - second-best 2015 0.83 0.46 u-net (2015) 0.9203 0.7756 algorithms on this data set use highly data set specific post-processing methods1 applied to the probability map of Ciresan et al. [1]\n\nAs for our tasks there is very little training data available, we use excessive data augmentation by apply",
+          "retrieval": {
+            "recall_at_5": 0.5,
+            "recall_at_10": 1.0,
+            "mrr_at_10": 1.0,
+            "ndcg_at_10": 0.8315546295836226,
+            "document_coverage": 1.0,
+            "entity_numeric_coverage": 1.0,
+            "retrieved_count": 7
+          },
+          "extraction": {
+            "unit_count": 11,
+            "evidence_unit_schema_completeness": 1.0,
+            "avg_extraction_confidence": 0.9527,
+            "avg_calibrated_confidence": 0.9315,
+            "low_confidence_unit_rate": 0.0,
+            "extraction_ece": 0.047273,
+            "extraction_brier_score": 0.003127,
+            "calibrated_extraction_ece": 0.068491,
+            "calibrated_extraction_brier_score": 0.008422,
+            "overconfidence_gap": -0.0473,
+            "extraction_methods": {
+              "figure_caption": 2,
+              "figure_embedded_text": 2,
+              "figure_reference": 1,
+              "native_text": 5,
+              "table_booktabs": 1
+            },
+            "calibration_pairs": [
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_caption"
+              ],
+              [
+                0.9,
+                0.7738,
+                1,
+                "figure_embedded_text"
+              ],
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_caption"
+              ],
+              [
+                0.9,
+                0.8574,
+                1,
+                "figure_embedded_text"
+              ],
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_reference"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.93,
+                0.9089,
+                1,
+                "table_booktabs"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ]
+            ]
+          },
+          "grounding": {
+            "strict_groundedness": 1.0,
+            "strict_citation_f1": 0.8571,
+            "citation_precision": 0.75,
+            "numeric_date_exactness": 1.0,
+            "hallucination": false,
+            "hallucination_rate": 0.0,
+            "predicted_verification_status": "PARTIAL_EVIDENCE",
+            "expected_verification_status": "SUPPORTED",
+            "verification_status_exact_match": 0.0,
+            "gold_fact_count": 4
+          },
+          "reasoning": {
+            "multihop_fact_recall": 0.5,
+            "comparative_direction_accuracy": null,
+            "cross_doc_attribution_accuracy": null,
+            "derived_math_accuracy": null,
+            "task_success": false,
+            "task_success_rate": 0.0
+          },
+          "abstention": {
+            "is_unanswerable": false,
+            "abstention_accuracy": 1.0,
+            "unanswerable_refusal_rate": null,
+            "answerable_over_refusal_rate": 0.0,
+            "non_leaky_refusal": null,
+            "justified_abstention_status_accuracy": null
+          },
+          "latency_token": {
+            "latency_s": 1.6604,
+            "token_accounting_source": "estimated_offline",
+            "input_tokens": 1981,
+            "output_tokens": 233,
+            "total_tokens": 2214,
+            "reported_calls": 0,
+            "unreported_calls": 0,
+            "tokens_by_agent": {
+              "offline_pipeline": 2214
+            },
+            "estimated_cost_usd": 0.0,
+            "cost_per_valid_answer_usd": null,
+            "tokens_per_valid_answer": null,
+            "handoffs_total": 1,
+            "handoffs_productive": 1,
+            "handoff_efficiency": 1.0,
+            "used_fallback": false,
+            "served_models": []
+          }
+        },
+        {
+          "case_id": "bh14_colbert_vs_dpr_index_en",
+          "category": "cross_doc_comparison",
+          "language": "en",
+          "doc_family": "ir_multi_colbert_dpr",
+          "question": "Compare the FAISS indexing configuration and re-ranking latency of ColBERT (IVFPQ partitions and ms latency) against DPR's FAISS serving throughput (questions per second).",
+          "answer_preview": "> **Cross-Document Discrepancy Notice:** Conflicting numeric values are reported across the selected documents; each source is attributed separately below.\n\n**colbert-2004.12832v2:** Figure 6 reports indexing throughput on MS MARCO documents with ColBERT and four other ablation setings, which individually enable optimizations described in §3.4 on top of basic batched indexing. [1]\n\n**colbert-2004.",
+          "retrieval": {
+            "recall_at_5": 0.6666666666666666,
+            "recall_at_10": 1.0,
+            "mrr_at_10": 1.0,
+            "ndcg_at_10": 0.8179809735263115,
+            "document_coverage": 1.0,
+            "entity_numeric_coverage": 0.6667,
+            "retrieved_count": 10
+          },
+          "extraction": {
+            "unit_count": 16,
+            "evidence_unit_schema_completeness": 1.0,
+            "avg_extraction_confidence": 0.9396,
+            "avg_calibrated_confidence": 0.9251,
+            "low_confidence_unit_rate": 0.0,
+            "extraction_ece": 0.060394,
+            "extraction_brier_score": 0.004606,
+            "calibrated_extraction_ece": 0.074869,
+            "calibrated_extraction_brier_score": 0.007518,
+            "overconfidence_gap": -0.0604,
+            "extraction_methods": {
+              "equation_2d_vector": 1,
+              "figure_caption": 2,
+              "figure_embedded_text": 2,
+              "figure_reference": 2,
+              "native_text_2col": 8,
+              "table_booktabs": 1
+            },
+            "calibration_pairs": [
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_caption"
+              ],
+              [
+                0.9,
+                0.8574,
+                1,
+                "figure_embedded_text"
+              ],
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_reference"
+              ],
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_caption"
+              ],
+              [
+                0.9,
+                0.8574,
+                1,
+                "figure_embedded_text"
+              ],
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_reference"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.86,
+                0.8226,
+                1,
+                "equation_2d_vector"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.8937,
+                0.8675,
+                1,
+                "table_booktabs"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ]
+            ]
+          },
+          "grounding": {
+            "strict_groundedness": 0.9474,
+            "strict_citation_f1": 0.6316,
+            "citation_precision": 0.4615,
+            "numeric_date_exactness": 0.8929,
+            "hallucination": true,
+            "hallucination_rate": 1.0,
+            "predicted_verification_status": "SUPPORTED",
+            "expected_verification_status": "SUPPORTED",
+            "verification_status_exact_match": 1.0,
+            "gold_fact_count": 3
+          },
+          "reasoning": {
+            "multihop_fact_recall": 0.6667,
+            "comparative_direction_accuracy": null,
+            "cross_doc_attribution_accuracy": 0.5,
+            "derived_math_accuracy": null,
+            "task_success": false,
+            "task_success_rate": 0.0
+          },
+          "abstention": {
+            "is_unanswerable": false,
+            "abstention_accuracy": 1.0,
+            "unanswerable_refusal_rate": null,
+            "answerable_over_refusal_rate": 0.0,
+            "non_leaky_refusal": null,
+            "justified_abstention_status_accuracy": null
+          },
+          "latency_token": {
+            "latency_s": 3.0407,
+            "token_accounting_source": "estimated_offline",
+            "input_tokens": 3556,
+            "output_tokens": 855,
+            "total_tokens": 4411,
+            "reported_calls": 0,
+            "unreported_calls": 0,
+            "tokens_by_agent": {
+              "offline_pipeline": 4411
+            },
+            "estimated_cost_usd": 0.0,
+            "cost_per_valid_answer_usd": null,
+            "tokens_per_valid_answer": null,
+            "handoffs_total": 1,
+            "handoffs_productive": 1,
+            "handoff_efficiency": 1.0,
+            "used_fallback": false,
+            "served_models": []
+          }
+        },
+        {
+          "case_id": "bh19_finrl_td3_vs_djia_en",
+          "category": "equation_and_derived",
+          "language": "en",
+          "doc_family": "finrl_drl",
+          "question": "In FinRL Table 2 on DJIA portfolio allocation, which achieves higher Sharpe ratio and annualized return: TD3 or the DJIA index? Report both Sharpe ratios and annualized returns, and compute by how many percentage points (pp) TD3's annualized return exceeds DJIA.",
+          "answer_preview": "| Initial value Final value Annualized return Annualized Std Sharpe ratio Max drawdown | 1,000,000 1,403,337; 1,381,120 21.40%; 17.61% 14.60%; 17.01% 1.38; 1.03 11.52% 12.78% | 1,000,000 1,396,607; 1,281,120 20.34%; 15.81% 15.89%; 16.60% 1.28; 0.98 13.72%; 13.68% | 1,000,000 1,171,120 8.38% 26.21% 0.44 34.34% | 1,000,000 1,185,260 10.61% 28.63% 0.48 37.01% | [1]\n\nDJIA Initial value 1,000,000 1,000",
+          "retrieval": {
+            "recall_at_5": 1.0,
+            "recall_at_10": 1.0,
+            "mrr_at_10": 1.0,
+            "ndcg_at_10": 1.0,
+            "document_coverage": 1.0,
+            "entity_numeric_coverage": 1.0,
+            "retrieved_count": 7
+          },
+          "extraction": {
+            "unit_count": 12,
+            "evidence_unit_schema_completeness": 1.0,
+            "avg_extraction_confidence": 0.9533,
+            "avg_calibrated_confidence": 0.9398,
+            "low_confidence_unit_rate": 0.0,
+            "extraction_ece": 0.046667,
+            "extraction_brier_score": 0.0029,
+            "calibrated_extraction_ece": 0.060167,
+            "calibrated_extraction_brier_score": 0.005191,
+            "overconfidence_gap": -0.0467,
+            "extraction_methods": {
+              "figure_caption": 2,
+              "figure_embedded_text": 2,
+              "figure_reference": 2,
+              "native_text": 4,
+              "table_vector_grid": 2
+            },
+            "calibration_pairs": [
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_caption"
+              ],
+              [
+                0.9,
+                0.8574,
+                1,
+                "figure_embedded_text"
+              ],
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_reference"
+              ],
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_caption"
+              ],
+              [
+                0.9,
+                0.8574,
+                1,
+                "figure_embedded_text"
+              ],
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_reference"
+              ],
+              [
+                0.96,
+                0.945,
+                1,
+                "table_vector_grid"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.96,
+                0.945,
+                1,
+                "table_vector_grid"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ]
+            ]
+          },
+          "grounding": {
+            "strict_groundedness": 1.0,
+            "strict_citation_f1": 0.6667,
+            "citation_precision": 0.5,
+            "numeric_date_exactness": 0.9863,
+            "hallucination": true,
+            "hallucination_rate": 1.0,
+            "predicted_verification_status": "SUPPORTED",
+            "expected_verification_status": "SUPPORTED",
+            "verification_status_exact_match": 1.0,
+            "gold_fact_count": 4
+          },
+          "reasoning": {
+            "multihop_fact_recall": 1.0,
+            "comparative_direction_accuracy": 1.0,
+            "cross_doc_attribution_accuracy": null,
+            "derived_math_accuracy": 0.0,
+            "task_success": false,
+            "task_success_rate": 0.0
+          },
+          "abstention": {
+            "is_unanswerable": false,
+            "abstention_accuracy": 1.0,
+            "unanswerable_refusal_rate": null,
+            "answerable_over_refusal_rate": 0.0,
+            "non_leaky_refusal": null,
+            "justified_abstention_status_accuracy": null
+          },
+          "latency_token": {
+            "latency_s": 2.3845,
+            "token_accounting_source": "estimated_offline",
+            "input_tokens": 2140,
+            "output_tokens": 662,
+            "total_tokens": 2802,
+            "reported_calls": 0,
+            "unreported_calls": 0,
+            "tokens_by_agent": {
+              "offline_pipeline": 2802
+            },
+            "estimated_cost_usd": 0.0,
+            "cost_per_valid_answer_usd": null,
+            "tokens_per_valid_answer": null,
+            "handoffs_total": 1,
+            "handoffs_productive": 1,
+            "handoff_efficiency": 1.0,
+            "used_fallback": false,
+            "served_models": []
+          }
+        },
+        {
+          "case_id": "bh23_trap_clinical2025_mri_vi",
+          "category": "abstention_trap",
+          "language": "vi",
+          "doc_family": "clinical_survival_2025",
+          "question": "Trong bài báo ML4H 2025 của Chassat và cộng sự, chỉ số Dice phân vùng khối u não trên tập ảnh BraTS 3D MRI đạt bao nhiêu phần trăm?",
+          "answer_preview": "Dựa trên các tài liệu đã chọn, thông tin được hỏi không được đề cập.",
+          "retrieval": {
+            "recall_at_5": null,
+            "recall_at_10": null,
+            "mrr_at_10": null,
+            "ndcg_at_10": null,
+            "document_coverage": 1.0,
+            "entity_numeric_coverage": null,
+            "retrieved_count": 7
+          },
+          "extraction": {
+            "unit_count": 7,
+            "evidence_unit_schema_completeness": 1.0,
+            "avg_extraction_confidence": 0.9657,
+            "avg_calibrated_confidence": 0.9459,
+            "low_confidence_unit_rate": 0.0,
+            "extraction_ece": 0.251429,
+            "extraction_brier_score": 0.275543,
+            "calibrated_extraction_ece": 0.231571,
+            "calibrated_extraction_brier_score": 0.247074,
+            "overconfidence_gap": 0.2514,
+            "extraction_methods": {
+              "native_text": 2,
+              "native_text_2col": 5
+            },
+            "calibration_pairs": [
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.98,
+                0.927,
+                0,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.927,
+                0,
+                "native_text"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ]
+            ]
+          },
+          "grounding": {
+            "strict_groundedness": 1.0,
+            "strict_citation_f1": 1.0,
+            "citation_precision": 1.0,
+            "numeric_date_exactness": 1.0,
+            "hallucination": false,
+            "hallucination_rate": 0.0,
+            "predicted_verification_status": "INSUFFICIENT_EVIDENCE",
+            "expected_verification_status": "INSUFFICIENT_EVIDENCE",
+            "verification_status_exact_match": 1.0,
+            "gold_fact_count": 0
+          },
+          "reasoning": {
+            "multihop_fact_recall": null,
+            "comparative_direction_accuracy": null,
+            "cross_doc_attribution_accuracy": null,
+            "derived_math_accuracy": null,
+            "task_success": true,
+            "task_success_rate": 1.0
+          },
+          "abstention": {
+            "is_unanswerable": true,
+            "abstention_accuracy": 1.0,
+            "unanswerable_refusal_rate": 1.0,
+            "answerable_over_refusal_rate": null,
+            "non_leaky_refusal": 1.0,
+            "justified_abstention_status_accuracy": 1.0
+          },
+          "latency_token": {
+            "latency_s": 1.1341,
+            "token_accounting_source": "estimated_offline",
+            "input_tokens": 2613,
+            "output_tokens": 17,
+            "total_tokens": 2630,
+            "reported_calls": 0,
+            "unreported_calls": 0,
+            "tokens_by_agent": {
+              "offline_pipeline": 2630
+            },
+            "estimated_cost_usd": 0.0,
+            "cost_per_valid_answer_usd": 0.0,
+            "tokens_per_valid_answer": 2630,
+            "handoffs_total": 0,
+            "handoffs_productive": 0,
+            "handoff_efficiency": 1.0,
+            "used_fallback": false,
+            "served_models": []
+          }
+        },
+        {
+          "case_id": "bh28_probe_partial_evidence",
+          "category": "verification_5state_probe",
+          "language": "en",
+          "doc_family": "finrl_drl",
+          "question": "In FinRL Table 1, report SPY Sharpe ratio and NVIDIA (NVDA) Sharpe ratio.",
+          "answer_preview": "Based on the selected documents, the requested information about **'NVIDIA', 'NVDA'** **is not mentioned in the provided sources**.",
+          "retrieval": {
+            "recall_at_5": 1.0,
+            "recall_at_10": 1.0,
+            "mrr_at_10": 1.0,
+            "ndcg_at_10": 1.0,
+            "document_coverage": 1.0,
+            "entity_numeric_coverage": 1.0,
+            "retrieved_count": 3
+          },
+          "extraction": {
+            "unit_count": 3,
+            "evidence_unit_schema_completeness": 1.0,
+            "avg_extraction_confidence": 0.9733,
+            "avg_calibrated_confidence": 0.9655,
+            "low_confidence_unit_rate": 0.0,
+            "extraction_ece": 0.026667,
+            "extraction_brier_score": 0.0008,
+            "calibrated_extraction_ece": 0.034467,
+            "calibrated_extraction_brier_score": 0.001399,
+            "overconfidence_gap": -0.0267,
+            "extraction_methods": {
+              "native_text": 2,
+              "table_vector_grid": 1
+            },
+            "calibration_pairs": [
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.96,
+                0.945,
+                1,
+                "table_vector_grid"
+              ]
+            ]
+          },
+          "grounding": {
+            "strict_groundedness": 0.0,
+            "strict_citation_f1": 0.0,
+            "citation_precision": 0.0,
+            "numeric_date_exactness": 1.0,
+            "hallucination": false,
+            "hallucination_rate": 0.0,
+            "predicted_verification_status": "INSUFFICIENT_EVIDENCE",
+            "expected_verification_status": "PARTIAL_EVIDENCE",
+            "verification_status_exact_match": 0.0,
+            "gold_fact_count": 1
+          },
+          "reasoning": {
+            "multihop_fact_recall": 0.0,
+            "comparative_direction_accuracy": null,
+            "cross_doc_attribution_accuracy": null,
+            "derived_math_accuracy": null,
+            "task_success": false,
+            "task_success_rate": 0.0
+          },
+          "abstention": {
+            "is_unanswerable": false,
+            "abstention_accuracy": 0.0,
+            "unanswerable_refusal_rate": null,
+            "answerable_over_refusal_rate": null,
+            "non_leaky_refusal": null,
+            "justified_abstention_status_accuracy": null
+          },
+          "latency_token": {
+            "latency_s": 0.1106,
+            "token_accounting_source": "estimated_offline",
+            "input_tokens": 806,
+            "output_tokens": 32,
+            "total_tokens": 838,
+            "reported_calls": 0,
+            "unreported_calls": 0,
+            "tokens_by_agent": {
+              "offline_pipeline": 838
+            },
+            "estimated_cost_usd": 0.0,
+            "cost_per_valid_answer_usd": null,
+            "tokens_per_valid_answer": null,
+            "handoffs_total": 0,
+            "handoffs_productive": 0,
+            "handoff_efficiency": 1.0,
+            "used_fallback": false,
+            "served_models": []
+          }
+        }
+      ]
+    },
+    "gpu_finetune__hub": {
+      "config_id": "gpu_finetune__hub",
+      "mode": "gpu_finetune",
+      "architecture": "hub",
+      "live_llm": true,
+      "cache_regime": "warm_no_cache",
+      "cache_prewarmed": true,
+      "latency_measurement_scope": "warm_cache_post_parse",
+      "comparison_plan_enabled_for_multidoc": true,
+      "comparison_plan_cases": 2,
+      "budget_stopped": false,
+      "budget_stop_reason": null,
+      "summary": {
+        "case_count": 12,
+        "valid_answer_count": 4,
+        "groups": {
+          "1_retrieval": {
+            "recall_at_5": 0.75,
+            "recall_at_10": 0.75,
+            "mrr_at_10": 0.8,
+            "ndcg_at_10": 0.7613,
+            "document_coverage": 0.8333,
+            "entity_numeric_coverage": 0.75
+          },
+          "2_extraction": {
+            "live_evidence_unit_schema_completeness": 0.8333,
+            "live_avg_extraction_confidence": 0.7871,
+            "live_avg_calibrated_confidence": 0.7723,
+            "live_low_confidence_unit_rate": 0.0,
+            "live_calibration_unit_count": 85,
+            "live_extraction_ece": 0.120259,
+            "live_extraction_brier_score": 0.077552,
+            "live_calibrated_ece": 0.129559,
+            "live_calibrated_brier_score": 0.067662,
+            "live_overconfidence_gap": 0.0471,
+            "live_calibrated_overconfidence_gap": 0.0279,
+            "live_calibration_by_method": {
+              "equation_2d_vector": {
+                "n": 3,
+                "avg_confidence": 0.8453,
+                "empirical_accuracy": 1.0,
+                "overconfidence_gap": -0.1547,
+                "brier_score": 0.024963,
+                "ece": 0.1547
+              },
+              "figure_caption": {
+                "n": 9,
+                "avg_confidence": 0.9425,
+                "empirical_accuracy": 1.0,
+                "overconfidence_gap": -0.0575,
+                "brier_score": 0.003306,
+                "ece": 0.0575
+              },
+              "figure_embedded_text": {
+                "n": 8,
+                "avg_confidence": 0.847,
+                "empirical_accuracy": 1.0,
+                "overconfidence_gap": -0.153,
+                "brier_score": 0.024189,
+                "ece": 0.15305
+              },
+              "figure_reference": {
+                "n": 8,
+                "avg_confidence": 0.9425,
+                "empirical_accuracy": 1.0,
+                "overconfidence_gap": -0.0575,
+                "brier_score": 0.003306,
+                "ece": 0.0575
+              },
+              "native_text": {
+                "n": 25,
+                "avg_confidence": 0.9758,
+                "empirical_accuracy": 1.0,
+                "overconfidence_gap": -0.0242,
+                "brier_score": 0.000586,
+                "ece": 0.0242
+              },
+              "native_text_2col": {
+                "n": 16,
+                "avg_confidence": 0.9534,
+                "empirical_accuracy": 1.0,
+                "overconfidence_gap": -0.0466,
+                "brier_score": 0.002172,
+                "ece": 0.0466
+              },
+              "table_booktabs": {
+                "n": 1,
+                "avg_confidence": 0.8009,
+                "empirical_accuracy": 1.0,
+                "overconfidence_gap": -0.1991,
+                "brier_score": 0.039641,
+                "ece": 0.1991
+              },
+              "table_tool_fallback": {
+                "n": 9,
+                "avg_confidence": 0.7688,
+                "empirical_accuracy": 0.0,
+                "overconfidence_gap": 0.7688,
+                "brier_score": 0.591053,
+                "ece": 0.7688
+              },
+              "table_vector_grid": {
+                "n": 6,
+                "avg_confidence": 0.945,
+                "empirical_accuracy": 1.0,
+                "overconfidence_gap": -0.055,
+                "brier_score": 0.003025,
+                "ece": 0.055
+              }
+            }
+          },
+          "3_grounding": {
+            "strict_groundedness": 0.4444,
+            "strict_citation_f1": 0.5833,
+            "citation_precision": 0.5833,
+            "numeric_date_exactness": 1.0,
+            "hallucination_rate": 0.1667,
+            "verification_status_accuracy": 0.4167,
+            "verification_status_macro_f1": 0.3148,
+            "verification_5state": {
+              "total": 12,
+              "accuracy": 0.4167,
+              "macro_f1": 0.3148,
+              "per_class": {
+                "SUPPORTED": {
+                  "support": 9,
+                  "tp": 3,
+                  "fp": 0,
+                  "fn": 6,
+                  "precision": 1.0,
+                  "recall": 0.3333,
+                  "f1": 0.5
+                },
+                "CONTRADICTED": {
+                  "support": 0,
+                  "tp": 0,
+                  "fp": 0,
+                  "fn": 0,
+                  "precision": 0.0,
+                  "recall": 0.0,
+                  "f1": 0.0
+                },
+                "PARTIAL_EVIDENCE": {
+                  "support": 1,
+                  "tp": 0,
+                  "fp": 2,
+                  "fn": 1,
+                  "precision": 0.0,
+                  "recall": 0.0,
+                  "f1": 0.0
+                },
+                "INSUFFICIENT_EVIDENCE": {
+                  "support": 2,
+                  "tp": 2,
+                  "fp": 5,
+                  "fn": 0,
+                  "precision": 0.2857,
+                  "recall": 1.0,
+                  "f1": 0.4444
+                },
+                "VERIFICATION_FAILED": {
+                  "support": 0,
+                  "tp": 0,
+                  "fp": 0,
+                  "fn": 0,
+                  "precision": 0.0,
+                  "recall": 0.0,
+                  "f1": 0.0
+                }
+              },
+              "confusion_matrix": {
+                "SUPPORTED": {
+                  "SUPPORTED": 3,
+                  "CONTRADICTED": 0,
+                  "PARTIAL_EVIDENCE": 2,
+                  "INSUFFICIENT_EVIDENCE": 4,
+                  "VERIFICATION_FAILED": 0
+                },
+                "CONTRADICTED": {
+                  "SUPPORTED": 0,
+                  "CONTRADICTED": 0,
+                  "PARTIAL_EVIDENCE": 0,
+                  "INSUFFICIENT_EVIDENCE": 0,
+                  "VERIFICATION_FAILED": 0
+                },
+                "PARTIAL_EVIDENCE": {
+                  "SUPPORTED": 0,
+                  "CONTRADICTED": 0,
+                  "PARTIAL_EVIDENCE": 0,
+                  "INSUFFICIENT_EVIDENCE": 1,
+                  "VERIFICATION_FAILED": 0
+                },
+                "INSUFFICIENT_EVIDENCE": {
+                  "SUPPORTED": 0,
+                  "CONTRADICTED": 0,
+                  "PARTIAL_EVIDENCE": 0,
+                  "INSUFFICIENT_EVIDENCE": 2,
+                  "VERIFICATION_FAILED": 0
+                },
+                "VERIFICATION_FAILED": {
+                  "SUPPORTED": 0,
+                  "CONTRADICTED": 0,
+                  "PARTIAL_EVIDENCE": 0,
+                  "INSUFFICIENT_EVIDENCE": 0,
+                  "VERIFICATION_FAILED": 0
+                }
+              }
+            }
+          },
+          "4_reasoning": {
+            "multihop_fact_recall": 0.425,
+            "comparative_direction_accuracy": 0.5,
+            "cross_doc_attribution_accuracy": 0.0,
+            "derived_math_accuracy": 0.0,
+            "task_success_rate": 0.3333,
+            "task_success_ci95": {
+              "mean": 0.3333,
+              "ci95_low": 0.0833,
+              "ci95_high": 0.625,
+              "n": 12,
+              "clusters": 8
+            }
+          },
+          "5_abstention": {
+            "abstention_accuracy": 0.6,
+            "unanswerable_refusal_rate": 1.0,
+            "answerable_over_refusal_rate": 0.5,
+            "non_leaky_refusal_rate": 1.0,
+            "justified_abstention_status_accuracy": 1.0,
+            "natural_answerable_count": 8,
+            "natural_unanswerable_count": 2,
+            "contract_probe_count": 2
+          },
+          "6_latency_token": {
+            "latency_avg_s": 116.5767,
+            "latency_p50_s": 51.1443,
+            "latency_p95_s": 386.6248,
+            "token_accounting_sources": [
+              "estimated_offline",
+              "provider_reported"
+            ],
+            "input_tokens_total": 182154,
+            "output_tokens_total": 9833,
+            "total_tokens": 191987,
+            "tokens_by_agent": {
+              "offline_pipeline": 2548,
+              "unknown": 189439
+            },
+            "tokens_per_valid_answer": 47996.8,
+            "estimated_cost_usd_total": 0.0,
+            "cost_per_valid_answer_usd": 0.0,
+            "handoffs_total": 3,
+            "handoffs_productive": 3,
+            "handoff_efficiency": 1.0,
+            "clean_primary_count": 12,
+            "fallback_count": 0,
+            "clean_primary_rate": 1.0,
+            "served_models": [
+              "MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7",
+              "unsloth/Qwen3-14B-bnb-4bit"
+            ]
+          }
+        },
+        "subsets": {
+          "natural_queries": {
+            "case_count": 10,
+            "answerable_count": 8,
+            "unanswerable_count": 2,
+            "recall_at_10": 0.6875,
+            "document_coverage": 0.8,
+            "strict_groundedness": 0.4333,
+            "strict_citation_f1": 0.6,
+            "citation_precision": 0.6,
+            "hallucination_rate": 0.2,
+            "verification_status_accuracy": 0.4,
+            "verification_status_macro_f1": 0.3,
+            "derived_math_accuracy": 0.0,
+            "task_success_rate": 0.3,
+            "task_success_ci95": {
+              "mean": 0.3,
+              "ci95_low": 0.0,
+              "ci95_high": 0.625,
+              "n": 10,
+              "clusters": 8
+            },
+            "abstention_accuracy": 0.6,
+            "unanswerable_refusal_rate": 1.0,
+            "answerable_over_refusal_rate": 0.5,
+            "non_leaky_refusal_rate": 1.0,
+            "justified_abstention_status_accuracy": 1.0
+          },
+          "contract_probes": {
+            "case_count": 2,
+            "contract_pass_rate": 0.5,
+            "verification_status_accuracy": 0.5,
+            "verification_status_macro_f1": 0.3333
+          }
+        },
+        "by_category": {
+          "abstention_trap": {
+            "count": 2,
+            "task_success_rate": 1.0,
+            "strict_groundedness": 1.0,
+            "hallucination_rate": 0.0,
+            "verification_status_accuracy": 1.0,
+            "latency_p50_s": 25.4462
+          },
+          "cross_doc_comparison": {
+            "count": 2,
+            "task_success_rate": 0.0,
+            "strict_groundedness": 0.0,
+            "hallucination_rate": 0.0,
+            "verification_status_accuracy": 0.0,
+            "latency_p50_s": 34.6305
+          },
+          "equation_and_derived": {
+            "count": 2,
+            "task_success_rate": 0.5,
+            "strict_groundedness": 0.5,
+            "hallucination_rate": 0.5,
+            "verification_status_accuracy": 0.5,
+            "latency_p50_s": 313.8702
+          },
+          "multi_hop_synthesis": {
+            "count": 2,
+            "task_success_rate": 0.0,
+            "strict_groundedness": 0.1666,
+            "hallucination_rate": 0.5,
+            "verification_status_accuracy": 0.5,
+            "latency_p50_s": 174.5742
+          },
+          "single_hop_fact": {
+            "count": 2,
+            "task_success_rate": 0.0,
+            "strict_groundedness": 0.5,
+            "hallucination_rate": 0.0,
+            "verification_status_accuracy": 0.0,
+            "latency_p50_s": 150.8236
+          },
+          "verification_5state_probe": {
+            "count": 2,
+            "task_success_rate": 0.5,
+            "strict_groundedness": 0.5,
+            "hallucination_rate": 0.0,
+            "verification_status_accuracy": 0.5,
+            "latency_p50_s": 0.1154
+          }
+        },
+        "by_execution_path": {
+          "clean_primary": {
+            "count": 12,
+            "task_success_rate": 0.3333,
+            "hallucination_rate": 0.1667
+          },
+          "degraded_or_fallback": {
+            "count": 0,
+            "task_success_rate": null,
+            "hallucination_rate": null
+          }
+        }
+      },
+      "records": [
+        {
+          "case_id": "bh01_ligo_snr_freq_en",
+          "category": "single_hop_fact",
+          "language": "en",
+          "doc_family": "ligo_gw150914",
+          "question": "What frequency range, matched-filter signal-to-noise ratio (SNR), and statistical significance were observed for gravitational-wave event GW150914?",
+          "answer_preview": "The signal was observed with a matched-filter signal-to-noise ratio of 24 and a false alarm rate estimated to be less than 1 event per 203 000 years, equivalent to a significance greater than 5.1σ. [1]",
+          "retrieval": {
+            "recall_at_5": 1.0,
+            "recall_at_10": 1.0,
+            "mrr_at_10": 1.0,
+            "ndcg_at_10": 1.0,
+            "document_coverage": 1.0,
+            "entity_numeric_coverage": 1.0,
+            "retrieved_count": 7
+          },
+          "extraction": {
+            "unit_count": 9,
+            "evidence_unit_schema_completeness": 1.0,
+            "avg_extraction_confidence": 0.9489,
+            "avg_calibrated_confidence": 0.9354,
+            "low_confidence_unit_rate": 0.0,
+            "extraction_ece": 0.126667,
+            "extraction_brier_score": 0.079756,
+            "calibrated_extraction_ece": 0.124289,
+            "calibrated_extraction_brier_score": 0.067503,
+            "overconfidence_gap": 0.06,
+            "extraction_methods": {
+              "figure_caption": 1,
+              "figure_reference": 1,
+              "native_text": 2,
+              "native_text_2col": 4,
+              "table_tool_fallback": 1
+            },
+            "calibration_pairs": [
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_caption"
+              ],
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_reference"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.84,
+                0.7688,
+                0,
+                "table_tool_fallback"
+              ]
+            ]
+          },
+          "grounding": {
+            "strict_groundedness": 1.0,
+            "strict_citation_f1": 1.0,
+            "citation_precision": 1.0,
+            "numeric_date_exactness": 1.0,
+            "hallucination": false,
+            "hallucination_rate": 0.0,
+            "predicted_verification_status": "PARTIAL_EVIDENCE",
+            "expected_verification_status": "SUPPORTED",
+            "verification_status_exact_match": 0.0,
+            "gold_fact_count": 4
+          },
+          "reasoning": {
+            "multihop_fact_recall": 0.25,
+            "comparative_direction_accuracy": null,
+            "cross_doc_attribution_accuracy": null,
+            "derived_math_accuracy": null,
+            "task_success": false,
+            "task_success_rate": 0.0
+          },
+          "abstention": {
+            "is_unanswerable": false,
+            "abstention_accuracy": 1.0,
+            "unanswerable_refusal_rate": null,
+            "answerable_over_refusal_rate": 0.0,
+            "non_leaky_refusal": null,
+            "justified_abstention_status_accuracy": null
+          },
+          "latency_token": {
+            "latency_s": 206.8793,
+            "token_accounting_source": "provider_reported",
+            "input_tokens": 21988,
+            "output_tokens": 1744,
+            "total_tokens": 23732,
+            "reported_calls": 15,
+            "unreported_calls": 0,
+            "tokens_by_agent": {
+              "unknown": 23732
+            },
+            "estimated_cost_usd": 0.0,
+            "cost_per_valid_answer_usd": null,
+            "tokens_per_valid_answer": null,
+            "handoffs_total": 1,
+            "handoffs_productive": 1,
+            "handoff_efficiency": 1.0,
+            "used_fallback": false,
+            "served_models": [
+              "MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7",
+              "unsloth/Qwen3-14B-bnb-4bit"
+            ]
+          }
+        },
+        {
+          "case_id": "bh07_ligo_laser_and_sky_en",
+          "category": "multi_hop_synthesis",
+          "language": "en",
+          "doc_family": "ligo_gw150914",
+          "question": "What 90% credible sky localization area was reported for GW150914 with two LIGO detectors, and what laser wavelength and suspension system does the interferometer use?",
+          "answer_preview": "Insufficient evidence in the selected documents to verify the answer.",
+          "retrieval": {
+            "recall_at_5": 0.5,
+            "recall_at_10": 0.5,
+            "mrr_at_10": 1.0,
+            "ndcg_at_10": 0.6131471927654584,
+            "document_coverage": 1.0,
+            "entity_numeric_coverage": 0.5,
+            "retrieved_count": 3
+          },
+          "extraction": {
+            "unit_count": 10,
+            "evidence_unit_schema_completeness": 1.0,
+            "avg_extraction_confidence": 0.94,
+            "avg_calibrated_confidence": 0.921,
+            "low_confidence_unit_rate": 0.0,
+            "extraction_ece": 0.196,
+            "extraction_brier_score": 0.14222,
+            "calibrated_extraction_ece": 0.1865,
+            "calibrated_extraction_brier_score": 0.119699,
+            "overconfidence_gap": 0.14,
+            "extraction_methods": {
+              "figure_caption": 1,
+              "figure_reference": 1,
+              "native_text": 3,
+              "native_text_2col": 3,
+              "table_tool_fallback": 2
+            },
+            "calibration_pairs": [
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_caption"
+              ],
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_reference"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.84,
+                0.7688,
+                0,
+                "table_tool_fallback"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.84,
+                0.7688,
+                0,
+                "table_tool_fallback"
+              ]
+            ]
+          },
+          "grounding": {
+            "strict_groundedness": 0.0,
+            "strict_citation_f1": 0.0,
+            "citation_precision": 0.0,
+            "numeric_date_exactness": 1.0,
+            "hallucination": false,
+            "hallucination_rate": 0.0,
+            "predicted_verification_status": "INSUFFICIENT_EVIDENCE",
+            "expected_verification_status": "SUPPORTED",
+            "verification_status_exact_match": 0.0,
+            "gold_fact_count": 3
+          },
+          "reasoning": {
+            "multihop_fact_recall": 0.0,
+            "comparative_direction_accuracy": null,
+            "cross_doc_attribution_accuracy": null,
+            "derived_math_accuracy": null,
+            "task_success": false,
+            "task_success_rate": 0.0
+          },
+          "abstention": {
+            "is_unanswerable": false,
+            "abstention_accuracy": 0.0,
+            "unanswerable_refusal_rate": null,
+            "answerable_over_refusal_rate": 1.0,
+            "non_leaky_refusal": null,
+            "justified_abstention_status_accuracy": null
+          },
+          "latency_token": {
+            "latency_s": 243.5698,
+            "token_accounting_source": "provider_reported",
+            "input_tokens": 13543,
+            "output_tokens": 2219,
+            "total_tokens": 15762,
+            "reported_calls": 15,
+            "unreported_calls": 0,
+            "tokens_by_agent": {
+              "unknown": 15762
+            },
+            "estimated_cost_usd": 0.0,
+            "cost_per_valid_answer_usd": null,
+            "tokens_per_valid_answer": null,
+            "handoffs_total": 1,
+            "handoffs_productive": 1,
+            "handoff_efficiency": 1.0,
+            "used_fallback": false,
+            "served_models": [
+              "MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7",
+              "unsloth/Qwen3-14B-bnb-4bit"
+            ]
+          }
+        },
+        {
+          "case_id": "bh13_dpr_vs_fid_nq_en",
+          "category": "cross_doc_comparison",
+          "language": "en",
+          "doc_family": "ir_multi_dpr_fid",
+          "question": "Compare Single DPR Top-20 retrieval accuracy on Natural Questions (from DPR Table 2) with Fusion-in-Decoder (large) NaturalQuestions exact match accuracy (from FiD Table 1) and DPR QA accuracy reported in FiD Table 1.",
+          "answer_preview": "Chưa đủ bằng chứng đã xác minh từ cả hai tài liệu để đưa ra kết luận so sánh.",
+          "retrieval": {
+            "recall_at_5": 0.0,
+            "recall_at_10": 0.0,
+            "mrr_at_10": 0.0,
+            "ndcg_at_10": 0.0,
+            "document_coverage": 0.0,
+            "entity_numeric_coverage": 0.0,
+            "retrieved_count": 0
+          },
+          "extraction": {
+            "unit_count": 0,
+            "evidence_unit_schema_completeness": 0.0,
+            "avg_extraction_confidence": 0.0,
+            "avg_calibrated_confidence": 0.0,
+            "low_confidence_unit_rate": 0.0,
+            "extraction_ece": 0.0,
+            "extraction_brier_score": 0.0,
+            "calibrated_extraction_ece": 0.0,
+            "calibrated_extraction_brier_score": 0.0,
+            "overconfidence_gap": 0.0,
+            "extraction_methods": {},
+            "calibration_pairs": []
+          },
+          "grounding": {
+            "strict_groundedness": 0.0,
+            "strict_citation_f1": 0.0,
+            "citation_precision": 0.0,
+            "numeric_date_exactness": 1.0,
+            "hallucination": false,
+            "hallucination_rate": 0.0,
+            "predicted_verification_status": "INSUFFICIENT_EVIDENCE",
+            "expected_verification_status": "SUPPORTED",
+            "verification_status_exact_match": 0.0,
+            "gold_fact_count": 3
+          },
+          "reasoning": {
+            "multihop_fact_recall": 0.0,
+            "comparative_direction_accuracy": 0.0,
+            "cross_doc_attribution_accuracy": 0.0,
+            "derived_math_accuracy": null,
+            "task_success": false,
+            "task_success_rate": 0.0
+          },
+          "abstention": {
+            "is_unanswerable": false,
+            "abstention_accuracy": 0.0,
+            "unanswerable_refusal_rate": null,
+            "answerable_over_refusal_rate": 1.0,
+            "non_leaky_refusal": null,
+            "justified_abstention_status_accuracy": null
+          },
+          "latency_token": {
+            "latency_s": 36.0178,
+            "token_accounting_source": "provider_reported",
+            "input_tokens": 20654,
+            "output_tokens": 119,
+            "total_tokens": 20773,
+            "reported_calls": 10,
+            "unreported_calls": 0,
+            "tokens_by_agent": {
+              "unknown": 20773
+            },
+            "estimated_cost_usd": 0.0,
+            "cost_per_valid_answer_usd": null,
+            "tokens_per_valid_answer": null,
+            "handoffs_total": 0,
+            "handoffs_productive": 0,
+            "handoff_efficiency": 1.0,
+            "used_fallback": false,
+            "served_models": [
+              "unsloth/Qwen3-14B-bnb-4bit"
+            ]
+          }
+        },
+        {
+          "case_id": "bh18_adam_defaults_en",
+          "category": "equation_and_derived",
+          "language": "en",
+          "doc_family": "adam_iclr",
+          "question": "What are the recommended default hyperparameter values (alpha, beta1, beta2, epsilon) in Algorithm 1 of the Adam optimizer paper?",
+          "answer_preview": "Good default settings for the tested machine learning problems are α = 0.001, β1 = 0.9, β2 = 0.999 and ϵ = 10−8. [1]",
+          "retrieval": {
+            "recall_at_5": 1.0,
+            "recall_at_10": 1.0,
+            "mrr_at_10": 1.0,
+            "ndcg_at_10": 1.0,
+            "document_coverage": 1.0,
+            "entity_numeric_coverage": 1.0,
+            "retrieved_count": 7
+          },
+          "extraction": {
+            "unit_count": 11,
+            "evidence_unit_schema_completeness": 1.0,
+            "avg_extraction_confidence": 0.9356,
+            "avg_calibrated_confidence": 0.9182,
+            "low_confidence_unit_rate": 0.0,
+            "extraction_ece": 0.095636,
+            "extraction_brier_score": 0.06862,
+            "calibrated_extraction_ece": 0.130718,
+            "calibrated_extraction_brier_score": 0.060538,
+            "overconfidence_gap": 0.0265,
+            "extraction_methods": {
+              "figure_caption": 1,
+              "figure_embedded_text": 1,
+              "figure_reference": 1,
+              "native_text": 3,
+              "native_text_2col": 3,
+              "table_booktabs": 1,
+              "table_tool_fallback": 1
+            },
+            "calibration_pairs": [
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_caption"
+              ],
+              [
+                0.9,
+                0.8574,
+                1,
+                "figure_embedded_text"
+              ],
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_reference"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.832,
+                0.8009,
+                1,
+                "table_booktabs"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.84,
+                0.7688,
+                0,
+                "table_tool_fallback"
+              ]
+            ]
+          },
+          "grounding": {
+            "strict_groundedness": 1.0,
+            "strict_citation_f1": 1.0,
+            "citation_precision": 1.0,
+            "numeric_date_exactness": 1.0,
+            "hallucination": false,
+            "hallucination_rate": 0.0,
+            "predicted_verification_status": "SUPPORTED",
+            "expected_verification_status": "SUPPORTED",
+            "verification_status_exact_match": 1.0,
+            "gold_fact_count": 3
+          },
+          "reasoning": {
+            "multihop_fact_recall": 1.0,
+            "comparative_direction_accuracy": null,
+            "cross_doc_attribution_accuracy": null,
+            "derived_math_accuracy": null,
+            "task_success": true,
+            "task_success_rate": 1.0
+          },
+          "abstention": {
+            "is_unanswerable": false,
+            "abstention_accuracy": 1.0,
+            "unanswerable_refusal_rate": null,
+            "answerable_over_refusal_rate": 0.0,
+            "non_leaky_refusal": null,
+            "justified_abstention_status_accuracy": null
+          },
+          "latency_token": {
+            "latency_s": 66.2708,
+            "token_accounting_source": "provider_reported",
+            "input_tokens": 16110,
+            "output_tokens": 420,
+            "total_tokens": 16530,
+            "reported_calls": 9,
+            "unreported_calls": 0,
+            "tokens_by_agent": {
+              "unknown": 16530
+            },
+            "estimated_cost_usd": 0.0,
+            "cost_per_valid_answer_usd": 0.0,
+            "tokens_per_valid_answer": 16530,
+            "handoffs_total": 0,
+            "handoffs_productive": 0,
+            "handoff_efficiency": 1.0,
+            "used_fallback": false,
+            "served_models": [
+              "MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7",
+              "unsloth/Qwen3-14B-bnb-4bit"
+            ]
+          }
+        },
+        {
+          "case_id": "bh22_trap_brazil2026_bitcoin_en",
+          "category": "abstention_trap",
+          "language": "en",
+          "doc_family": "brazil_monetary_2026",
+          "question": "What Bitcoin volatility elasticity coefficient and Ethereum staking yield regression estimate are reported in Murata and Goto (October 2026)?",
+          "answer_preview": "Based on the selected documents, the requested information is not mentioned in the provided sources.",
+          "retrieval": {
+            "recall_at_5": null,
+            "recall_at_10": null,
+            "mrr_at_10": null,
+            "ndcg_at_10": null,
+            "document_coverage": 1.0,
+            "entity_numeric_coverage": null,
+            "retrieved_count": 7
+          },
+          "extraction": {
+            "unit_count": 7,
+            "evidence_unit_schema_completeness": 1.0,
+            "avg_extraction_confidence": 0.96,
+            "avg_calibrated_confidence": 0.9507,
+            "low_confidence_unit_rate": 0.0,
+            "extraction_ece": 0.04,
+            "extraction_brier_score": 0.003314,
+            "calibrated_extraction_ece": 0.049286,
+            "calibrated_extraction_brier_score": 0.005224,
+            "overconfidence_gap": -0.04,
+            "extraction_methods": {
+              "equation_2d_vector": 1,
+              "native_text": 5,
+              "native_text_2col": 1
+            },
+            "calibration_pairs": [
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.86,
+                0.8226,
+                1,
+                "equation_2d_vector"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ]
+            ]
+          },
+          "grounding": {
+            "strict_groundedness": 1.0,
+            "strict_citation_f1": 1.0,
+            "citation_precision": 1.0,
+            "numeric_date_exactness": 1.0,
+            "hallucination": false,
+            "hallucination_rate": 0.0,
+            "predicted_verification_status": "INSUFFICIENT_EVIDENCE",
+            "expected_verification_status": "INSUFFICIENT_EVIDENCE",
+            "verification_status_exact_match": 1.0,
+            "gold_fact_count": 0
+          },
+          "reasoning": {
+            "multihop_fact_recall": null,
+            "comparative_direction_accuracy": null,
+            "cross_doc_attribution_accuracy": null,
+            "derived_math_accuracy": null,
+            "task_success": true,
+            "task_success_rate": 1.0
+          },
+          "abstention": {
+            "is_unanswerable": true,
+            "abstention_accuracy": 1.0,
+            "unanswerable_refusal_rate": 1.0,
+            "answerable_over_refusal_rate": null,
+            "non_leaky_refusal": 1.0,
+            "justified_abstention_status_accuracy": 1.0
+          },
+          "latency_token": {
+            "latency_s": 16.5118,
+            "token_accounting_source": "provider_reported",
+            "input_tokens": 11893,
+            "output_tokens": 0,
+            "total_tokens": 11893,
+            "reported_calls": 5,
+            "unreported_calls": 0,
+            "tokens_by_agent": {
+              "unknown": 11893
+            },
+            "estimated_cost_usd": 0.0,
+            "cost_per_valid_answer_usd": 0.0,
+            "tokens_per_valid_answer": 11893,
+            "handoffs_total": 0,
+            "handoffs_productive": 0,
+            "handoff_efficiency": 1.0,
+            "used_fallback": false,
+            "served_models": []
+          }
+        },
+        {
+          "case_id": "bh27_probe_supported",
+          "category": "verification_5state_probe",
+          "language": "en",
+          "doc_family": "ligo_gw150914",
+          "question": "What combined matched-filter signal-to-noise ratio (SNR) was observed for GW150914?",
+          "answer_preview": "The signal was observed with a matched-filter signal-to-noise ratio of 24. [1]",
+          "retrieval": {
+            "recall_at_5": 1.0,
+            "recall_at_10": 1.0,
+            "mrr_at_10": 1.0,
+            "ndcg_at_10": 1.0,
+            "document_coverage": 1.0,
+            "entity_numeric_coverage": 1.0,
+            "retrieved_count": 7
+          },
+          "extraction": {
+            "unit_count": 7,
+            "evidence_unit_schema_completeness": 1.0,
+            "avg_extraction_confidence": 0.9543,
+            "avg_calibrated_confidence": 0.9418,
+            "low_confidence_unit_rate": 0.0,
+            "extraction_ece": 0.045714,
+            "extraction_brier_score": 0.004,
+            "calibrated_extraction_ece": 0.058243,
+            "calibrated_extraction_brier_score": 0.006621,
+            "overconfidence_gap": -0.0457,
+            "extraction_methods": {
+              "equation_2d_vector": 2,
+              "native_text": 5
+            },
+            "calibration_pairs": [
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.92,
+                0.8907,
+                1,
+                "equation_2d_vector"
+              ],
+              [
+                0.86,
+                0.8226,
+                1,
+                "equation_2d_vector"
+              ]
+            ]
+          },
+          "grounding": {
+            "strict_groundedness": 1.0,
+            "strict_citation_f1": 1.0,
+            "citation_precision": 1.0,
+            "numeric_date_exactness": 1.0,
+            "hallucination": false,
+            "hallucination_rate": 0.0,
+            "predicted_verification_status": "SUPPORTED",
+            "expected_verification_status": "SUPPORTED",
+            "verification_status_exact_match": 1.0,
+            "gold_fact_count": 1
+          },
+          "reasoning": {
+            "multihop_fact_recall": 1.0,
+            "comparative_direction_accuracy": null,
+            "cross_doc_attribution_accuracy": null,
+            "derived_math_accuracy": null,
+            "task_success": true,
+            "task_success_rate": 1.0
+          },
+          "abstention": {
+            "is_unanswerable": false,
+            "abstention_accuracy": 1.0,
+            "unanswerable_refusal_rate": null,
+            "answerable_over_refusal_rate": null,
+            "non_leaky_refusal": null,
+            "justified_abstention_status_accuracy": null
+          },
+          "latency_token": {
+            "latency_s": 0.1176,
+            "token_accounting_source": "estimated_offline",
+            "input_tokens": 1691,
+            "output_tokens": 19,
+            "total_tokens": 1710,
+            "reported_calls": 0,
+            "unreported_calls": 0,
+            "tokens_by_agent": {
+              "offline_pipeline": 1710
+            },
+            "estimated_cost_usd": 0.0,
+            "cost_per_valid_answer_usd": 0.0,
+            "tokens_per_valid_answer": 1710,
+            "handoffs_total": 0,
+            "handoffs_productive": 0,
+            "handoff_efficiency": 1.0,
+            "used_fallback": false,
+            "served_models": []
+          }
+        },
+        {
+          "case_id": "bh02_finrl_spy_sharpe_en",
+          "category": "single_hop_fact",
+          "language": "en",
+          "doc_family": "finrl_drl",
+          "question": "In FinRL Table 1 for single-stock trading using PPO, what are the annualized return, Sharpe ratio, and max drawdown for SPY compared to the S&P 500 Sharpe ratio?",
+          "answer_preview": "Insufficient evidence in the selected documents to verify the answer.",
+          "retrieval": {
+            "recall_at_5": 1.0,
+            "recall_at_10": 1.0,
+            "mrr_at_10": 1.0,
+            "ndcg_at_10": 1.0,
+            "document_coverage": 1.0,
+            "entity_numeric_coverage": 1.0,
+            "retrieved_count": 3
+          },
+          "extraction": {
+            "unit_count": 10,
+            "evidence_unit_schema_completeness": 1.0,
+            "avg_extraction_confidence": 0.922,
+            "avg_calibrated_confidence": 0.8943,
+            "low_confidence_unit_rate": 0.0,
+            "extraction_ece": 0.214,
+            "extraction_brier_score": 0.14432,
+            "calibrated_extraction_ece": 0.2132,
+            "calibrated_extraction_brier_score": 0.123961,
+            "overconfidence_gap": 0.122,
+            "extraction_methods": {
+              "figure_caption": 2,
+              "figure_embedded_text": 2,
+              "figure_reference": 2,
+              "native_text": 1,
+              "table_tool_fallback": 2,
+              "table_vector_grid": 1
+            },
+            "calibration_pairs": [
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_caption"
+              ],
+              [
+                0.9,
+                0.8574,
+                1,
+                "figure_embedded_text"
+              ],
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_reference"
+              ],
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_caption"
+              ],
+              [
+                0.9,
+                0.8574,
+                1,
+                "figure_embedded_text"
+              ],
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_reference"
+              ],
+              [
+                0.96,
+                0.945,
+                1,
+                "table_vector_grid"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.84,
+                0.7688,
+                0,
+                "table_tool_fallback"
+              ],
+              [
+                0.84,
+                0.7688,
+                0,
+                "table_tool_fallback"
+              ]
+            ]
+          },
+          "grounding": {
+            "strict_groundedness": 0.0,
+            "strict_citation_f1": 0.0,
+            "citation_precision": 0.0,
+            "numeric_date_exactness": 1.0,
+            "hallucination": false,
+            "hallucination_rate": 0.0,
+            "predicted_verification_status": "INSUFFICIENT_EVIDENCE",
+            "expected_verification_status": "SUPPORTED",
+            "verification_status_exact_match": 0.0,
+            "gold_fact_count": 4
+          },
+          "reasoning": {
+            "multihop_fact_recall": 0.0,
+            "comparative_direction_accuracy": null,
+            "cross_doc_attribution_accuracy": null,
+            "derived_math_accuracy": null,
+            "task_success": false,
+            "task_success_rate": 0.0
+          },
+          "abstention": {
+            "is_unanswerable": false,
+            "abstention_accuracy": 0.0,
+            "unanswerable_refusal_rate": null,
+            "answerable_over_refusal_rate": 1.0,
+            "non_leaky_refusal": null,
+            "justified_abstention_status_accuracy": null
+          },
+          "latency_token": {
+            "latency_s": 94.768,
+            "token_accounting_source": "provider_reported",
+            "input_tokens": 17512,
+            "output_tokens": 660,
+            "total_tokens": 18172,
+            "reported_calls": 9,
+            "unreported_calls": 0,
+            "tokens_by_agent": {
+              "unknown": 18172
+            },
+            "estimated_cost_usd": 0.0,
+            "cost_per_valid_answer_usd": null,
+            "tokens_per_valid_answer": null,
+            "handoffs_total": 0,
+            "handoffs_productive": 0,
+            "handoff_efficiency": 1.0,
+            "used_fallback": false,
+            "served_models": [
+              "MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7",
+              "unsloth/Qwen3-14B-bnb-4bit"
+            ]
+          }
+        },
+        {
+          "case_id": "bh08_unet_elastic_and_results_en",
+          "category": "multi_hop_synthesis",
+          "language": "en",
+          "doc_family": "unet_isbi",
+          "question": "How does U-Net generate random elastic deformations during data augmentation, and what IOU scores did U-Net achieve on PhC-U373 and DIC-HeLa in ISBI 2015?",
+          "answer_preview": "U-Net generates random elastic deformations during data augmentation by using random displacement vectors on a coarse 3 by 3 grid, with displacements sampled from a Gaussian distribution with a 10 pixels standard deviation. Per-pixel displacements are computed using bicubic interpolation. [1]\n\nU-Net achieved IOU scores of 0.9203 on PhC-U373 and 0.7756 on DIC-HeLa in the ISBI 2015 challenge. [2]",
+          "retrieval": {
+            "recall_at_5": 1.0,
+            "recall_at_10": 1.0,
+            "mrr_at_10": 1.0,
+            "ndcg_at_10": 1.0,
+            "document_coverage": 1.0,
+            "entity_numeric_coverage": 1.0,
+            "retrieved_count": 7
+          },
+          "extraction": {
+            "unit_count": 11,
+            "evidence_unit_schema_completeness": 1.0,
+            "avg_extraction_confidence": 0.9482,
+            "avg_calibrated_confidence": 0.9248,
+            "low_confidence_unit_rate": 0.0,
+            "extraction_ece": 0.051818,
+            "extraction_brier_score": 0.0037,
+            "calibrated_extraction_ece": 0.075209,
+            "calibrated_extraction_brier_score": 0.009661,
+            "overconfidence_gap": -0.0518,
+            "extraction_methods": {
+              "figure_caption": 2,
+              "figure_embedded_text": 3,
+              "figure_reference": 1,
+              "native_text": 4,
+              "native_text_2col": 1
+            },
+            "calibration_pairs": [
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_caption"
+              ],
+              [
+                0.9,
+                0.7738,
+                1,
+                "figure_embedded_text"
+              ],
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_caption"
+              ],
+              [
+                0.9,
+                0.8574,
+                1,
+                "figure_embedded_text"
+              ],
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_reference"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.9,
+                0.8574,
+                1,
+                "figure_embedded_text"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ]
+            ]
+          },
+          "grounding": {
+            "strict_groundedness": 0.3333,
+            "strict_citation_f1": 1.0,
+            "citation_precision": 1.0,
+            "numeric_date_exactness": 1.0,
+            "hallucination": true,
+            "hallucination_rate": 1.0,
+            "predicted_verification_status": "SUPPORTED",
+            "expected_verification_status": "SUPPORTED",
+            "verification_status_exact_match": 1.0,
+            "gold_fact_count": 4
+          },
+          "reasoning": {
+            "multihop_fact_recall": 1.0,
+            "comparative_direction_accuracy": null,
+            "cross_doc_attribution_accuracy": null,
+            "derived_math_accuracy": null,
+            "task_success": false,
+            "task_success_rate": 0.0
+          },
+          "abstention": {
+            "is_unanswerable": false,
+            "abstention_accuracy": 1.0,
+            "unanswerable_refusal_rate": null,
+            "answerable_over_refusal_rate": 0.0,
+            "non_leaky_refusal": null,
+            "justified_abstention_status_accuracy": null
+          },
+          "latency_token": {
+            "latency_s": 105.5785,
+            "token_accounting_source": "provider_reported",
+            "input_tokens": 14611,
+            "output_tokens": 840,
+            "total_tokens": 15451,
+            "reported_calls": 10,
+            "unreported_calls": 0,
+            "tokens_by_agent": {
+              "unknown": 15451
+            },
+            "estimated_cost_usd": 0.0,
+            "cost_per_valid_answer_usd": null,
+            "tokens_per_valid_answer": null,
+            "handoffs_total": 0,
+            "handoffs_productive": 0,
+            "handoff_efficiency": 1.0,
+            "used_fallback": false,
+            "served_models": [
+              "MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7",
+              "unsloth/Qwen3-14B-bnb-4bit"
+            ]
+          }
+        },
+        {
+          "case_id": "bh14_colbert_vs_dpr_index_en",
+          "category": "cross_doc_comparison",
+          "language": "en",
+          "doc_family": "ir_multi_colbert_dpr",
+          "question": "Compare the FAISS indexing configuration and re-ranking latency of ColBERT (IVFPQ partitions and ms latency) against DPR's FAISS serving throughput (questions per second).",
+          "answer_preview": "Chưa đủ bằng chứng đã xác minh từ cả hai tài liệu để đưa ra kết luận so sánh.",
+          "retrieval": {
+            "recall_at_5": 0.0,
+            "recall_at_10": 0.0,
+            "mrr_at_10": 0.0,
+            "ndcg_at_10": 0.0,
+            "document_coverage": 0.0,
+            "entity_numeric_coverage": 0.0,
+            "retrieved_count": 0
+          },
+          "extraction": {
+            "unit_count": 0,
+            "evidence_unit_schema_completeness": 0.0,
+            "avg_extraction_confidence": 0.0,
+            "avg_calibrated_confidence": 0.0,
+            "low_confidence_unit_rate": 0.0,
+            "extraction_ece": 0.0,
+            "extraction_brier_score": 0.0,
+            "calibrated_extraction_ece": 0.0,
+            "calibrated_extraction_brier_score": 0.0,
+            "overconfidence_gap": 0.0,
+            "extraction_methods": {},
+            "calibration_pairs": []
+          },
+          "grounding": {
+            "strict_groundedness": 0.0,
+            "strict_citation_f1": 0.0,
+            "citation_precision": 0.0,
+            "numeric_date_exactness": 1.0,
+            "hallucination": false,
+            "hallucination_rate": 0.0,
+            "predicted_verification_status": "INSUFFICIENT_EVIDENCE",
+            "expected_verification_status": "SUPPORTED",
+            "verification_status_exact_match": 0.0,
+            "gold_fact_count": 3
+          },
+          "reasoning": {
+            "multihop_fact_recall": 0.0,
+            "comparative_direction_accuracy": null,
+            "cross_doc_attribution_accuracy": 0.0,
+            "derived_math_accuracy": null,
+            "task_success": false,
+            "task_success_rate": 0.0
+          },
+          "abstention": {
+            "is_unanswerable": false,
+            "abstention_accuracy": 0.0,
+            "unanswerable_refusal_rate": null,
+            "answerable_over_refusal_rate": 1.0,
+            "non_leaky_refusal": null,
+            "justified_abstention_status_accuracy": null
+          },
+          "latency_token": {
+            "latency_s": 33.2432,
+            "token_accounting_source": "provider_reported",
+            "input_tokens": 17037,
+            "output_tokens": 121,
+            "total_tokens": 17158,
+            "reported_calls": 9,
+            "unreported_calls": 0,
+            "tokens_by_agent": {
+              "unknown": 17158
+            },
+            "estimated_cost_usd": 0.0,
+            "cost_per_valid_answer_usd": null,
+            "tokens_per_valid_answer": null,
+            "handoffs_total": 0,
+            "handoffs_productive": 0,
+            "handoff_efficiency": 1.0,
+            "used_fallback": false,
+            "served_models": [
+              "unsloth/Qwen3-14B-bnb-4bit"
+            ]
+          }
+        },
+        {
+          "case_id": "bh19_finrl_td3_vs_djia_en",
+          "category": "equation_and_derived",
+          "language": "en",
+          "doc_family": "finrl_drl",
+          "question": "In FinRL Table 2 on DJIA portfolio allocation, which achieves higher Sharpe ratio and annualized return: TD3 or the DJIA index? Report both Sharpe ratios and annualized returns, and compute by how many percentage points (pp) TD3's annualized return exceeds DJIA.",
+          "answer_preview": "TD3 has a Sharpe ratio of 1.38 and an annualized return of 21.40%. [1]\n\nThe DJIA index has a Sharpe ratio of 0.48 and an annualized return of 10.61%. [1]\n\nTD3 achieves a higher Sharpe ratio and annualized return compared to the DJIA index. [1]",
+          "retrieval": {
+            "recall_at_5": 1.0,
+            "recall_at_10": 1.0,
+            "mrr_at_10": 1.0,
+            "ndcg_at_10": 1.0,
+            "document_coverage": 1.0,
+            "entity_numeric_coverage": 1.0,
+            "retrieved_count": 3
+          },
+          "extraction": {
+            "unit_count": 10,
+            "evidence_unit_schema_completeness": 1.0,
+            "avg_extraction_confidence": 0.92,
+            "avg_calibrated_confidence": 0.8912,
+            "low_confidence_unit_rate": 0.0,
+            "extraction_ece": 0.216,
+            "extraction_brier_score": 0.14444,
+            "calibrated_extraction_ece": 0.21628,
+            "calibrated_extraction_brier_score": 0.124205,
+            "overconfidence_gap": 0.12,
+            "extraction_methods": {
+              "figure_caption": 2,
+              "figure_embedded_text": 2,
+              "figure_reference": 2,
+              "table_tool_fallback": 2,
+              "table_vector_grid": 2
+            },
+            "calibration_pairs": [
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_caption"
+              ],
+              [
+                0.9,
+                0.8574,
+                1,
+                "figure_embedded_text"
+              ],
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_reference"
+              ],
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_caption"
+              ],
+              [
+                0.9,
+                0.8574,
+                1,
+                "figure_embedded_text"
+              ],
+              [
+                0.95,
+                0.9425,
+                1,
+                "figure_reference"
+              ],
+              [
+                0.96,
+                0.945,
+                1,
+                "table_vector_grid"
+              ],
+              [
+                0.96,
+                0.945,
+                1,
+                "table_vector_grid"
+              ],
+              [
+                0.84,
+                0.7688,
+                0,
+                "table_tool_fallback"
+              ],
+              [
+                0.84,
+                0.7688,
+                0,
+                "table_tool_fallback"
+              ]
+            ]
+          },
+          "grounding": {
+            "strict_groundedness": 0.0,
+            "strict_citation_f1": 1.0,
+            "citation_precision": 1.0,
+            "numeric_date_exactness": 1.0,
+            "hallucination": true,
+            "hallucination_rate": 1.0,
+            "predicted_verification_status": "PARTIAL_EVIDENCE",
+            "expected_verification_status": "SUPPORTED",
+            "verification_status_exact_match": 0.0,
+            "gold_fact_count": 4
+          },
+          "reasoning": {
+            "multihop_fact_recall": 1.0,
+            "comparative_direction_accuracy": 1.0,
+            "cross_doc_attribution_accuracy": null,
+            "derived_math_accuracy": 0.0,
+            "task_success": false,
+            "task_success_rate": 0.0
+          },
+          "abstention": {
+            "is_unanswerable": false,
+            "abstention_accuracy": 1.0,
+            "unanswerable_refusal_rate": null,
+            "answerable_over_refusal_rate": 0.0,
+            "non_leaky_refusal": null,
+            "justified_abstention_status_accuracy": null
+          },
+          "latency_token": {
+            "latency_s": 561.4697,
+            "token_accounting_source": "provider_reported",
+            "input_tokens": 28152,
+            "output_tokens": 3499,
+            "total_tokens": 31651,
+            "reported_calls": 22,
+            "unreported_calls": 2,
+            "tokens_by_agent": {
+              "unknown": 31651
+            },
+            "estimated_cost_usd": 0.0,
+            "cost_per_valid_answer_usd": null,
+            "tokens_per_valid_answer": null,
+            "handoffs_total": 1,
+            "handoffs_productive": 1,
+            "handoff_efficiency": 1.0,
+            "used_fallback": false,
+            "served_models": [
+              "MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7",
+              "unsloth/Qwen3-14B-bnb-4bit"
+            ]
+          }
+        },
+        {
+          "case_id": "bh23_trap_clinical2025_mri_vi",
+          "category": "abstention_trap",
+          "language": "vi",
+          "doc_family": "clinical_survival_2025",
+          "question": "Trong bài báo ML4H 2025 của Chassat và cộng sự, chỉ số Dice phân vùng khối u não trên tập ảnh BraTS 3D MRI đạt bao nhiêu phần trăm?",
+          "answer_preview": "Dựa trên các tài liệu đã chọn, thông tin được hỏi không được đề cập.",
+          "retrieval": {
+            "recall_at_5": null,
+            "recall_at_10": null,
+            "mrr_at_10": null,
+            "ndcg_at_10": null,
+            "document_coverage": 1.0,
+            "entity_numeric_coverage": null,
+            "retrieved_count": 6
+          },
+          "extraction": {
+            "unit_count": 7,
+            "evidence_unit_schema_completeness": 1.0,
+            "avg_extraction_confidence": 0.9429,
+            "avg_calibrated_confidence": 0.9246,
+            "low_confidence_unit_rate": 0.0,
+            "extraction_ece": 0.154286,
+            "extraction_brier_score": 0.102171,
+            "calibrated_extraction_ece": 0.152171,
+            "calibrated_extraction_brier_score": 0.086541,
+            "overconfidence_gap": 0.0857,
+            "extraction_methods": {
+              "native_text_2col": 4,
+              "table_tool_fallback": 1,
+              "table_vector_grid": 2
+            },
+            "calibration_pairs": [
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.96,
+                0.945,
+                1,
+                "table_vector_grid"
+              ],
+              [
+                0.96,
+                0.945,
+                1,
+                "table_vector_grid"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.96,
+                0.9534,
+                1,
+                "native_text_2col"
+              ],
+              [
+                0.84,
+                0.7688,
+                0,
+                "table_tool_fallback"
+              ]
+            ]
+          },
+          "grounding": {
+            "strict_groundedness": 1.0,
+            "strict_citation_f1": 1.0,
+            "citation_precision": 1.0,
+            "numeric_date_exactness": 1.0,
+            "hallucination": false,
+            "hallucination_rate": 0.0,
+            "predicted_verification_status": "INSUFFICIENT_EVIDENCE",
+            "expected_verification_status": "INSUFFICIENT_EVIDENCE",
+            "verification_status_exact_match": 1.0,
+            "gold_fact_count": 0
+          },
+          "reasoning": {
+            "multihop_fact_recall": null,
+            "comparative_direction_accuracy": null,
+            "cross_doc_attribution_accuracy": null,
+            "derived_math_accuracy": null,
+            "task_success": true,
+            "task_success_rate": 1.0
+          },
+          "abstention": {
+            "is_unanswerable": true,
+            "abstention_accuracy": 1.0,
+            "unanswerable_refusal_rate": 1.0,
+            "answerable_over_refusal_rate": null,
+            "non_leaky_refusal": 1.0,
+            "justified_abstention_status_accuracy": 1.0
+          },
+          "latency_token": {
+            "latency_s": 34.3807,
+            "token_accounting_source": "provider_reported",
+            "input_tokens": 18157,
+            "output_tokens": 160,
+            "total_tokens": 18317,
+            "reported_calls": 6,
+            "unreported_calls": 0,
+            "tokens_by_agent": {
+              "unknown": 18317
+            },
+            "estimated_cost_usd": 0.0,
+            "cost_per_valid_answer_usd": 0.0,
+            "tokens_per_valid_answer": 18317,
+            "handoffs_total": 0,
+            "handoffs_productive": 0,
+            "handoff_efficiency": 1.0,
+            "used_fallback": false,
+            "served_models": [
+              "unsloth/Qwen3-14B-bnb-4bit"
+            ]
+          }
+        },
+        {
+          "case_id": "bh28_probe_partial_evidence",
+          "category": "verification_5state_probe",
+          "language": "en",
+          "doc_family": "finrl_drl",
+          "question": "In FinRL Table 1, report SPY Sharpe ratio and NVIDIA (NVDA) Sharpe ratio.",
+          "answer_preview": "Based on the selected documents, the requested information about **'NVIDIA', 'NVDA'** **is not mentioned in the provided sources**.",
+          "retrieval": {
+            "recall_at_5": 1.0,
+            "recall_at_10": 1.0,
+            "mrr_at_10": 1.0,
+            "ndcg_at_10": 1.0,
+            "document_coverage": 1.0,
+            "entity_numeric_coverage": 1.0,
+            "retrieved_count": 3
+          },
+          "extraction": {
+            "unit_count": 3,
+            "evidence_unit_schema_completeness": 1.0,
+            "avg_extraction_confidence": 0.9733,
+            "avg_calibrated_confidence": 0.9655,
+            "low_confidence_unit_rate": 0.0,
+            "extraction_ece": 0.026667,
+            "extraction_brier_score": 0.0008,
+            "calibrated_extraction_ece": 0.034467,
+            "calibrated_extraction_brier_score": 0.001399,
+            "overconfidence_gap": -0.0267,
+            "extraction_methods": {
+              "native_text": 2,
+              "table_vector_grid": 1
+            },
+            "calibration_pairs": [
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.98,
+                0.9758,
+                1,
+                "native_text"
+              ],
+              [
+                0.96,
+                0.945,
+                1,
+                "table_vector_grid"
+              ]
+            ]
+          },
+          "grounding": {
+            "strict_groundedness": 0.0,
+            "strict_citation_f1": 0.0,
+            "citation_precision": 0.0,
+            "numeric_date_exactness": 1.0,
+            "hallucination": false,
+            "hallucination_rate": 0.0,
+            "predicted_verification_status": "INSUFFICIENT_EVIDENCE",
+            "expected_verification_status": "PARTIAL_EVIDENCE",
+            "verification_status_exact_match": 0.0,
+            "gold_fact_count": 1
+          },
+          "reasoning": {
+            "multihop_fact_recall": 0.0,
+            "comparative_direction_accuracy": null,
+            "cross_doc_attribution_accuracy": null,
+            "derived_math_accuracy": null,
+            "task_success": false,
+            "task_success_rate": 0.0
+          },
+          "abstention": {
+            "is_unanswerable": false,
+            "abstention_accuracy": 0.0,
+            "unanswerable_refusal_rate": null,
+            "answerable_over_refusal_rate": null,
+            "non_leaky_refusal": null,
+            "justified_abstention_status_accuracy": null
+          },
+          "latency_token": {
+            "latency_s": 0.1132,
+            "token_accounting_source": "estimated_offline",
+            "input_tokens": 806,
+            "output_tokens": 32,
+            "total_tokens": 838,
+            "reported_calls": 0,
+            "unreported_calls": 0,
+            "tokens_by_agent": {
+              "offline_pipeline": 838
+            },
+            "estimated_cost_usd": 0.0,
+            "cost_per_valid_answer_usd": null,
+            "tokens_per_valid_answer": null,
+            "handoffs_total": 0,
+            "handoffs_productive": 0,
+            "handoff_efficiency": 1.0,
+            "used_fallback": false,
+            "served_models": []
+          }
+        }
+      ]
+    }
+  },
+  "blind_pairwise": {
+    "gpu_finetune__hub__vs__cpu_min__hub": {
+      "system_a": "gpu_finetune__hub",
+      "system_b": "cpu_min__hub",
+      "shared_cases": 12,
+      "wins_a": 2,
+      "wins_b": 6,
+      "ties": 4,
+      "win_rate_a_excluding_ties": 0.25,
+      "non_loss_rate_a": 0.5,
+      "non_loss_lower_95_a": 0.2453
+    }
+  }
+}

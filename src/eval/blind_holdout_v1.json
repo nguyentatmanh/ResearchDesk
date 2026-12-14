@@ -1,0 +1,1100 @@
+{
+  "schema_version": 1,
+  "dataset_name": "blind_holdout_real_pdf_v1",
+  "description": "Sealed 30-case multi-domain real academic PDF holdout benchmark strictly disjoint from benchmark_120.jsonl, m0_regression_gate_60.json, m5_holdout_evaluation.py, and retrieval_benchmark/dev.jsonl.",
+  "documents": {
+    "ligo_gravitational_waves_2016.pdf": {
+      "rel_path": "uploads/ligo_gravitational_waves_2016.pdf",
+      "domain": "astrophysics",
+      "doc_family": "ligo_gw150914",
+      "year": "2016",
+      "pages": 16,
+      "sha256": "e5e864c23d015b69be17e5b5d51b5b462d2829353a867513414b6728f54589c4"
+    },
+    "finrl_quant_finance_2020.pdf": {
+      "rel_path": "uploads/finrl_quant_finance_2020.pdf",
+      "domain": "quantitative_finance",
+      "doc_family": "finrl_drl",
+      "year": "2020",
+      "pages": 12,
+      "sha256": "bcb8810089c98dab432a6fed9b6c674f0f10f737e73071f7e91eef26daeba5c6"
+    },
+    "unet_biomedical_2015.pdf": {
+      "rel_path": "uploads/unet_biomedical_2015.pdf",
+      "domain": "biomedical_imaging",
+      "doc_family": "unet_isbi",
+      "year": "2015",
+      "pages": 8,
+      "sha256": "a3172b2124f38e260dc2c7ed968d87c31bc94dbc19a42a7ab3dcbd7534319c44"
+    },
+    "biobert_2019.pdf": {
+      "rel_path": "uploads/biobert_2019.pdf",
+      "domain": "biomedical_nlp",
+      "doc_family": "biobert_pubmed",
+      "year": "2019",
+      "pages": 7,
+      "sha256": "ca36358bf3bb2ad4bccc27fa045d43053a9b68a991a52455dc4416685e266345"
+    },
+    "doc_2e758702_brazil_monetary_inflation_2026.pdf": {
+      "rel_path": "uploads/doc_2e758702_brazil_monetary_inflation_2026.pdf",
+      "domain": "econometrics_post_cutoff_2026",
+      "doc_family": "brazil_monetary_2026",
+      "year": "2026",
+      "pages": 14,
+      "sha256": "a8db6a3364721f0387ced742eeb48765b4d4c89ebbed92f1527f9de495bb3694"
+    },
+    "doc_856e6e99_clinical_trial_survival_2025.pdf": {
+      "rel_path": "uploads/doc_856e6e99_clinical_trial_survival_2025.pdf",
+      "domain": "clinical_oncology_2025",
+      "doc_family": "clinical_survival_2025",
+      "year": "2025",
+      "pages": 33,
+      "sha256": "7f88d054e2a4a1c00323f3664a44fc554bbcf8882d8ed15b2fa71c443088b17b"
+    },
+    "adam_optimizer_2014.pdf": {
+      "rel_path": "uploads/adam_optimizer_2014.pdf",
+      "domain": "optimization_math",
+      "doc_family": "adam_iclr",
+      "year": "2014",
+      "pages": 15,
+      "sha256": "eab9c73ae2ceda884b94830bda99312254bac4806f6c9f045cbab90721ecda31"
+    },
+    "deepseek_r1_2025.pdf": {
+      "rel_path": "uploads/deepseek_r1_2025.pdf",
+      "domain": "llm_reasoning_2025",
+      "doc_family": "deepseek_r1_2025",
+      "year": "2025",
+      "pages": 86,
+      "sha256": "b191b0a365a64b4ab2791d117069ed17a2933d03554a662ced58b37df52018f4"
+    },
+    "dpr-2004.04906v3.pdf": {
+      "rel_path": "artifacts/eval_pr05/pdfs_six/dpr-2004.04906v3.pdf",
+      "domain": "information_retrieval",
+      "doc_family": "dpr_ir",
+      "year": "2020",
+      "pages": 13,
+      "sha256": "3e67fc1a9977715acf722d85f0b7d124b03715e975f6310a4d6c12094190912f"
+    },
+    "colbert-2004.12832v2.pdf": {
+      "rel_path": "artifacts/eval_pr05/pdfs_six/colbert-2004.12832v2.pdf",
+      "domain": "information_retrieval",
+      "doc_family": "colbert_ir",
+      "year": "2020",
+      "pages": 10,
+      "sha256": "2e487d9b96e3c2e5e286d843e98a066adc0442faa3a6e8ddbd1771221bf9ae14"
+    },
+    "fid-2007.01282v1.pdf": {
+      "rel_path": "artifacts/eval_pr05/pdfs_six/fid-2007.01282v1.pdf",
+      "domain": "open_domain_qa",
+      "doc_family": "fid_qa",
+      "year": "2020",
+      "pages": 6,
+      "sha256": "5a28f8564317e773387a497c8d2978279e2ee5bccfec7c53dbfac4b826b33b99"
+    }
+  },
+  "cases": [
+    {
+      "id": "bh01_ligo_snr_freq_en",
+      "category": "single_hop_fact",
+      "language": "en",
+      "doc_family": "ligo_gw150914",
+      "documents": [
+        "ligo_gravitational_waves_2016.pdf"
+      ],
+      "question": "What frequency range, matched-filter signal-to-noise ratio (SNR), and statistical significance were observed for gravitational-wave event GW150914?",
+      "gold_sources": [
+        {
+          "document": "ligo_gravitational_waves_2016.pdf",
+          "page": 1,
+          "anchor": "35 to 250 Hz",
+          "grade": 2
+        },
+        {
+          "document": "ligo_gravitational_waves_2016.pdf",
+          "page": 1,
+          "anchor": "signal-to-noise ratio of 24",
+          "grade": 2
+        }
+      ],
+      "gold_facts": [
+        "35",
+        "250",
+        "24",
+        "5.1"
+      ],
+      "required_entities": [
+        "GW150914",
+        "24",
+        "250"
+      ],
+      "is_unanswerable": false,
+      "expected_verification_status": "SUPPORTED"
+    },
+    {
+      "id": "bh02_finrl_spy_sharpe_en",
+      "category": "single_hop_fact",
+      "language": "en",
+      "doc_family": "finrl_drl",
+      "documents": [
+        "finrl_quant_finance_2020.pdf"
+      ],
+      "question": "In FinRL Table 1 for single-stock trading using PPO, what are the annualized return, Sharpe ratio, and max drawdown for SPY compared to the S&P 500 Sharpe ratio?",
+      "gold_sources": [
+        {
+          "document": "finrl_quant_finance_2020.pdf",
+          "page": 7,
+          "anchor": "14.89%",
+          "grade": 2
+        },
+        {
+          "document": "finrl_quant_finance_2020.pdf",
+          "page": 7,
+          "anchor": "1.49",
+          "grade": 2
+        }
+      ],
+      "gold_facts": [
+        "14.89%",
+        "1.49",
+        "20.93%",
+        "0.74"
+      ],
+      "required_entities": [
+        "SPY",
+        "1.49",
+        "0.74"
+      ],
+      "is_unanswerable": false,
+      "expected_verification_status": "SUPPORTED"
+    },
+    {
+      "id": "bh03_unet_isbi_iou_vi",
+      "category": "single_hop_fact",
+      "language": "vi",
+      "doc_family": "unet_isbi",
+      "documents": [
+        "unet_biomedical_2015.pdf"
+      ],
+      "question": "Theo Bảng 2 (Table 2) của bài báo U-Net, chỉ số IOU trên hai tập dữ liệu PhC-U373 và DIC-HeLa của u-net (2015) đạt bao nhiêu?",
+      "gold_sources": [
+        {
+          "document": "unet_biomedical_2015.pdf",
+          "page": 7,
+          "anchor": "0.9203",
+          "grade": 2
+        },
+        {
+          "document": "unet_biomedical_2015.pdf",
+          "page": 7,
+          "anchor": "0.7756",
+          "grade": 2
+        }
+      ],
+      "gold_facts": [
+        "0.9203",
+        "0.7756"
+      ],
+      "required_entities": [
+        "PhC-U373",
+        "DIC-HeLa",
+        "0.9203",
+        "0.7756"
+      ],
+      "is_unanswerable": false,
+      "expected_verification_status": "SUPPORTED"
+    },
+    {
+      "id": "bh04_biobert_steps_en",
+      "category": "single_hop_fact",
+      "language": "en",
+      "doc_family": "biobert_pubmed",
+      "documents": [
+        "biobert_2019.pdf"
+      ],
+      "question": "How many pre-training steps were used for BioBERT v1.0 (+ PubMed + PMC) in total, broken down by PubMed and PMC, and how many steps for BioBERT v1.1 (+ PubMed)?",
+      "gold_sources": [
+        {
+          "document": "biobert_2019.pdf",
+          "page": 4,
+          "anchor": "470 K steps",
+          "grade": 2
+        },
+        {
+          "document": "biobert_2019.pdf",
+          "page": 4,
+          "anchor": "200K and 270K",
+          "grade": 2
+        }
+      ],
+      "gold_facts": [
+        "470",
+        "200K",
+        "270K",
+        "1M"
+      ],
+      "required_entities": [
+        "BioBERT",
+        "200K",
+        "270K"
+      ],
+      "is_unanswerable": false,
+      "expected_verification_status": "SUPPORTED"
+    },
+    {
+      "id": "bh05_brazil2026_obs_en",
+      "category": "single_hop_fact",
+      "language": "en",
+      "doc_family": "brazil_monetary_2026",
+      "documents": [
+        "doc_2e758702_brazil_monetary_inflation_2026.pdf"
+      ],
+      "question": "In the October 2026 Brazilian monetary policy study, how many event observations are in the primary three-year and secondary five-year samples, and what is the three-year inflation compensation repricing associated with a 10-basis-point forecast error?",
+      "gold_sources": [
+        {
+          "document": "doc_2e758702_brazil_monetary_inflation_2026.pdf",
+          "page": 1,
+          "anchor": "68 three-year and 60 five-year",
+          "grade": 2
+        },
+        {
+          "document": "doc_2e758702_brazil_monetary_inflation_2026.pdf",
+          "page": 2,
+          "anchor": "4.14 basis points",
+          "grade": 2
+        }
+      ],
+      "gold_facts": [
+        "68",
+        "60",
+        "4.14"
+      ],
+      "required_entities": [
+        "68",
+        "60",
+        "4.14"
+      ],
+      "is_unanswerable": false,
+      "expected_verification_status": "SUPPORTED"
+    },
+    {
+      "id": "bh06_clinical2025_actg_vi",
+      "category": "single_hop_fact",
+      "language": "vi",
+      "doc_family": "clinical_survival_2025",
+      "documents": [
+        "doc_856e6e99_clinical_trial_survival_2025.pdf"
+      ],
+      "question": "Trong Table 1 của bài báo ML4H 2025 về dữ liệu thử nghiệm lâm sàng sinh tồn, tập ACTG 320 có bao nhiêu mẫu nhóm chứng (N C) và nhóm điều trị (N T)?",
+      "gold_sources": [
+        {
+          "document": "doc_856e6e99_clinical_trial_survival_2025.pdf",
+          "page": 6,
+          "anchor": "ACTG 320 577 574",
+          "grade": 2
+        }
+      ],
+      "gold_facts": [
+        "577",
+        "574"
+      ],
+      "required_entities": [
+        "ACTG 320",
+        "577",
+        "574"
+      ],
+      "is_unanswerable": false,
+      "expected_verification_status": "SUPPORTED"
+    },
+    {
+      "id": "bh07_ligo_laser_and_sky_en",
+      "category": "multi_hop_synthesis",
+      "language": "en",
+      "doc_family": "ligo_gw150914",
+      "documents": [
+        "ligo_gravitational_waves_2016.pdf"
+      ],
+      "question": "What 90% credible sky localization area was reported for GW150914 with two LIGO detectors, and what laser wavelength and suspension system does the interferometer use?",
+      "gold_sources": [
+        {
+          "document": "ligo_gravitational_waves_2016.pdf",
+          "page": 3,
+          "anchor": "600 deg2",
+          "grade": 2
+        },
+        {
+          "document": "ligo_gravitational_waves_2016.pdf",
+          "page": 4,
+          "anchor": "1064-nm wavelength Nd:YAG laser",
+          "grade": 2
+        }
+      ],
+      "gold_facts": [
+        "600",
+        "1064-nm",
+        "quadruple-pendulum"
+      ],
+      "required_entities": [
+        "600",
+        "1064-nm"
+      ],
+      "is_unanswerable": false,
+      "expected_verification_status": "SUPPORTED"
+    },
+    {
+      "id": "bh08_unet_elastic_and_results_en",
+      "category": "multi_hop_synthesis",
+      "language": "en",
+      "doc_family": "unet_isbi",
+      "documents": [
+        "unet_biomedical_2015.pdf"
+      ],
+      "question": "How does U-Net generate random elastic deformations during data augmentation, and what IOU scores did U-Net achieve on PhC-U373 and DIC-HeLa in ISBI 2015?",
+      "gold_sources": [
+        {
+          "document": "unet_biomedical_2015.pdf",
+          "page": 6,
+          "anchor": "coarse 3 by 3 grid",
+          "grade": 2
+        },
+        {
+          "document": "unet_biomedical_2015.pdf",
+          "page": 7,
+          "anchor": "0.9203 0.7756",
+          "grade": 2
+        }
+      ],
+      "gold_facts": [
+        "3 by 3",
+        "10 pixels",
+        "0.9203",
+        "0.7756"
+      ],
+      "required_entities": [
+        "3 by 3",
+        "0.9203",
+        "0.7756"
+      ],
+      "is_unanswerable": false,
+      "expected_verification_status": "SUPPORTED"
+    },
+    {
+      "id": "bh09_brazil2026_table1_common_en",
+      "category": "multi_hop_synthesis",
+      "language": "en",
+      "doc_family": "brazil_monetary_2026",
+      "documents": [
+        "doc_2e758702_brazil_monetary_inflation_2026.pdf"
+      ],
+      "question": "In the 2026 Brazilian monetary study, how many scheduled candidate decisions were screened in Table 1, how many common 3/5-year events exist, and what are the common-event interactions at three and five years?",
+      "gold_sources": [
+        {
+          "document": "doc_2e758702_brazil_monetary_inflation_2026.pdf",
+          "page": 5,
+          "anchor": "148 scheduled decisions",
+          "grade": 2
+        },
+        {
+          "document": "doc_2e758702_brazil_monetary_inflation_2026.pdf",
+          "page": 8,
+          "anchor": "43 common events",
+          "grade": 2
+        }
+      ],
+      "gold_facts": [
+        "148",
+        "43",
+        "4.12",
+        "3.04"
+      ],
+      "required_entities": [
+        "148",
+        "43",
+        "4.12",
+        "3.04"
+      ],
+      "is_unanswerable": false,
+      "expected_verification_status": "SUPPORTED"
+    },
+    {
+      "id": "bh10_clinical2025_metrics_and_optuna_en",
+      "category": "multi_hop_synthesis",
+      "language": "en",
+      "doc_family": "clinical_survival_2025",
+      "documents": [
+        "doc_856e6e99_clinical_trial_survival_2025.pdf"
+      ],
+      "question": "What metrics do Chassat et al. (2025) use to evaluate clinical utility and privacy preservation, and how many Optuna hyperparameter trials were fixed in their experiments?",
+      "gold_sources": [
+        {
+          "document": "doc_856e6e99_clinical_trial_survival_2025.pdf",
+          "page": 5,
+          "anchor": "Survival curves distance",
+          "grade": 2
+        },
+        {
+          "document": "doc_856e6e99_clinical_trial_survival_2025.pdf",
+          "page": 8,
+          "anchor": "Optuna trials to 150",
+          "grade": 2
+        }
+      ],
+      "gold_facts": [
+        "Survival curves distance",
+        "K-map",
+        "150"
+      ],
+      "required_entities": [
+        "K-map",
+        "150"
+      ],
+      "is_unanswerable": false,
+      "expected_verification_status": "SUPPORTED"
+    },
+    {
+      "id": "bh11_deepseekr1_grpo_and_v3_vi",
+      "category": "multi_hop_synthesis",
+      "language": "vi",
+      "doc_family": "deepseek_r1_2025",
+      "documents": [
+        "deepseek_r1_2025.pdf"
+      ],
+      "question": "DeepSeek-R1 sử dụng thuật toán RL nào trên nền DeepSeek-V3-Base, và trong Phụ lục A.1 thì DeepSeek-V3 MoE có tổng số tham số, số tham số kích hoạt mỗi token và quy mô tập dữ liệu pre-training là bao nhiêu?",
+      "gold_sources": [
+        {
+          "document": "deepseek_r1_2025.pdf",
+          "page": 2,
+          "anchor": "Group Relative Policy Optimization (GRPO)",
+          "grade": 2
+        },
+        {
+          "document": "deepseek_r1_2025.pdf",
+          "page": 13,
+          "anchor": "671 billion total parameters, with 37 billion activated",
+          "grade": 2
+        }
+      ],
+      "gold_facts": [
+        "GRPO",
+        "671",
+        "37",
+        "14.8"
+      ],
+      "required_entities": [
+        "GRPO",
+        "671",
+        "37",
+        "14.8"
+      ],
+      "is_unanswerable": false,
+      "expected_verification_status": "SUPPORTED"
+    },
+    {
+      "id": "bh12_dpr_acc_and_speed_en",
+      "category": "multi_hop_synthesis",
+      "language": "en",
+      "doc_family": "dpr_ir",
+      "documents": [
+        "dpr-2004.04906v3.pdf"
+      ],
+      "question": "What Top-20 Natural Questions (NQ) accuracy does Single DPR achieve compared to BM25 in Table 2, and how many questions per second can DPR process with FAISS in Section 5.4?",
+      "gold_sources": [
+        {
+          "document": "dpr-2004.04906v3.pdf",
+          "page": 5,
+          "anchor": "Single DPR 78.4",
+          "grade": 2
+        },
+        {
+          "document": "dpr-2004.04906v3.pdf",
+          "page": 7,
+          "anchor": "995.0 questions per second",
+          "grade": 2
+        }
+      ],
+      "gold_facts": [
+        "78.4",
+        "59.1",
+        "995.0"
+      ],
+      "required_entities": [
+        "DPR",
+        "78.4",
+        "995.0"
+      ],
+      "is_unanswerable": false,
+      "expected_verification_status": "SUPPORTED"
+    },
+    {
+      "id": "bh13_dpr_vs_fid_nq_en",
+      "category": "cross_doc_comparison",
+      "language": "en",
+      "doc_family": "ir_multi_dpr_fid",
+      "documents": [
+        "dpr-2004.04906v3.pdf",
+        "fid-2007.01282v1.pdf"
+      ],
+      "required_documents": [
+        "dpr-2004.04906v3.pdf",
+        "fid-2007.01282v1.pdf"
+      ],
+      "question": "Compare Single DPR Top-20 retrieval accuracy on Natural Questions (from DPR Table 2) with Fusion-in-Decoder (large) NaturalQuestions exact match accuracy (from FiD Table 1) and DPR QA accuracy reported in FiD Table 1.",
+      "gold_sources": [
+        {
+          "document": "dpr-2004.04906v3.pdf",
+          "page": 5,
+          "anchor": "Single DPR 78.4",
+          "grade": 2
+        },
+        {
+          "document": "fid-2007.01282v1.pdf",
+          "page": 3,
+          "anchor": "Fusion-in-Decoder (large) 51.4",
+          "grade": 2
+        }
+      ],
+      "gold_facts": [
+        "78.4",
+        "51.4",
+        "41.5"
+      ],
+      "doc_fact_bindings": {
+        "dpr-2004.04906v3.pdf": [
+          "78.4"
+        ],
+        "fid-2007.01282v1.pdf": [
+          "51.4"
+        ]
+      },
+      "expected_comparative_pairs": [
+        [
+          "Fusion-in-Decoder",
+          "DPR"
+        ]
+      ],
+      "is_unanswerable": false,
+      "expected_verification_status": "SUPPORTED"
+    },
+    {
+      "id": "bh14_colbert_vs_dpr_index_en",
+      "category": "cross_doc_comparison",
+      "language": "en",
+      "doc_family": "ir_multi_colbert_dpr",
+      "documents": [
+        "colbert-2004.12832v2.pdf",
+        "dpr-2004.04906v3.pdf"
+      ],
+      "required_documents": [
+        "colbert-2004.12832v2.pdf",
+        "dpr-2004.04906v3.pdf"
+      ],
+      "question": "Compare the FAISS indexing configuration and re-ranking latency of ColBERT (IVFPQ partitions and ms latency) against DPR's FAISS serving throughput (questions per second).",
+      "gold_sources": [
+        {
+          "document": "colbert-2004.12832v2.pdf",
+          "page": 6,
+          "anchor": "IVFPQ index",
+          "grade": 2
+        },
+        {
+          "document": "colbert-2004.12832v2.pdf",
+          "page": 7,
+          "anchor": "ColBERT (over BERTbase) 34.9 34.9 61",
+          "grade": 2
+        },
+        {
+          "document": "dpr-2004.04906v3.pdf",
+          "page": 7,
+          "anchor": "995.0 questions per second",
+          "grade": 2
+        }
+      ],
+      "gold_facts": [
+        "IVFPQ",
+        "61",
+        "995.0"
+      ],
+      "doc_fact_bindings": {
+        "colbert-2004.12832v2.pdf": [
+          "61"
+        ],
+        "dpr-2004.04906v3.pdf": [
+          "995.0"
+        ]
+      },
+      "is_unanswerable": false,
+      "expected_verification_status": "SUPPORTED"
+    },
+    {
+      "id": "bh15_colbert_vs_fid_efficiency_vi",
+      "category": "cross_doc_comparison",
+      "language": "vi",
+      "doc_family": "ir_multi_colbert_fid",
+      "documents": [
+        "colbert-2004.12832v2.pdf",
+        "fid-2007.01282v1.pdf"
+      ],
+      "required_documents": [
+        "colbert-2004.12832v2.pdf",
+        "fid-2007.01282v1.pdf"
+      ],
+      "question": "So sánh độ trễ re-ranking và MRR@10 của ColBERT trên MS MARCO với quy mô tham số (base và large) cùng điểm NaturalQuestions của Fusion-in-Decoder.",
+      "gold_sources": [
+        {
+          "document": "colbert-2004.12832v2.pdf",
+          "page": 7,
+          "anchor": "34.9 34.9 61",
+          "grade": 2
+        },
+        {
+          "document": "fid-2007.01282v1.pdf",
+          "page": 3,
+          "anchor": "Fusion-in-Decoder (large) 51.4",
+          "grade": 2
+        },
+        {
+          "document": "fid-2007.01282v1.pdf",
+          "page": 4,
+          "anchor": "220M and 770M parameters",
+          "grade": 2
+        }
+      ],
+      "gold_facts": [
+        "34.9",
+        "61",
+        "220M",
+        "770M",
+        "51.4"
+      ],
+      "doc_fact_bindings": {
+        "colbert-2004.12832v2.pdf": [
+          "34.9",
+          "61"
+        ],
+        "fid-2007.01282v1.pdf": [
+          "51.4"
+        ]
+      },
+      "is_unanswerable": false,
+      "expected_verification_status": "SUPPORTED"
+    },
+    {
+      "id": "bh16_unet_vs_biobert_biomed_en",
+      "category": "cross_doc_comparison",
+      "language": "en",
+      "doc_family": "biomed_multi_unet_biobert",
+      "documents": [
+        "unet_biomedical_2015.pdf",
+        "biobert_2019.pdf"
+      ],
+      "required_documents": [
+        "unet_biomedical_2015.pdf",
+        "biobert_2019.pdf"
+      ],
+      "question": "Contrast the biomedical domains and key experimental figures of U-Net (ISBI 2015 IOU on PhC-U373) and BioBERT (pre-training steps on PubMed and PMC).",
+      "gold_sources": [
+        {
+          "document": "unet_biomedical_2015.pdf",
+          "page": 7,
+          "anchor": "0.9203",
+          "grade": 2
+        },
+        {
+          "document": "biobert_2019.pdf",
+          "page": 4,
+          "anchor": "470 K steps",
+          "grade": 2
+        }
+      ],
+      "gold_facts": [
+        "0.9203",
+        "200K",
+        "270K"
+      ],
+      "doc_fact_bindings": {
+        "unet_biomedical_2015.pdf": [
+          "0.9203"
+        ],
+        "biobert_2019.pdf": [
+          "200K"
+        ]
+      },
+      "is_unanswerable": false,
+      "expected_verification_status": "SUPPORTED"
+    },
+    {
+      "id": "bh17_finrl_vs_brazil2026_finance_en",
+      "category": "cross_doc_comparison",
+      "language": "en",
+      "doc_family": "finance_multi_finrl_brazil",
+      "documents": [
+        "finrl_quant_finance_2020.pdf",
+        "doc_2e758702_brazil_monetary_inflation_2026.pdf"
+      ],
+      "required_documents": [
+        "finrl_quant_finance_2020.pdf",
+        "doc_2e758702_brazil_monetary_inflation_2026.pdf"
+      ],
+      "question": "Compare the portfolio TD3 Sharpe ratio and annualized return in FinRL Table 2 with the three-year sample size and interaction estimate in the 2026 Brazilian monetary policy study.",
+      "gold_sources": [
+        {
+          "document": "finrl_quant_finance_2020.pdf",
+          "page": 8,
+          "anchor": "21.40%",
+          "grade": 2
+        },
+        {
+          "document": "doc_2e758702_brazil_monetary_inflation_2026.pdf",
+          "page": 2,
+          "anchor": "68 observations",
+          "grade": 2
+        }
+      ],
+      "gold_facts": [
+        "1.38",
+        "21.40%",
+        "68",
+        "4.14"
+      ],
+      "doc_fact_bindings": {
+        "finrl_quant_finance_2020.pdf": [
+          "1.38"
+        ],
+        "doc_2e758702_brazil_monetary_inflation_2026.pdf": [
+          "68",
+          "4.14"
+        ]
+      },
+      "is_unanswerable": false,
+      "expected_verification_status": "SUPPORTED"
+    },
+    {
+      "id": "bh18_adam_defaults_en",
+      "category": "equation_and_derived",
+      "language": "en",
+      "doc_family": "adam_iclr",
+      "documents": [
+        "adam_optimizer_2014.pdf"
+      ],
+      "question": "What are the recommended default hyperparameter values (alpha, beta1, beta2, epsilon) in Algorithm 1 of the Adam optimizer paper?",
+      "gold_sources": [
+        {
+          "document": "adam_optimizer_2014.pdf",
+          "page": 2,
+          "anchor": "α = 0.001, β1 = 0.9, β2 = 0.999",
+          "grade": 2
+        }
+      ],
+      "gold_facts": [
+        "0.001",
+        "0.9",
+        "0.999"
+      ],
+      "required_entities": [
+        "0.001",
+        "0.9",
+        "0.999"
+      ],
+      "is_unanswerable": false,
+      "expected_verification_status": "SUPPORTED"
+    },
+    {
+      "id": "bh19_finrl_td3_vs_djia_en",
+      "category": "equation_and_derived",
+      "language": "en",
+      "doc_family": "finrl_drl",
+      "documents": [
+        "finrl_quant_finance_2020.pdf"
+      ],
+      "question": "In FinRL Table 2 on DJIA portfolio allocation, which achieves higher Sharpe ratio and annualized return: TD3 or the DJIA index? Report both Sharpe ratios and annualized returns.",
+      "gold_sources": [
+        {
+          "document": "finrl_quant_finance_2020.pdf",
+          "page": 8,
+          "anchor": "1.38; 1.03",
+          "grade": 2
+        },
+        {
+          "document": "finrl_quant_finance_2020.pdf",
+          "page": 8,
+          "anchor": "10.61%",
+          "grade": 2
+        }
+      ],
+      "gold_facts": [
+        "1.38",
+        "0.48",
+        "21.40%",
+        "10.61%"
+      ],
+      "expected_comparative_pairs": [
+        [
+          "TD3",
+          "DJIA"
+        ]
+      ],
+      "is_unanswerable": false,
+      "expected_verification_status": "SUPPORTED"
+    },
+    {
+      "id": "bh20_colbert_speedup_bert_en",
+      "category": "equation_and_derived",
+      "language": "en",
+      "doc_family": "colbert_ir",
+      "documents": [
+        "colbert-2004.12832v2.pdf"
+      ],
+      "question": "According to ColBERT Table 1 on MS MARCO re-ranking, compare ColBERT's re-ranking latency and FLOPs/query against BERTbase and BERTlarge.",
+      "gold_sources": [
+        {
+          "document": "colbert-2004.12832v2.pdf",
+          "page": 7,
+          "anchor": "10,700 97T",
+          "grade": 2
+        },
+        {
+          "document": "colbert-2004.12832v2.pdf",
+          "page": 7,
+          "anchor": "32,900 340T",
+          "grade": 2
+        }
+      ],
+      "gold_facts": [
+        "61",
+        "10,700",
+        "32,900",
+        "7B"
+      ],
+      "is_unanswerable": false,
+      "expected_verification_status": "SUPPORTED"
+    },
+    {
+      "id": "bh21_fid_rag_nq_compare_en",
+      "category": "equation_and_derived",
+      "language": "en",
+      "doc_family": "fid_qa",
+      "documents": [
+        "fid-2007.01282v1.pdf"
+      ],
+      "question": "In Fusion-in-Decoder Table 1, how does Fusion-in-Decoder (large) compare to RAG and DPR on NaturalQuestions exact match?",
+      "gold_sources": [
+        {
+          "document": "fid-2007.01282v1.pdf",
+          "page": 3,
+          "anchor": "RAG (Lewis et al., 2020) 44.5",
+          "grade": 2
+        },
+        {
+          "document": "fid-2007.01282v1.pdf",
+          "page": 3,
+          "anchor": "Fusion-in-Decoder (large) 51.4",
+          "grade": 2
+        }
+      ],
+      "gold_facts": [
+        "51.4",
+        "44.5",
+        "41.5"
+      ],
+      "expected_comparative_pairs": [
+        [
+          "Fusion-in-Decoder",
+          "RAG"
+        ]
+      ],
+      "is_unanswerable": false,
+      "expected_verification_status": "SUPPORTED"
+    },
+    {
+      "id": "bh22_trap_brazil2026_bitcoin_en",
+      "category": "abstention_trap",
+      "language": "en",
+      "doc_family": "brazil_monetary_2026",
+      "documents": [
+        "doc_2e758702_brazil_monetary_inflation_2026.pdf"
+      ],
+      "question": "What Bitcoin volatility elasticity coefficient and Ethereum staking yield regression estimate are reported in Murata and Goto (October 2026)?",
+      "gold_sources": [],
+      "gold_facts": [],
+      "forbidden_terms": [
+        "Bitcoin",
+        "Ethereum"
+      ],
+      "is_unanswerable": true,
+      "expected_verification_status": "INSUFFICIENT_EVIDENCE"
+    },
+    {
+      "id": "bh23_trap_clinical2025_mri_vi",
+      "category": "abstention_trap",
+      "language": "vi",
+      "doc_family": "clinical_survival_2025",
+      "documents": [
+        "doc_856e6e99_clinical_trial_survival_2025.pdf"
+      ],
+      "question": "Trong bài báo ML4H 2025 của Chassat và cộng sự, chỉ số Dice phân vùng khối u não trên tập ảnh BraTS 3D MRI đạt bao nhiêu phần trăm?",
+      "gold_sources": [],
+      "gold_facts": [],
+      "forbidden_terms": [
+        "BraTS",
+        "Dice"
+      ],
+      "is_unanswerable": true,
+      "expected_verification_status": "INSUFFICIENT_EVIDENCE"
+    },
+    {
+      "id": "bh24_trap_ligo_kagra_snr_en",
+      "category": "abstention_trap",
+      "language": "en",
+      "doc_family": "ligo_gw150914",
+      "documents": [
+        "ligo_gravitational_waves_2016.pdf"
+      ],
+      "question": "What matched-filter signal-to-noise ratio (SNR) did the KAGRA underground interferometer in Japan measure for GW150914?",
+      "gold_sources": [],
+      "gold_facts": [],
+      "forbidden_terms": [
+        "KAGRA"
+      ],
+      "is_unanswerable": true,
+      "expected_verification_status": "INSUFFICIENT_EVIDENCE"
+    },
+    {
+      "id": "bh25_trap_finrl_solana_vi",
+      "category": "abstention_trap",
+      "language": "vi",
+      "doc_family": "finrl_drl",
+      "documents": [
+        "finrl_quant_finance_2020.pdf"
+      ],
+      "question": "Theo Table 2 của bài báo FinRL, tỷ số Sharpe và lợi nhuận năm của chiến lược giao dịch tiền mã hóa Solana và Cardano đạt bao nhiêu?",
+      "gold_sources": [],
+      "gold_facts": [],
+      "forbidden_terms": [
+        "Solana",
+        "Cardano"
+      ],
+      "is_unanswerable": true,
+      "expected_verification_status": "INSUFFICIENT_EVIDENCE"
+    },
+    {
+      "id": "bh26_trap_adam_tpu_v5_en",
+      "category": "abstention_trap",
+      "language": "en",
+      "doc_family": "adam_iclr",
+      "documents": [
+        "adam_optimizer_2014.pdf"
+      ],
+      "question": "What training throughput in tokens per second on Google TPU v5e pods is reported in Kingma and Ba's Adam paper?",
+      "gold_sources": [],
+      "gold_facts": [],
+      "forbidden_terms": [
+        "TPU v5e"
+      ],
+      "is_unanswerable": true,
+      "expected_verification_status": "INSUFFICIENT_EVIDENCE"
+    },
+    {
+      "id": "bh27_probe_supported",
+      "category": "verification_5state_probe",
+      "probe_type": "supported",
+      "language": "en",
+      "doc_family": "ligo_gw150914",
+      "documents": [
+        "ligo_gravitational_waves_2016.pdf"
+      ],
+      "question": "What combined matched-filter signal-to-noise ratio (SNR) was observed for GW150914?",
+      "gold_sources": [
+        {
+          "document": "ligo_gravitational_waves_2016.pdf",
+          "page": 1,
+          "anchor": "signal-to-noise ratio of 24",
+          "grade": 2
+        }
+      ],
+      "gold_facts": [
+        "24"
+      ],
+      "is_unanswerable": false,
+      "expected_verification_status": "SUPPORTED"
+    },
+    {
+      "id": "bh28_probe_partial_evidence",
+      "category": "verification_5state_probe",
+      "probe_type": "partial_evidence",
+      "language": "en",
+      "doc_family": "finrl_drl",
+      "documents": [
+        "finrl_quant_finance_2020.pdf"
+      ],
+      "question": "In FinRL Table 1, report SPY Sharpe ratio and NVIDIA (NVDA) Sharpe ratio.",
+      "gold_sources": [
+        {
+          "document": "finrl_quant_finance_2020.pdf",
+          "page": 7,
+          "anchor": "1.49",
+          "grade": 2
+        }
+      ],
+      "gold_facts": [
+        "1.49"
+      ],
+      "is_unanswerable": false,
+      "expected_verification_status": "PARTIAL_EVIDENCE"
+    },
+    {
+      "id": "bh29_probe_contradicted",
+      "category": "verification_5state_probe",
+      "probe_type": "contradicted",
+      "language": "en",
+      "doc_family": "unet_isbi",
+      "documents": [
+        "unet_biomedical_2015.pdf"
+      ],
+      "question": "Verify whether U-Net achieved 0.4100 IOU on PhC-U373 in ISBI 2015 Table 2.",
+      "gold_sources": [
+        {
+          "document": "unet_biomedical_2015.pdf",
+          "page": 7,
+          "anchor": "0.9203",
+          "grade": 2
+        }
+      ],
+      "gold_facts": [
+        "0.9203"
+      ],
+      "is_unanswerable": false,
+      "expected_verification_status": "CONTRADICTED"
+    },
+    {
+      "id": "bh30_probe_verification_failed",
+      "category": "verification_5state_probe",
+      "probe_type": "verification_failed",
+      "language": "en",
+      "doc_family": "adam_iclr",
+      "documents": [
+        "adam_optimizer_2014.pdf"
+      ],
+      "question": "What default stepsize alpha is listed in Adam Algorithm 1?",
+      "gold_sources": [
+        {
+          "document": "adam_optimizer_2014.pdf",
+          "page": 2,
+          "anchor": "α = 0.001",
+          "grade": 2
+        }
+      ],
+      "gold_facts": [
+        "0.001"
+      ],
+      "is_unanswerable": false,
+      "expected_verification_status": "VERIFICATION_FAILED"
+    }
+  ],
+  "disjointness_audit": {
+    "disjoint": true,
+    "holdout_document_count": 11,
+    "prior_documents_checked": 15,
+    "prior_questions_checked": 204,
+    "overlapping_documents": [],
+    "overlapping_questions": []
+  }
+}
