@@ -360,6 +360,7 @@ document.addEventListener("DOMContentLoaded", () => {
       mainAnswer = body
         .replace(/^#\s+(?:Báo cáo Nghiên cứu|Research Report|Thông báo Hệ thống|System Notice)[^\n]*\n+/i, "")
         .replace(/^>\s*\*\*(?:Trạng thái Thẩm định|Verification Status|Trạng thái|Status):\*\*[^\n]*\n+/im, "")
+        .replace(/^>\s*\*\*(?:Độ tin cậy đối soát \(NLI\)|NLI Verification Confidence):\*\*[^\n]*\n+/im, "")
         .replace(/^-{3,}\s*\n+/m, "")
         .replace(/\n+(?:###?\s*(?:Nguồn trích dẫn PDF|PDF Evidence References|2\.\s*Danh mục Tài liệu Trích dẫn|2\.\s*Evidence References)[\s\S]*)$/i, "")
         .trim();
@@ -3813,6 +3814,34 @@ document.addEventListener("DOMContentLoaded", () => {
       const statusMatch = reportWithoutNotice.match(
         />\s*\*\*(?:Trạng thái Thẩm định|Verification Status):\*\*\s*\[`?([A-Z_]+)`?\]/i
       );
+      const nliConfMatch = reportWithoutNotice.match(
+        />\s*\*\*(?:Độ tin cậy đối soát \(NLI\)|NLI Verification Confidence):\*\*\s*`?(\d{1,3})%`?(?:\s*\*?\(([^)\n*]+)\)\*?)?/i
+      );
+      let nliConfPct = nliConfMatch ? Number(nliConfMatch[1]) : null;
+      let nliConfDetail = nliConfMatch && nliConfMatch[2] ? nliConfMatch[2].trim() : "";
+      if (nliConfPct === null || Number.isNaN(nliConfPct)) {
+        const rawMean = data?.nli_confidence_mean ?? data?.result?.nli_confidence_mean ?? data?.written_report_data?.nli_confidence_mean;
+        if (typeof rawMean === "number" && Number.isFinite(rawMean) && rawMean > 0 && rawMean <= 1) {
+          nliConfPct = Math.round(rawMean * 100);
+        } else {
+          const vClaims = Array.isArray(data?.verified_claims) ? data.verified_claims : (Array.isArray(data?.result?.verified_claims) ? data.result.verified_claims : []);
+          const probs = [];
+          for (const vc of vClaims) {
+            if (!vc || typeof vc !== "object") continue;
+            if (typeof vc.confidence === "number" && Number.isFinite(vc.confidence) && vc.confidence > 0 && vc.confidence <= 1) {
+              probs.push(vc.confidence);
+            } else {
+              const mp = String(vc.rationale || vc.reason || "").match(/\bp\s*=\s*(0\.\d+|1(?:\.0+)?)\b/);
+              if (mp) probs.push(Number(mp[1]));
+            }
+          }
+          if (probs.length > 0) {
+            nliConfPct = Math.round((probs.reduce((a, b) => a + b, 0) / probs.length) * 100);
+            nliConfDetail = `trung bình trên ${probs.length} luận điểm đã xác minh`;
+          }
+        }
+      }
+      const isEnglishReport = /^#\s+Research Report:/im.test(reportWithoutNotice) || />\s*\*\*Verification Status:\*\*/i.test(reportWithoutNotice);
       const explicitVerifStatus = String((data && (data.verification_status || (data.result && data.result.verification_status))) || "").toUpperCase();
       const reportStatusCode = (explicitVerifStatus || (statusMatch ? statusMatch[1] : ((data && data.answer_status) || ""))).toUpperCase();
 
@@ -3833,6 +3862,7 @@ document.addEventListener("DOMContentLoaded", () => {
         const stripped = reportWithoutNotice
           .replace(/^#\s+(?:Báo cáo Nghiên cứu|Research Report|Thông báo Hệ thống|System Notice)[^\n]*\n+/i, "")
           .replace(/^>\s*\*\*(?:Trạng thái Thẩm định|Verification Status|Trạng thái|Status):\*\*[^\n]*\n+/im, "")
+          .replace(/^>\s*\*\*(?:Độ tin cậy đối soát \(NLI\)|NLI Verification Confidence):\*\*[^\n]*\n+/im, "")
           .replace(/^-{3,}\s*\n+/m, "")
           .replace(/\n+(?:###?\s*(?:Nguồn trích dẫn PDF|PDF Evidence References|2\.\s*Danh mục Tài liệu Trích dẫn|2\.\s*Evidence References)[\s\S]*)$/i, "")
           .trim();
@@ -3860,12 +3890,17 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       }
 
+      const nliInlineSuffix = (nliConfPct !== null && Number.isFinite(nliConfPct))
+        ? (isEnglishReport
+            ? ` (NLI verification confidence: ${nliConfPct}%)`
+            : ` (Độ tin cậy đối soát NLI phần đã xác minh: ${nliConfPct}%)`)
+        : "";
       let statusCalloutHtml = "";
       if (reportStatusCode === "CONTRADICTED" || reportStatusCode === "VERIFICATION_FAILED") {
         const defaultDanger = reportStatusCode === "CONTRADICTED"
           ? "Mâu thuẫn với nguồn: Một hoặc nhiều nhận định trong bản nháp mâu thuẫn với tài liệu gốc và đã bị loại khỏi kết quả xác minh."
           : "Kiểm chứng thất bại: Hệ thống không thể hoàn tất quá trình kiểm chứng hoặc đối chiếu trích dẫn.";
-        const calloutText = confidenceNotice || defaultDanger;
+        const calloutText = (confidenceNotice || defaultDanger) + (reportStatusCode === "CONTRADICTED" ? nliInlineSuffix : "");
         statusCalloutHtml = `
           <div class="chat-status-callout callout-danger">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0; margin-top:1px;">
@@ -3878,7 +3913,7 @@ document.addEventListener("DOMContentLoaded", () => {
         const defaultWarn = reportStatusCode === "PARTIAL_EVIDENCE"
           ? "Bằng chứng một phần: Một phần nội dung đã được xác minh kèm trích dẫn nguồn, nhưng vẫn còn khía cạnh chưa đủ bằng chứng."
           : "Bằng chứng trong tài liệu hiện tại chưa đủ để xác nhận toàn bộ câu trả lời.";
-        const calloutText = confidenceNotice || defaultWarn;
+        const calloutText = (confidenceNotice || defaultWarn) + (reportStatusCode === "PARTIAL_EVIDENCE" ? nliInlineSuffix : "");
         statusCalloutHtml = `
           <div class="chat-status-callout callout-warn">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0; margin-top:1px;">
@@ -3894,6 +3929,23 @@ document.addEventListener("DOMContentLoaded", () => {
               <circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><line x1="12" y1="17" x2="12.01" y2="17"></line>
             </svg>
             <span>Cần làm rõ thêm phạm vi câu hỏi hoặc tài liệu mục tiêu.</span>
+          </div>
+        `;
+      } else if (nliConfPct !== null && Number.isFinite(nliConfPct)) {
+        const cls = nliConfPct >= 80 ? "callout-verified" : "callout-verified-mid";
+        const detailPart = nliConfDetail ? ` (${escapeHtml(nliConfDetail)})` : "";
+        const cautionPart = nliConfPct < 85
+          ? (isEnglishReport ? " · Automated NLI check — verify cited pages for critical decisions." : " · Đối soát NLI tự động — nên kiểm tra lại trích dẫn trang gốc.")
+          : "";
+        const labelHtml = isEnglishReport
+          ? `Verified · NLI Confidence <span class="chat-nli-pct-pill">${nliConfPct}%</span>${detailPart}${cautionPart}`
+          : `Đã xác minh nguồn · Độ tin cậy đối soát (NLI) <span class="chat-nli-pct-pill">${nliConfPct}%</span>${detailPart}${cautionPart}`;
+        statusCalloutHtml = `
+          <div class="chat-status-callout ${cls}">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0; margin-top:2px;">
+              <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path><polyline points="22 4 12 14.01 9 11.01"></polyline>
+            </svg>
+            <span>${labelHtml}</span>
           </div>
         `;
       }

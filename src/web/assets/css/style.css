@@ -3081,6 +3081,29 @@ body.is-resizing .sidecar-panel {
   color: #334155;
 }
 
+.chat-status-callout.callout-verified {
+  background: #ecfdf5;
+  border: 1px solid #a7f3d0;
+  color: #065f46;
+}
+
+.chat-status-callout.callout-verified-mid {
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+  color: #166534;
+}
+
+.chat-nli-pct-pill {
+  display: inline-block;
+  padding: 1px 7px;
+  margin: 0 3px;
+  border-radius: 9999px;
+  font-size: 12px;
+  font-weight: 700;
+  background: rgba(6, 95, 70, 0.12);
+  color: inherit;
+}
+
 .status-pill {
   display: inline-flex;
   align-items: center;

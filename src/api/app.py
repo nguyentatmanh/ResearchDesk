@@ -333,64 +333,73 @@ def set_supervisor_mode(req: SetSupervisorModeRequest):
 
 
 
+def _remote_tunnel_headers(token: str = "") -> dict[str, str]:
+    headers = {
+        "Accept": "application/json",
+        "ngrok-skip-browser-warning": "true",
+    }
+    tok = str(token or "").strip()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    return headers
+
+
+def _parse_remote_health_json(resp: Any) -> tuple[bool, dict[str, Any], str]:
+    if getattr(resp, "status_code", 0) != 200:
+        return False, {}, f"Worker trả về HTTP {getattr(resp, 'status_code', '?')}"
+    ctype = str((getattr(resp, "headers", None) or {}).get("content-type", "")).lower()
+    if ctype and "json" not in ctype:
+        return False, {}, "Tunnel trả về trang HTML thay vì JSON /health (kiểm tra link tunnel còn sống không)"
+    try:
+        data = resp.json()
+    except Exception:
+        return False, {}, "Phản hồi /health không phải JSON hợp lệ"
+    if not isinstance(data, dict) or not any(
+        k in data for k in ("status", "active_mode", "worker_health", "ready", "pipeline", "gpu_count")
+    ):
+        return False, {}, "Phản hồi /health không đúng định dạng Kaggle Worker"
+    return True, data, ""
+
+
 @app.post("/api/config/remote-url")
-
 async def set_remote_url(req: SetRemoteUrlRequest):
-
     new_url = req.remote_url.strip().rstrip("/")
-
     if not new_url.startswith("http://") and not new_url.startswith("https://"):
-
         raise HTTPException(status_code=400, detail="URL phải bắt đầu bằng http:// hoặc https://")
 
-
-
     _set_run_defaults({"REMOTE_INFERENCE_URL": new_url})
-
-
+    try:
+        from utils.llm_client import llm_client
+        llm_client._circuit_breaker_until.clear()
+    except Exception:
+        pass
 
     is_online = False
-
     details = ""
-
     try:
-
         import httpx
-
-        async with httpx.AsyncClient(timeout=6.0) as client:
-
-            resp = await client.get(f"{new_url}/health")
-
-            if resp.status_code == 200:
-
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+            resp = await client.get(f"{new_url}/health", headers=_remote_tunnel_headers())
+            ok, health_data, err_msg = _parse_remote_health_json(resp)
+            if ok:
                 is_online = True
-
-                health_data = resp.json()
-
-                details = f"Online - {health_data.get('gpu_count', 2)}x GPU ({health_data.get('model_worker', '')})"
-
+                mw = health_data.get("model_worker") or health_data.get("active_mode") or "Kaggle GPU Worker"
+                details = f"Online - {health_data.get('gpu_count', 2)}x GPU ({mw})"
             else:
-
-                details = f"Worker trả về HTTP {resp.status_code}"
-
+                details = err_msg
     except Exception as e:
-
-        details = f"Chưa thể kết nối: {str(e)[:60]}"
-
-
+        err_s = str(e)
+        if "getaddrinfo" in err_s.lower() or "name or service not known" in err_s.lower():
+            details = "DNS tunnel không phân giải được (link Cloudflare có thể đã lỗi/hết hạn — nên dùng ngrok)"
+        else:
+            details = f"Chưa thể kết nối: {err_s[:80]}"
 
     return {
-
         "status": "updated",
-
         "remote_worker": new_url,
-
         "is_online": is_online,
-
         "details": details,
-
         "config": get_config(),
-
     }
 
 
@@ -450,40 +459,28 @@ async def register_kaggle_tunnel(req: RegisterTunnelRequest, request: Request):
 
 
 @app.get("/api/config/remote-url/test")
-
 async def test_remote_url():
-
     url = settings.REMOTE_INFERENCE_URL
-
     if not url:
-
         return {"is_online": False, "details": "Chưa cấu hình URL Kaggle Worker."}
-
     try:
-
         import httpx
-
-        async with httpx.AsyncClient(timeout=8.0) as client:
-
-            resp = await client.get(f"{url}/health")
-
-            if resp.status_code == 200:
-                try:
-                    health_data = resp.json()
-                except Exception:
-                    health_data = {}
-                mw = health_data.get('model_worker') or health_data.get('active_mode') or 'Kaggle Dual T4 Worker'
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+            resp = await client.get(f"{url}/health", headers=_remote_tunnel_headers())
+            ok, health_data, err_msg = _parse_remote_health_json(resp)
+            if ok:
+                mw = health_data.get("model_worker") or health_data.get("active_mode") or "Kaggle Dual T4 Worker"
                 return {
                     "is_online": True,
                     "details": f"Online - {health_data.get('gpu_count', 2)}x GPU ({mw})",
                     "raw_health": health_data,
                 }
-
-            return {"is_online": False, "details": f"Worker trả về HTTP {resp.status_code}"}
-
+            return {"is_online": False, "details": err_msg}
     except Exception as e:
-
-        return {"is_online": False, "details": f"Không thể kết nối: {str(e)[:60]}"}
+        err_s = str(e)
+        if "getaddrinfo" in err_s.lower() or "name or service not known" in err_s.lower():
+            return {"is_online": False, "details": "DNS tunnel không phân giải được (link Cloudflare có thể đã lỗi/hết hạn — nên dùng ngrok)"}
+        return {"is_online": False, "details": f"Không thể kết nối: {err_s[:80]}"}
 
 
 class RemoteSwitchModeRequest(BaseModel):
@@ -505,8 +502,13 @@ async def remote_switch_gpu_mode(req: RemoteSwitchModeRequest):
 
     try:
         import httpx
-        async with httpx.AsyncClient(timeout=180.0) as client:
-            resp = await client.post(f"{url}/api/admin/switch_mode", json={"target_mode": target})
+        admin_tok = os.getenv("SUPERVISOR_ADMIN_TOKEN", "").strip() or getattr(settings, "REMOTE_INFERENCE_TOKEN", "")
+        async with httpx.AsyncClient(timeout=180.0, follow_redirects=True) as client:
+            resp = await client.post(
+                f"{url}/api/admin/switch_mode",
+                json={"target_mode": target},
+                headers=_remote_tunnel_headers(admin_tok),
+            )
             if resp.status_code == 200:
                 data = resp.json()
                 _set_run_defaults({"EXECUTION_MODE": target})
@@ -533,10 +535,10 @@ async def get_remote_gpu_status():
 
     try:
         import httpx
-        async with httpx.AsyncClient(timeout=4.0) as client:
-            resp = await client.get(f"{url}/health")
-            if resp.status_code == 200:
-                data = resp.json()
+        async with httpx.AsyncClient(timeout=4.0, follow_redirects=True) as client:
+            resp = await client.get(f"{url}/health", headers=_remote_tunnel_headers())
+            ok, data, _ = _parse_remote_health_json(resp)
+            if ok:
                 active_mode = data.get("active_mode")
                 if not active_mode:
                     if data.get("has_vllm_32b"):
