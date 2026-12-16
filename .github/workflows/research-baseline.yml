@@ -6,12 +6,14 @@ on:
       - main
       - develop
       - tatmanh
+      - upgrade
       - fix/animation-accuracy
   pull_request:
     branches:
       - main
       - develop
       - tatmanh
+      - upgrade
       - fix/animation-accuracy
   workflow_dispatch:
 
