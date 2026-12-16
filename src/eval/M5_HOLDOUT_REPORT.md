@@ -1,7 +1,7 @@
 # Báo cáo Nghiệm thu Giai đoạn M5 — Tập Holdout Đa Tài liệu (12 PDF / 36 Câu hỏi)
 
 > [!WARNING]
-> **Chế độ đánh giá:** `simulated_offline_integration_harness` (`uses_oracle_gold_in_simulated_worker=True`). Bảng điểm `91.7%` dưới đây là kết quả kiểm thử tích hợp ngoại tuyến với worker mô phỏng (dùng dữ liệu chuẩn trong harness để kiểm thử đường ống, cache, failover và resume), **không** dùng để kết luận chất lượng mô hình ngôn ngữ thực tế. Đánh giá mù cho mô hình thật dùng `main/eval/extended_ablation_suite.py`.
+> **Chế độ đánh giá:** `simulated_offline_integration_harness` (`uses_oracle_gold_in_simulated_worker=True`). Bảng điểm `91.7%` dưới đây là kết quả kiểm thử tích hợp ngoại tuyến với worker mô phỏng (dùng dữ liệu chuẩn trong harness để kiểm thử đường ống, cache, failover và resume), **không** dùng để kết luận chất lượng mô hình ngôn ngữ thực tế. Đánh giá mù cho mô hình thật dùng `src/eval/extended_ablation_suite.py`.
 
 - **Chế độ kiểm thử:** `simulated_offline_integration_harness` (`uses_oracle_gold_in_simulated_worker=True`)
 - **Trạng thái Gate M5:** **PASSED**

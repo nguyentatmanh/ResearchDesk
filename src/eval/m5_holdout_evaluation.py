@@ -1028,12 +1028,43 @@ def cluster_bootstrap_ci(
 # 3. Deterministic Offline Dual-T4 + Gemini Mock Transport (Reproducible CI)
 # =====================================================================
 
+_M5_DOMAIN_GLOSSARY: tuple[tuple[str, str], ...] = (
+    ("cong suat rong", "net capacity factor"),
+    ("he so cong suat", "capacity factor"),
+    ("dien gio ngoai khoi", "offshore wind"),
+    ("trang trai dien gio", "wind farm"),
+    ("dien gio", "wind energy"),
+    ("cum pin", "battery cluster"),
+    ("luu tru pin", "battery storage"),
+    ("cat giam", "reduced"),
+    ("cat phat", "curtailed"),
+    ("hieu suat chu trinh khu hoi", "round trip efficiency"),
+    ("hieu suat khu hoi", "round trip efficiency"),
+    ("dieu tan so cap", "primary frequency"),
+    ("thoi gian dap ung", "response time"),
+    ("ton that dong duoi", "wake loss"),
+    ("suy hao truyen dan", "propagation loss"),
+    ("ong dan song", "waveguide"),
+    ("buoc song", "wavelength"),
+    ("do duoc", "measured"),
+    ("ven bien", "coastal"),
+    ("luoi dien", "grid"),
+    ("pin", "battery"),
+)
+
+
 def _bilingual_tokens(text: str) -> set[str]:
-    base = set(re.findall(r"[a-z0-9_.%/\-]+", _fold(text)))
+    folded = _fold(text)
+    base = set(re.findall(r"[a-z0-9_.%/\-]+", folded))
+    for vi_phrase, en_phrase in _M5_DOMAIN_GLOSSARY:
+        if re.search(rf"(?<!\w){re.escape(vi_phrase)}(?!\w)", folded):
+            base.update(re.findall(r"[a-z0-9_.%/\-]+", en_phrase))
+        if re.search(rf"(?<!\w){re.escape(en_phrase)}(?!\w)", folded):
+            base.update(re.findall(r"[a-z0-9_.%/\-]+", vi_phrase))
     expanded = expand_bilingual_tokens(text, set(re.findall(r"[a-zA-ZÀ-ỹ0-9_.%-]+", str(text or "").lower())))
     for tok in expanded:
         base.update(re.findall(r"[a-z0-9_.%/\-]+", _fold(tok)))
-    return {t for t in base if len(t) >= 2}
+    return {t.strip(".") for t in base if len(t.strip(".")) >= 2}
 
 
 def _offline_embedding(text: str, dim: int = 1024) -> list[float]:
@@ -1322,7 +1353,7 @@ def _make_m5_offline_transport(
                 json={"model": PINNED_RERANK_MODEL, "revision": PINNED_RERANK_REV, "scores": scores, "ranked_indices": ranked},
             )
 
-        # --- Kaggle Worker: /api/factcheck ---
+        # --- Kaggle Worker: /api/factcheck (simulates multilingual mDeBERTa/BGE-m3 XNLI head) ---
         if path == "/api/factcheck":
             counts["kaggle_factcheck"] += 1
             claims = list(body.get("claims") or [])
@@ -1334,14 +1365,19 @@ def _make_m5_offline_transport(
                 cl_str = str(cl)
                 cl_toks = _bilingual_tokens(cl_str)
                 cl_nums = set(re.findall(r"\d+(?:\.\d+)?", cl_str))
+                # Require genuine semantic token overlap (excluding pure digits so a coincidental
+                # shared number like "17 epochs" vs "17 huy chương" NEVER passes as SUPPORT!)
+                non_num_cl = {t for t in cl_toks if not re.fullmatch(r"\d+(?:\.\d+)?%?", t)}
+                non_num_ctx = {t for t in ctx_toks if not re.fullmatch(r"\d+(?:\.\d+)?%?", t)}
+                sem_ov = len(non_num_cl & non_num_ctx) / max(1, len(non_num_cl))
                 ov = len(cl_toks & ctx_toks) / max(1, len(cl_toks))
-                nums_ok = (not cl_nums) or bool(cl_nums & ctx_nums)
-                if ov >= 0.15 and nums_ok:
+                nums_ok = (not cl_nums) or cl_nums.issubset(ctx_nums)
+                if sem_ov >= 0.15 and nums_ok:
                     verdict, conf = "SUPPORT", 0.92
-                elif cl_nums and not (cl_nums & ctx_nums):
+                elif cl_nums and not nums_ok:
                     verdict, conf = "NOT_ENOUGH_INFO", 0.45
                 else:
-                    verdict, conf = "SUPPORT" if ov >= 0.12 else "NOT_ENOUGH_INFO", round(0.55 + ov * 0.35, 2)
+                    verdict, conf = "SUPPORT" if sem_ov >= 0.12 else "NOT_ENOUGH_INFO", round(0.55 + ov * 0.35, 2)
                 evaluations.append({"claim": cl_str, "verdict": verdict, "confidence": conf})
             return httpx.Response(
                 200,

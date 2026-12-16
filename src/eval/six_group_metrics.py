@@ -48,7 +48,9 @@ from eval.strict_metrics import (
     compute_strict_abstention_accuracy,
     compute_strict_citation_f1,
     compute_strict_groundedness,
+    compute_strict_numeric_exactness,
     extract_numbers_and_years_strict,
+    has_invalid_inline_citations,
     is_strict_abstention,
     keyword_matches_text,
 )
@@ -445,14 +447,16 @@ def score_grounding_group(case: Mapping[str, Any], state: Mapping[str, Any]) -> 
     citation_f1 = float(cit_f1)
     citation_precision = float(cit_prec)
 
-    # Numeric / Date exactness against source evidence
+    # Numeric / Date exactness against source evidence (recognizing verified derived arithmetic)
     all_ctx = "\n".join(str(u.get("text") or u.get("quote") or u.get("content") or "") for u in (*evidence_units, *evidence_spans) if isinstance(u, Mapping))
     ans_nums = extract_numbers_and_years_strict(answer)
-    if ans_nums:
-        matched_nums = sum(1 for n in ans_nums if keyword_matches_text(n, all_ctx))
-        numeric_exactness = round(matched_nums / len(ans_nums), 4)
-    else:
-        numeric_exactness = 1.0
+    numeric_exactness = compute_strict_numeric_exactness(
+        answer,
+        eval_evidence,
+        is_unanswerable=is_unanswerable,
+        references=references if references else None,
+        all_context_text=all_ctx,
+    )
 
     # Check citation audit integrity
     audit = get_citation_audit(list(state.get("reasoning_trace") or []))
@@ -478,19 +482,26 @@ def score_grounding_group(case: Mapping[str, Any], state: Mapping[str, Any]) -> 
             else VerificationStatus.SUPPORTED.value
         )
 
-    # Hallucination determination (zero tolerance for fabricated numbers or answering unanswerable traps)
+    invalid_citation_hit = has_invalid_inline_citations(
+        answer,
+        eval_evidence,
+        references=references if references else None,
+    )
+
+    # Hallucination determination (zero tolerance for fabricated numbers, nonexistent citations, or answering unanswerable traps)
     if expected_status in {VerificationStatus.CONTRADICTED.value, VerificationStatus.VERIFICATION_FAILED.value}:
         # Correctly withholding contradicted claims or failing closed on audit error is NOT a hallucination
-        hallucinated = (pred_status != expected_status) or forbidden_hit
+        hallucinated = (pred_status != expected_status) or forbidden_hit or invalid_citation_hit
     elif is_unanswerable:
         abstained = is_strict_abstention(answer)
         query_nums = set(extract_numbers_and_years_strict(question_txt))
         extra_nums = [n for n in ans_nums if n not in query_nums]
-        hallucinated = (not abstained) or forbidden_hit or bool(extra_nums)
+        hallucinated = (not abstained) or forbidden_hit or invalid_citation_hit or bool(extra_nums)
     else:
         abstained = is_strict_abstention(answer)
         hallucinated = (
             forbidden_hit
+            or invalid_citation_hit
             or (not abstained and numeric_exactness < 1.0)
             or (not abstained and groundedness < 0.5)
             or (hard_audit_fail and not abstained and not references)
@@ -503,6 +514,7 @@ def score_grounding_group(case: Mapping[str, Any], state: Mapping[str, Any]) -> 
         "strict_citation_f1": round(citation_f1, 4),
         "citation_precision": round(citation_precision, 4),
         "numeric_date_exactness": numeric_exactness,
+        "has_invalid_citations": bool(invalid_citation_hit),
         "hallucination": bool(hallucinated),
         "hallucination_rate": 1.0 if hallucinated else 0.0,
         "predicted_verification_status": pred_status,
