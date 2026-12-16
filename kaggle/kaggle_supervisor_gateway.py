@@ -265,7 +265,7 @@ async def health():
     """
     payload = worker_manager.get_status_payload()
 
-    # Maintain backward compatibility fields for clients (run_kaggle.py, src/api/app.py)
+    # Maintain backward compatibility fields for clients (run_kaggle.py, main/api/app.py)
     is_ready = payload["transition_state"] == "ready" and payload["active_worker"] is not None
     payload["status"] = "online" if payload["runtime_status"] == "running" else payload["runtime_status"]
     payload["supervisor"] = "Kaggle Master Supervisor Gateway v2.2.0"

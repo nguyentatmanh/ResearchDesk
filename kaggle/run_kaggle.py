@@ -5,6 +5,7 @@ file extraction, per-GPU VRAM usage) while keeping the caller notebook to just 3
 """
 
 import os
+from pathlib import Path
 import signal
 import sys
 import subprocess
@@ -151,40 +152,173 @@ def apply_profile_env_defaults(raw_profile: str | None, env: dict | None = None)
     return applied
 
 
-def _open_ssh_fallback_tunnel(port: int = 8000):
-    """Fallback HTTPS tunnel via Pinggy / localhost.run over SSH when Cloudflare returns 429."""
+def _verify_public_tunnel_health(url: str, *, proc=None, wait_s: float = 25.0) -> tuple[bool, str]:
+    """Verify a newly opened public tunnel URL actually resolves over DNS and returns HTTP 200 JSON on /health."""
+    clean_url = str(url or "").strip().rstrip("/")
+    if not clean_url:
+        return False, "empty tunnel URL"
+    deadline = time.time() + max(1.0, float(wait_s))
+    last_err = "timeout"
+    while time.time() < deadline:
+        if proc is not None and proc.poll() is not None:
+            return False, f"tunnel process exited early (rc={proc.returncode})"
+        try:
+            req = urllib.request.Request(
+                f"{clean_url}/health",
+                headers={
+                    "Accept": "application/json",
+                    "ngrok-skip-browser-warning": "true",
+                    "User-Agent": "MultiAgentRAG-HealthProbe/1.0",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                if getattr(resp, "status", 0) == 200:
+                    body = resp.read().decode("utf-8", errors="replace")
+                    data = json.loads(body)
+                    if isinstance(data, dict) and any(
+                        k in data for k in ("status", "active_mode", "worker_health", "ready")
+                    ):
+                        return True, "ok"
+                    last_err = "unexpected /health JSON schema"
+                else:
+                    last_err = f"HTTP {getattr(resp, 'status', '?')}"
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+        time.sleep(1.5)
+    return False, last_err
+
+
+def _ensure_cloudflared_binary() -> str:
+    """Locate an existing cloudflared binary or download the official Linux amd64 release to /tmp/cloudflared."""
+    import glob
+    import shutil
+
+    candidates = [
+        shutil.which("cloudflared"),
+        "/tmp/cloudflared",
+        *glob.glob("/usr/local/lib/python*/dist-packages/pycloudflared/**/cloudflared*", recursive=True),
+        *glob.glob("/root/.cache/pycloudflared/**/cloudflared*", recursive=True),
+    ]
+    cf_bin = next((c for c in candidates if c and os.path.isfile(c)), "")
+    if not cf_bin:
+        cf_bin = "/tmp/cloudflared"
+        urllib.request.urlretrieve(
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
+            cf_bin,
+        )
+        os.chmod(cf_bin, 0o755)
+    elif not os.access(cf_bin, os.X_OK):
+        os.chmod(cf_bin, 0o755)
+    return cf_bin
+
+
+def _open_cloudflare_named_tunnel(*, verify_health: bool = True):
+    """
+    Open a permanent Cloudflare Zero Trust Named Tunnel when CLOUDFLARE_TUNNEL_TOKEN is configured.
+    Named tunnels do NOT use anonymous trycloudflare.com and NEVER hit Quick Tunnel HTTP 429 limits.
+    """
+    load_kaggle_secret_into_env("CLOUDFLARE_TUNNEL_TOKEN")
+    load_kaggle_secret_into_env("CLOUDFLARE_TUNNEL_URL")
+    cf_token = os.environ.get("CLOUDFLARE_TUNNEL_TOKEN", "").strip()
+    cf_url = os.environ.get("CLOUDFLARE_TUNNEL_URL", "").strip().rstrip("/")
+    if not cf_token:
+        return None, None
+    try:
+        cf_bin = _ensure_cloudflared_binary()
+        log_path = "/tmp/cloudflared_named.log"
+        log_file = open(log_path, "w+", encoding="utf-8", errors="replace")
+        proc = subprocess.Popen(
+            [cf_bin, "tunnel", "--no-autoupdate", "--protocol", "http2", "run", "--token", cf_token],
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.PIPE,
+        )
+        # Wait for connector registration
+        deadline = time.time() + 30.0
+        registered = False
+        while time.time() < deadline and proc.poll() is None:
+            log_file.flush()
+            try:
+                content = Path(log_path).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                content = ""
+            if "Registered tunnel connection" in content:
+                registered = True
+                break
+            time.sleep(0.5)
+        if not registered or proc.poll() is not None:
+            print("    ⚠️ Cloudflare Named Tunnel không đăng ký được connector.", flush=True)
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            return None, None
+        if cf_url:
+            if verify_health:
+                ok, err = _verify_public_tunnel_health(cf_url, proc=proc, wait_s=25.0)
+                if not ok:
+                    print(f"    ⚠️ Cloudflare Named Tunnel /health check thất bại ({err}).", flush=True)
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    return None, None
+            return cf_url, proc
+        return "https://<your-cloudflare-named-tunnel-hostname>", proc
+    except Exception as exc:
+        print(f"    ⚠️ Cloudflare Named Tunnel lỗi: {exc}", flush=True)
+        return None, None
+
+
+def _open_ssh_fallback_tunnel(port: int = 8000, *, verify_health: bool = False):
+    """Fallback HTTPS tunnel via Pinggy / localhost.run / serveo over SSH when Cloudflare returns 429."""
     import re as _re
     import shutil as _shutil
 
     ssh_bin = _shutil.which("ssh")
     if not ssh_bin:
         return None, None
+    ssh_opts = [
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "ServerAliveInterval=30",
+        "-o", "ConnectTimeout=12",
+        "-o", "ExitOnForwardFailure=yes",
+    ]
     candidates = [
         (
             "pinggy.io",
-            [ssh_bin, "-p", "443", "-o", "StrictHostKeyChecking=no", "-o", "ServerAliveInterval=30", f"-R0:127.0.0.1:{port}", "a.pinggy.io"],
+            [ssh_bin, "-p", "443", *ssh_opts, f"-R0:127.0.0.1:{port}", "a.pinggy.io"],
             _re.compile(r"(https://[a-zA-Z0-9.-]+\.(?:pinggy\.link|pinggy\.io|free\.pinggy\.link))"),
         ),
         (
             "localhost.run",
-            [ssh_bin, "-o", "StrictHostKeyChecking=no", "-o", "ServerAliveInterval=30", "-R", f"80:127.0.0.1:{port}", "nokey@localhost.run"],
+            [ssh_bin, *ssh_opts, "-R", f"80:127.0.0.1:{port}", "nokey@localhost.run"],
             _re.compile(r"(https://[a-zA-Z0-9.-]+\.lhr\.life)"),
+        ),
+        (
+            "serveo.net",
+            [ssh_bin, *ssh_opts, "-R", f"80:127.0.0.1:{port}", "serveo.net"],
+            _re.compile(r"(https://[a-zA-Z0-9.-]+\.(?:serveo\.net|serveousercontent\.com))"),
         ),
     ]
     for name, cmd, pat in candidates:
-        print(f"    🔄 Thử mở tunnel dự phòng qua {name}...")
+        print(f"    🔄 Thử mở tunnel dự phòng qua {name}...", flush=True)
         try:
+            # Keep stdin=PIPE open so interactive SSH reverse tunnels (pinggy/localhost.run/serveo)
+            # do not exit immediately on EOF!
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.PIPE,
                 text=True,
                 bufsize=1,
             )
         except OSError:
             continue
         deadline = time.time() + 25.0
+        found_url = ""
         while time.time() < deadline:
             if proc.poll() is not None:
                 break
@@ -194,7 +328,15 @@ def _open_ssh_fallback_tunnel(port: int = 8000):
                 continue
             m = pat.search(line)
             if m:
-                return m.group(1).rstrip("/"), proc
+                found_url = m.group(1).rstrip("/")
+                break
+        if found_url:
+            if not verify_health:
+                return found_url, proc
+            ok, err = _verify_public_tunnel_health(found_url, proc=proc, wait_s=20.0)
+            if ok:
+                return found_url, proc
+            print(f"    ⚠️ Tunnel SSH {name} ({found_url}) không qua được /health công khai: {err}", flush=True)
         try:
             proc.terminate()
         except Exception:
@@ -202,21 +344,37 @@ def _open_ssh_fallback_tunnel(port: int = 8000):
     return None, None
 
 
-def _open_ngrok_fallback_tunnel(port: int = 8000):
-    """Optional ngrok fallback when NGROK_AUTHTOKEN is configured."""
+def _open_ngrok_fallback_tunnel(port: int = 8000, *, verify_health: bool = False):
+    """High-reliability ngrok tunnel when NGROK_AUTHTOKEN is configured in env or Kaggle Secrets."""
+    load_kaggle_secret_into_env("NGROK_AUTHTOKEN")
     ngrok_token = os.environ.get("NGROK_AUTHTOKEN", "").strip()
     if not ngrok_token:
         return None, None
     try:
-        from pyngrok import ngrok
+        try:
+            from pyngrok import ngrok
+        except ImportError:
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "pyngrok"], check=True)
+            from pyngrok import ngrok
 
         ngrok.set_auth_token(ngrok_token)
         tun = ngrok.connect(port, "http")
         url = str(getattr(tun, "public_url", tun) or "").rstrip("/")
+        if url.startswith("http://"):
+            url = "https://" + url[len("http://"):]
         if url.startswith("https://"):
+            if verify_health:
+                ok, err = _verify_public_tunnel_health(url, wait_s=20.0)
+                if not ok:
+                    print(f"    ⚠️ ngrok tunnel ({url}) không qua được /health công khai: {err}", flush=True)
+                    try:
+                        ngrok.disconnect(getattr(tun, "public_url", url))
+                    except Exception:
+                        pass
+                    return None, None
             return url, None
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"    ⚠️ ngrok tunnel lỗi: {exc}", flush=True)
     return None, None
 
 
@@ -870,98 +1028,106 @@ def run():
         print(f"    (Thông tin VRAM chi tiết: {e})")
 
     # -------------------------------------------------------------------------
-    # 5. Open Cloudflare Tunnel (with automatic --protocol http2 fallback for UDP-blocked Kaggle VMs)
+    # 5. Open Verified Public HTTPS Tunnel
+    # Priority: Cloudflare Named Tunnel -> ngrok -> Cloudflare HTTP/2 Quick Tunnel -> SSH (pinggy/localhost.run/serveo)
+    # Every candidate MUST pass public GET /health HTTP 200 JSON verification (eliminates dead NXDOMAIN links).
     # -------------------------------------------------------------------------
-    print("\n🌐 Đang mở đường hầm bảo mật Cloudflare Tunnel...")
+    print("\n🌐 Đang mở đường hầm HTTPS bảo mật (xác minh công khai /health)...")
     tunnel = None
     tunnel_proc = None
     tunnel_url = ""
-    try:
-        from pycloudflared import try_cloudflare
-        tunnel = try_cloudflare(port=8000)
-        tunnel_url = tunnel.tunnel.rstrip("/")
-    except Exception as cf_exc:
-        print(f"    ⚠️ pycloudflared (QUIC/UDP) thất bại ({cf_exc}); tự động chuyển sang cloudflared --protocol http2...")
-        import glob
+    last_err = ""
+
+    # Priority 1: Cloudflare Zero Trust Named Tunnel (permanent hostname, never hits Quick Tunnel 429)
+    cf_named_url, cf_named_proc = _open_cloudflare_named_tunnel(verify_health=True)
+    if cf_named_url:
+        tunnel_url, tunnel_proc = cf_named_url, cf_named_proc
+        print(f"    ✔ Đã mở Cloudflare Named Tunnel (đã xác minh /health): {tunnel_url}", flush=True)
+
+    # Priority 2: ngrok (highest reliability when NGROK_AUTHTOKEN is set in env or Kaggle Secrets)
+    if not tunnel_url:
+        ngrok_url, ngrok_proc = _open_ngrok_fallback_tunnel(port=8000, verify_health=True)
+        if ngrok_url:
+            tunnel_url, tunnel_proc = ngrok_url, ngrok_proc
+            print(f"    ✔ Đã mở Tunnel qua ngrok (đã xác minh /health): {tunnel_url}", flush=True)
+
+    # Priority 3: Cloudflare Quick Tunnel over HTTP/2 (avoids UDP-blocked QUIC, aborts immediately on 429, verifies DNS + /health)
+    if not tunnel_url:
         import re as _re
-        import shutil
 
-        candidates = [
-            shutil.which("cloudflared"),
-            "/tmp/cloudflared",
-            *glob.glob("/usr/local/lib/python*/dist-packages/pycloudflared/**/cloudflared*", recursive=True),
-            *glob.glob("/root/.cache/pycloudflared/**/cloudflared*", recursive=True),
-        ]
-        cf_bin = next((c for c in candidates if c and os.path.isfile(c)), "")
-        if not cf_bin:
-            cf_bin = "/tmp/cloudflared"
-            urllib.request.urlretrieve(
-                "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
-                cf_bin,
-            )
-            os.chmod(cf_bin, 0o755)
-        elif not os.access(cf_bin, os.X_OK):
-            os.chmod(cf_bin, 0o755)
-
-        url_re = _re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
-        last_err = ""
-        cf_log_path = "/tmp/cloudflared_http2.log"
-        for attempt in range(1, 4):
-            log_file = open(cf_log_path, "w+", encoding="utf-8", errors="replace")
-            proc = subprocess.Popen(
-                [cf_bin, "tunnel", "--url", "http://127.0.0.1:8000", "--protocol", "http2", "--no-autoupdate"],
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-            )
-            deadline = time.time() + 30.0
-            found = ""
-            while time.time() < deadline:
-                if proc.poll() is not None:
-                    break
-                log_file.flush()
+        try:
+            cf_bin = _ensure_cloudflared_binary()
+        except Exception as bin_exc:
+            cf_bin = ""
+            last_err = f"cloudflared download failed: {bin_exc}"
+        if cf_bin:
+            url_re = _re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+            cf_log_path = "/tmp/cloudflared_http2.log"
+            for attempt in range(1, 3):
+                log_file = open(cf_log_path, "w+", encoding="utf-8", errors="replace")
+                proc = subprocess.Popen(
+                    [cf_bin, "tunnel", "--url", "http://127.0.0.1:8000", "--protocol", "http2", "--no-autoupdate"],
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.PIPE,
+                )
+                deadline = time.time() + 35.0
+                found = ""
+                hit_429 = False
+                while time.time() < deadline:
+                    if proc.poll() is not None:
+                        break
+                    log_file.flush()
+                    try:
+                        with open(cf_log_path, "r", encoding="utf-8", errors="replace") as rf:
+                            content = rf.read()
+                    except OSError:
+                        content = ""
+                    if "429" in content and "Tunnelstore" in content:
+                        last_err = "Cloudflare 429 Too Many Requests (Tunnelstore)"
+                        hit_429 = True
+                        break
+                    m_url = url_re.search(content)
+                    if m_url and "Registered tunnel connection" in content:
+                        found = m_url.group(0).rstrip("/")
+                        break
+                    if content.strip():
+                        last_err = content.strip().splitlines()[-1]
+                    time.sleep(0.4)
+                if found:
+                    ok_h, err_h = _verify_public_tunnel_health(found, proc=proc, wait_s=25.0)
+                    if ok_h:
+                        tunnel_url = found
+                        tunnel_proc = proc
+                        print(f"    ✔ Đã mở Cloudflare HTTP/2 Tunnel (đã xác minh /health, lần {attempt}/2): {tunnel_url}", flush=True)
+                        break
+                    last_err = f"Cloudflare URL {found} failed public /health ({err_h})"
+                    print(f"    ⚠️ {last_err}", flush=True)
                 try:
-                    with open(cf_log_path, "r", encoding="utf-8", errors="replace") as rf:
-                        content = rf.read()
-                except OSError:
-                    content = ""
-                m_url = url_re.search(content)
-                if m_url:
-                    found = m_url.group(0).rstrip("/")
+                    proc.terminate()
+                except Exception:
+                    pass
+                try:
+                    log_file.close()
+                except Exception:
+                    pass
+                if hit_429:
+                    print("    ⚠️ Cloudflare Quick Tunnel bị rate-limit 429 trên IP Kaggle; chuyển ngay sang tunnel dự phòng...", flush=True)
                     break
-                if "429" in content and "Tunnelstore" in content:
-                    last_err = "Cloudflare 429 Too Many Requests (Tunnelstore)"
-                    break
-                if content.strip():
-                    last_err = content.strip().splitlines()[-1]
-                time.sleep(0.4)
-            if found:
-                tunnel_url = found
-                tunnel_proc = proc
-                print(f"    ✔ Đã mở Cloudflare Tunnel qua HTTP/2 (lần thử {attempt}/3): {tunnel_url}", flush=True)
-                break
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-            try:
-                log_file.close()
-            except Exception:
-                pass
-            if "429" in last_err:
-                break
-            time.sleep(2.0)
-        if not tunnel_url:
-            ngrok_url, ngrok_proc = _open_ngrok_fallback_tunnel(port=8000)
-            if ngrok_url:
-                tunnel_url, tunnel_proc = ngrok_url, ngrok_proc
-                print(f"    ✔ Đã mở Tunnel dự phòng qua ngrok: {tunnel_url}", flush=True)
-        if not tunnel_url:
-            ssh_url, ssh_proc = _open_ssh_fallback_tunnel(port=8000)
-            if ssh_url:
-                tunnel_url, tunnel_proc = ssh_url, ssh_proc
-                print(f"    ✔ Đã mở Tunnel dự phòng qua SSH: {tunnel_url}", flush=True)
-        if not tunnel_url:
-            raise RuntimeError(f"All tunnel providers failed (Cloudflare/ngrok/SSH; last: {last_err})")
+                time.sleep(1.5)
+
+    # Priority 4: Free SSH reverse tunnels (pinggy.io -> localhost.run -> serveo.net) with open stdin + verified /health
+    if not tunnel_url:
+        ssh_url, ssh_proc = _open_ssh_fallback_tunnel(port=8000, verify_health=True)
+        if ssh_url:
+            tunnel_url, tunnel_proc = ssh_url, ssh_proc
+            print(f"    ✔ Đã mở Tunnel dự phòng qua SSH (đã xác minh /health): {tunnel_url}", flush=True)
+
+    if not tunnel_url:
+        raise RuntimeError(
+            f"All tunnel providers failed (Cloudflare/ngrok/SSH; last: {last_err}). "
+            "Hãy thêm NGROK_AUTHTOKEN miễn phí hoặc CLOUDFLARE_TUNNEL_TOKEN vào Kaggle Secrets để kết nối ổn định."
+        )
 
     try:
         with open("/tmp/kaggle_tunnel_url.txt", "w", encoding="utf-8") as uf:
