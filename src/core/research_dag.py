@@ -884,17 +884,36 @@ async def execute_retrieval_dag_async(
             branch_ids: list[str] = []
             branch_outputs: list[tuple[str, Mapping[str, Any]]] = []
             extra_updates: dict[str, Any] = {}
+            ocr_scopes: list[dict[str, Any]] = []
             for dep_id, dep_out in deps.items():
                 if dep_out.status == TaskStatus.COMPLETED and isinstance(dep_out.output, dict):
                     branch_outputs.append((dep_id, dep_out.output))
                     docs = dep_out.output.get("retrieved_docs") or []
-                    if isinstance(docs, list):
+                    if isinstance(docs, list) and len(docs) > 0:
                         branch_lists.append(docs)
                         branch_ids.append(dep_id)
+                    b_schema = dep_out.output.get("document_schema")
+                    if isinstance(b_schema, Mapping) and isinstance(b_schema.get("retrieval_scope"), Mapping):
+                        r_scope = dict(b_schema["retrieval_scope"])
+                        if r_scope.get("retrieval_status") == "NO_TEXT_CHUNKS_NEED_READER_FALLBACK":
+                            ocr_scopes.append(r_scope)
                     for passthrough_key in ("alpha", "top_k"):
                         if passthrough_key in dep_out.output and passthrough_key not in extra_updates:
                             extra_updates[passthrough_key] = dep_out.output[passthrough_key]
             if not branch_lists:
+                if ocr_scopes:
+                    merged_seen, no_new_ev = merge_seen_chunks_across_branches(
+                        branch_outputs,
+                        previous_seen_chunks=previous_seen_chunks,
+                        round_index=round_index,
+                    )
+                    return {
+                        **extra_updates,
+                        "retrieved_docs": [],
+                        "seen_chunks": merged_seen,
+                        "no_new_evidence": no_new_ev,
+                        "document_schema": {"retrieval_scope": ocr_scopes[0]},
+                    }
                 raise RuntimeError("All parallel investigation branches failed to produce evidence.")
             merged_docs = merge_branch_chunks(branch_lists, top_k=top_k, branch_ids=branch_ids)
             merged_seen, no_new_ev = merge_seen_chunks_across_branches(
@@ -908,6 +927,8 @@ async def execute_retrieval_dag_async(
                 "seen_chunks": merged_seen,
                 "no_new_evidence": no_new_ev,
             }
+            if ocr_scopes:
+                result_payload["document_schema"] = {"retrieval_scope": ocr_scopes[0]}
             return result_payload
 
         branch_query = query_by_task[task.id]
@@ -1053,6 +1074,7 @@ async def execute_document_fanout_dag_async(
             branch_ids: list[str] = []
             branch_outputs: list[tuple[str, Mapping[str, Any]]] = []
             top_per_doc: list[dict[str, Any]] = []
+            ocr_scopes: list[dict[str, Any]] = []
             for dep_id, dep_out in deps.items():
                 if dep_out.status != TaskStatus.COMPLETED or not isinstance(dep_out.output, dict):
                     continue
@@ -1068,11 +1090,28 @@ async def execute_document_fanout_dag_async(
                     if isinstance(c, Mapping)
                 ]
                 branch_outputs.append((dep_id, {**dep_out.output, "retrieved_docs": enriched_docs, "seen_chunks": enriched_seen}))
+                b_schema = dep_out.output.get("document_schema")
+                if isinstance(b_schema, Mapping) and isinstance(b_schema.get("retrieval_scope"), Mapping):
+                    r_scope = dict(b_schema["retrieval_scope"])
+                    if r_scope.get("retrieval_status") == "NO_TEXT_CHUNKS_NEED_READER_FALLBACK":
+                        ocr_scopes.append(r_scope)
                 if enriched_docs:
                     branch_lists.append(enriched_docs)
                     branch_ids.append(dep_id)
                     top_per_doc.append(enriched_docs[0])
             if not branch_lists:
+                if ocr_scopes:
+                    merged_seen, no_new_ev = merge_seen_chunks_across_branches(
+                        branch_outputs,
+                        previous_seen_chunks=previous_seen_chunks,
+                        round_index=round_index,
+                    )
+                    return {
+                        "retrieved_docs": [],
+                        "seen_chunks": merged_seen,
+                        "no_new_evidence": no_new_ev,
+                        "document_schema": {"retrieval_scope": ocr_scopes[0]},
+                    }
                 raise RuntimeError("All per-document retrieval fan-out branches failed to produce evidence.")
             effective_top_k = max(int(top_k or 8), len(branch_lists))
             fused = merge_branch_chunks(branch_lists, top_k=effective_top_k + len(branch_lists), branch_ids=branch_ids)
@@ -1473,7 +1512,7 @@ async def execute_full_research_dag_async(
                 if dep_out.status == TaskStatus.COMPLETED and isinstance(dep_out.output, dict):
                     branch_outputs.append((dep_id, dep_out.output))
                     docs = dep_out.output.get("retrieved_docs") or []
-                    if isinstance(docs, list):
+                    if isinstance(docs, list) and len(docs) > 0:
                         branch_lists.append(docs)
                         branch_ids.append(dep_id)
             if not branch_lists:

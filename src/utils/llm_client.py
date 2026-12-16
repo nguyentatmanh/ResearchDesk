@@ -337,8 +337,14 @@ class UnifiedLLMClient:
         return self._clean_and_parse_json(response)
 
     def _worker_headers(self) -> dict[str, str]:
+        headers: dict[str, str] = {}
         token = (getattr(self.settings, "REMOTE_INFERENCE_TOKEN", "") or "").strip()
-        return {"Authorization": f"Bearer {token}"} if token else {}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        remote_url = (getattr(self.settings, "REMOTE_INFERENCE_URL", "") or "").lower()
+        if "ngrok" in remote_url:
+            headers["ngrok-skip-browser-warning"] = "true"
+        return headers
 
     def _post_with_deadline(
         self,
@@ -565,9 +571,9 @@ class UnifiedLLMClient:
         raw_candidates = [
             self.settings.DEFAULT_LLM_MODEL,
             self.settings.FALLBACK_LLM_MODEL,
-            "gemini-3.5-flash",
-            "gemini-3.5-flash-lite",
             "gemini-3-flash-preview",
+            "gemini-3.5-flash-lite",
+            "gemini-3.5-flash",
         ]
         candidate_models = []
         for m in raw_candidates:
@@ -755,7 +761,7 @@ class UnifiedLLMClient:
                             )
                             cooldowns[model] = time.monotonic() + cooldown_s
                         elif resp.status_code == 503:
-                            cooldowns[model] = time.monotonic() + 60.0
+                            cooldowns[model] = time.monotonic() + 15.0
                         retry_after = 0.0
                         try:
                             retry_after = min(2.0, max(0.0, float(resp.headers.get("Retry-After", "0"))))
@@ -774,6 +780,8 @@ class UnifiedLLMClient:
                     raise
                 except Exception as e:
                     last_error = e
+                    if isinstance(e, (httpx.TimeoutException, TimeoutError)) or "timed out" in str(e).lower():
+                        cooldowns[model] = time.monotonic() + 180.0
                     if not cascade_reasons or not cascade_reasons[-1].startswith(f"{model}:"):
                         cascade_reasons.append(f"{model}:{type(e).__name__}")
                     logger.warning(f"Gemini call to {model} failed: {e}. Trying fallback...")

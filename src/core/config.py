@@ -116,6 +116,9 @@ class Settings(_AgentModeSettings):
     LOCAL_CPU_MODEL: str = field(
         default_factory=lambda: os.getenv("LOCAL_CPU_MODEL", "qwen2.5:1.5b")
     )
+    LOCAL_NLI_MODEL_PATH: str = field(
+        default_factory=lambda: os.getenv("LOCAL_NLI_MODEL_PATH", "").strip()
+    )
 
     # Granular Per-Agent Execution Modes: "api" | "model" | "cpu"
     AGENT_RETRIEVAL_MODE: str = field(

@@ -816,6 +816,8 @@ def supervisor_evaluate_proceed(
         rejection_reason = f"round_index_mismatch:{decision.round_index}!={current_round}"
     elif target is not None and target not in allowed_targets:
         rejection_reason = f"proceed_target_not_permitted:{decision.source_agent}->{target}"
+    elif target == "scout" and not state.get("allow_scout_handoff"):
+        rejection_reason = "scout_handoff_disabled"
     elif decision.source_agent == "fact_checker" and target == "writer":
         from core.figure_qa import figure_context
 

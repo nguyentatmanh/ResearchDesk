@@ -16,6 +16,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+import hashlib
 from hashlib import sha256
 import json
 import os
@@ -65,6 +66,32 @@ from core.task_scheduler import (
 
 class TaskExecutionValidationError(ValueError):
     """Raised when a specialist runner returns an invalid payload before atomic commit."""
+
+
+class InsufficientTaskOutputError(ValueError):
+    """
+    Raised when a specialist runner produces an empty/insufficient result (e.g., retrieval returned
+    zero evidence chunks and is not a scanned-PDF OCR fallback) so TaskScheduler records FAILED
+    instead of COMPLETED and blocks `depends_on_success` downstream tasks from running on empty data.
+    Inherits from ValueError so transient-error retry policies do not waste retries.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        task_id: str,
+        role: str,
+        reason: str = "no_retrieval_matches",
+        validated_output: Mapping[str, Any] | None = None,
+        agent_result: AgentResult | None = None,
+    ):
+        super().__init__(message)
+        self.task_id = task_id
+        self.role = role
+        self.reason = reason
+        self.validated_output = dict(validated_output or {})
+        self.agent_result = agent_result
 
 
 class InvalidTaskDependencyError(ValueError):
@@ -477,7 +504,12 @@ def _doc_matches_target(doc: Any, target_doc: str, paths: Iterable[str] = ()) ->
     return any(resolve_document(rows, alias=key).document_id == target for key in ids or [path])
 
 
-def scope_document_inputs(inputs: Mapping[str, Any], target: str) -> dict[str, Any]:
+def scope_document_inputs(
+    inputs: Mapping[str, Any],
+    target: str,
+    *,
+    fail_closed: bool = False,
+) -> dict[str, Any]:
     scoped = dict(inputs)
     paths = [p for p in inputs.get("pdf_paths") or [inputs.get("pdf_path")] if p]
     rows = [{"id": p, "path": p} for p in dict.fromkeys(paths)]
@@ -485,6 +517,10 @@ def scope_document_inputs(inputs: Mapping[str, Any], target: str) -> dict[str, A
     if not resolved.document and "/" not in canonical_path(target):
         resolved = resolve_document(rows, alias=target)
     selected = resolved.document_id or (target if not paths else "")
+    if fail_closed and paths and not selected:
+        raise TaskExecutionValidationError(
+            f"Scoped target document {target!r} could not be resolved against active pdf_paths (fail-closed)."
+        )
     for key in ("retrieved_docs", "source_units", "evidence_spans", "seen_chunks"):
         if key in scoped:
             scoped[key] = [d for d in scoped[key] or [] if _doc_matches_target(d, selected, paths)]
@@ -497,6 +533,86 @@ def scope_document_inputs(inputs: Mapping[str, Any], target: str) -> dict[str, A
                                     if canonical_path(d.get("path") if isinstance(d, Mapping) else d)
                                     == canonical_path(selected) and selected]
     return scoped
+
+
+def scope_documents_inputs(
+    inputs: Mapping[str, Any],
+    targets: Sequence[str],
+    *,
+    fail_closed: bool = True,
+) -> dict[str, Any]:
+    """Scopes document inputs to a multi-PDF shard (used by budget-bounded grouped fan-out). Fail-closed on unresolved targets."""
+    clean_targets = [str(t).strip() for t in (targets or ()) if isinstance(t, str) and str(t).strip()]
+    if not clean_targets:
+        return dict(inputs)
+    if len(clean_targets) == 1:
+        return scope_document_inputs(inputs, clean_targets[0], fail_closed=fail_closed)
+
+    scoped = dict(inputs)
+    paths = [p for p in inputs.get("pdf_paths") or [inputs.get("pdf_path")] if p]
+    rows = [{"id": p, "path": p} for p in dict.fromkeys(paths)]
+    selected_list: list[str] = []
+    unresolved_targets: list[str] = []
+    for t in clean_targets:
+        resolved = resolve_document(rows, path=t)
+        if not resolved.document and "/" not in canonical_path(t):
+            resolved = resolve_document(rows, alias=t)
+        sel = resolved.document_id or (t if not paths else "")
+        if sel:
+            if sel not in selected_list:
+                selected_list.append(sel)
+        else:
+            unresolved_targets.append(t)
+
+    if fail_closed and paths and (unresolved_targets or len(selected_list) < len(dict.fromkeys(clean_targets))):
+        raise TaskExecutionValidationError(
+            f"Scoped shard targets could not be resolved cleanly against active pdf_paths: unresolved={unresolved_targets!r}"
+        )
+
+    for key in ("retrieved_docs", "source_units", "evidence_spans", "seen_chunks"):
+        if key in scoped:
+            scoped[key] = [
+                d for d in scoped[key] or []
+                if any(_doc_matches_target(d, sel, paths) for sel in selected_list)
+            ]
+    scoped["pdf_path"] = selected_list[0] if selected_list else None
+    scoped["pdf_paths"] = list(selected_list)
+    if "document_scope" in scoped:
+        canon_selected = {canonical_path(s) for s in selected_list if s}
+        scoped["document_scope"] = [
+            d for d in scoped["document_scope"] or []
+            if canonical_path(d.get("path") if isinstance(d, Mapping) else d) in canon_selected
+        ]
+    return scoped
+
+
+def _resolve_doc_shard_paths(meta: Mapping[str, Any], base_state: Mapping[str, Any]) -> list[str] | None:
+    """
+    Resolves lossless PDF shard assignment from compact scalar shard coordinates
+    (`doc_shard_offset`, `doc_shard_count`, `doc_shard_scope_sha1`) against `base_state['pdf_paths']`.
+    Fails closed with `TaskExecutionValidationError` if the session's PDF selection changed or bounds are invalid.
+    """
+    if "doc_shard_offset" not in meta or "doc_shard_count" not in meta:
+        return None
+    offset = meta.get("doc_shard_offset")
+    count = meta.get("doc_shard_count")
+    if type(offset) is not int or type(count) is not int or offset < 0 or count < 1:
+        raise TaskExecutionValidationError(f"Invalid doc shard coordinates: offset={offset!r}, count={count!r}")
+    base_pdfs = list(dict.fromkeys(
+        p for p in (base_state.get("pdf_paths") or ([base_state["pdf_path"]] if base_state.get("pdf_path") else []))
+        if isinstance(p, str) and p.strip()
+    ))
+    expected_sha1 = str(meta.get("doc_shard_scope_sha1") or "").strip()
+    actual_sha1 = hashlib.sha1(json.dumps(base_pdfs, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+    if expected_sha1 and actual_sha1 != expected_sha1:
+        raise TaskExecutionValidationError(
+            f"Document shard scope fingerprint mismatch (expected={expected_sha1}, actual={actual_sha1}); aborting fail-closed."
+        )
+    if offset + count > len(base_pdfs):
+        raise TaskExecutionValidationError(
+            f"Document shard [{offset}:{offset + count}] exceeds active pdf_paths length ({len(base_pdfs)})."
+        )
+    return base_pdfs[offset : offset + count]
 
 
 def _estimate_payload_bytes(payload: Mapping[str, Any]) -> int:
@@ -762,9 +878,24 @@ class AgentTaskExecutor:
 
         scoped["pending_tasks"] = [task.to_dict()]
 
-        target_doc = str(meta.get("target_doc_id") or meta.get("target_pdf") or "").strip()
-        if target_doc:
-            scoped = scope_document_inputs(scoped, target_doc)
+        is_retrieval_scope = role == "retrieval"
+        shard_paths = _resolve_doc_shard_paths(meta, base_state)
+        if shard_paths is not None:
+            scoped = scope_documents_inputs(scoped, shard_paths, fail_closed=True)
+        else:
+            raw_target_pdfs = meta.get("target_pdfs")
+            target_pdfs = (
+                [str(p).strip() for p in raw_target_pdfs if isinstance(p, str) and str(p).strip()]
+                if isinstance(raw_target_pdfs, (list, tuple))
+                else []
+            )
+            target_doc = str(meta.get("target_doc_id") or meta.get("target_pdf") or "").strip()
+            if len(target_pdfs) >= 2:
+                scoped = scope_documents_inputs(scoped, target_pdfs, fail_closed=is_retrieval_scope)
+            elif target_pdfs:
+                scoped = scope_document_inputs(scoped, target_pdfs[0], fail_closed=is_retrieval_scope)
+            elif target_doc:
+                scoped = scope_document_inputs(scoped, target_doc, fail_closed=is_retrieval_scope)
         target_query = str(meta.get("target_query") or "").strip()
         if target_query:
             scoped["query"] = target_query
@@ -877,8 +1008,41 @@ class AgentTaskExecutor:
         if role == "summarizer" and "answer" in out:
             out.setdefault("claims", [])
             out.setdefault("evidence_spans", [])
-        if role == "retrieval" and out.get("retrieved_docs") == [] and "status" not in out:
-            out.update(status="insufficient", reason="no_retrieval_matches")
+        if role == "retrieval" and out.get("retrieved_docs") == []:
+            r_status = (
+                ((out.get("document_schema") or {}).get("retrieval_scope") or {}).get("retrieval_status")
+                if isinstance(out.get("document_schema"), Mapping)
+                else None
+            )
+            if r_status != "NO_TEXT_CHUNKS_NEED_READER_FALLBACK":
+                out["status"] = "insufficient"
+                out.setdefault("reason", "no_retrieval_matches")
+        elif "status" in out and isinstance(out.get("status"), str):
+            out["status"] = out["status"].strip().lower()
+        if role == "retrieval":
+            assigned_pdfs = list(dict.fromkeys(
+                str(p).strip()
+                for p in (inputs.get("pdf_paths") or ([inputs["pdf_path"]] if inputs.get("pdf_path") else []))
+                if isinstance(p, str) and str(p).strip()
+            ))
+            if assigned_pdfs:
+                r_scope = (
+                    (out.get("document_schema") or {}).get("retrieval_scope")
+                    if isinstance(out.get("document_schema"), Mapping)
+                    else None
+                )
+                if isinstance(r_scope, Mapping) and r_scope.get("retrieval_status") == "GLOBAL_CORPUS":
+                    raise TaskExecutionValidationError(
+                        f"{task.task_id}: retrieval violated PDF scope by falling back to GLOBAL_CORPUS"
+                    )
+                for row in out.get("retrieved_docs") or []:
+                    if not isinstance(row, Mapping):
+                        continue
+                    row_path = str(row.get("source_path") or row.get("pdf_path") or "").strip()
+                    if row_path and not any(_doc_matches_target(row, ap, assigned_pdfs) for ap in assigned_pdfs):
+                        raise TaskExecutionValidationError(
+                            f"{task.task_id}: retrieved document {row_path!r} is outside assigned PDF scope"
+                        )
         units = {u.get("id") for u in inputs.get("source_units") or [] if isinstance(u, Mapping)}
         if role == "summarizer":
             for span in out.get("evidence_spans") or []:
@@ -1170,10 +1334,11 @@ class AgentTaskExecutor:
                 round_index=atask.round_index,
                 task_id=atask.task_id,
             )
+            norm_val_status = str(validated.get("status") or "").strip().lower()
             a_result = AgentResult(
                 task_id=atask.task_id,
                 role=atask.role,
-                status="insufficient" if validated.get("status") in {"insufficient", "no_data", "blocked"} else "completed",
+                status="insufficient" if norm_val_status in {"insufficient", "no_data", "blocked"} else "completed",
                 decision=dec_dict,
                 summary=summary,
                 tools_used=tuple(validated.get("tools_used") or ()),
@@ -1183,6 +1348,28 @@ class AgentTaskExecutor:
                 run_id=atask.run_id or (str(state.get("run_id") or "").strip() or None),
                 commit_id=cid,
             )
+
+            # Empty retrieval (excluding scanned-PDF OCR fallback) MUST NOT commit as COMPLETED:
+            # fail the task so TaskScheduler marks it FAILED and blocks `depends_on_success` downstream tasks.
+            ret_scope_status = (
+                ((validated.get("document_schema") or {}).get("retrieval_scope") or {}).get("retrieval_status")
+                if isinstance(validated.get("document_schema"), Mapping)
+                else None
+            )
+            is_ocr_fallback = ret_scope_status == "NO_TEXT_CHUNKS_NEED_READER_FALLBACK"
+            if atask.role == "retrieval" and a_result.status == "insufficient" and not is_ocr_fallback:
+                with commit_lock:
+                    batch_result.agent_results[atask.task_id] = a_result
+                reason_str = str(validated.get("reason") or "no_retrieval_matches")
+                raise InsufficientTaskOutputError(
+                    f"Retrieval task {atask.task_id!r} produced no evidence ({reason_str}).",
+                    task_id=atask.task_id,
+                    role=atask.role,
+                    reason=reason_str,
+                    validated_output=validated,
+                    agent_result=a_result,
+                )
+
             commit_output = {
                 k: v
                 for k, v in validated.items()
@@ -1222,6 +1409,7 @@ class AgentTaskExecutor:
         messages: list[dict[str, Any]] = []
         traces: list[dict[str, Any]] = []
 
+        failed_retrieval_scopes: list[dict[str, Any]] = []
         for t in adapted.ordered_tasks:
             out = raw_outcomes[t.task_id]
             batch_result.outcomes[t.task_id] = out
@@ -1256,6 +1444,13 @@ class AgentTaskExecutor:
             else:
                 batch_result.failed_task_ids.append(t.task_id)
                 err_name = type(out.error).__name__ if out.error else str(out.status)
+                if isinstance(out.error, InsufficientTaskOutputError):
+                    for ev in out.error.validated_output.get("reasoning_trace") or []:
+                        if isinstance(ev, dict):
+                            traces.append(ev)
+                    err_schema = out.error.validated_output.get("document_schema")
+                    if isinstance(err_schema, Mapping) and isinstance(err_schema.get("retrieval_scope"), Mapping):
+                        failed_retrieval_scopes.append(dict(err_schema["retrieval_scope"]))
                 messages.append(
                     make_agent_message(
                         sender=t.role,
@@ -1279,6 +1474,10 @@ class AgentTaskExecutor:
             key=lambda pair: (task_depths.get(pair[0].task_id, 0), adapted.ordered_tasks.index(pair[0])),
         )
         role_merged = _merge_role_outputs(state, topo_completed, round_index=round_idx)
+        if not topo_completed and failed_retrieval_scopes:
+            merged_schema = dict(role_merged.get("document_schema") or {})
+            merged_schema.setdefault("retrieval_scope", failed_retrieval_scopes[0])
+            role_merged["document_schema"] = merged_schema
 
         # Determine terminal task/role (deepest completed task, or deepest task overall if none completed)
         if topo_completed:

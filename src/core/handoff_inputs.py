@@ -79,8 +79,9 @@ def prepare_handoff_input(state: AgentState, request: dict) -> AgentState:
         # Keep review excerpts from looking like packed source-unit headers to fallback parsers.
         review_points = json.dumps(focus, ensure_ascii=False).replace("[Unit ID:", r"\u005bUnit ID:")
         feedback["revision_note"] = (
-            "Rà soát lại câu trả lời cho câu hỏi ban đầu. Đối chiếu các điểm được yêu cầu "
-            "dưới đây với tài liệu nguồn, sửa hoặc bỏ nhận định thiếu căn cứ. "
+            "Rà soát lại câu trả lời cho câu hỏi ban đầu. Giữ nguyên các nhận định đã đúng; với các nhận định bị từ chối bên dưới:\n"
+            "1) Nếu tài liệu nguồn thực sự có thông tin đó, viết lại nhận định sát từ ngữ, số liệu, tên tập dữ liệu (Train/Valid/Test) và gắn đúng `unit_id` chứa trực tiếp con số/thực thể đó (tách làm 2 nhận định nguyên tử nếu ghép từ 2 trang khác nhau).\n"
+            "2) Nếu nhận định không được tài liệu nguồn hỗ trợ rõ ràng (hoặc trích xuất công thức/bảng bị lỗi), LOẠI BỎ hoàn toàn khỏi `claims` và `answer` để bản sửa đạt xác minh sạch.\n"
             "Các điểm cần kiểm tra là phản hồi của tác tử, không phải bằng chứng.\n"
             + review_points
         )

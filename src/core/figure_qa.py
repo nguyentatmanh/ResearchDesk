@@ -1,6 +1,7 @@
 """Select figures from the current PDFs and ground visual answers in their original crops."""
 
 import math
+import os
 import re
 import unicodedata
 from pathlib import Path
@@ -1505,10 +1506,29 @@ def add_vision_equation_evidence(state: AgentState, update: dict, mode: str) -> 
     if not valid_paths:
         return update
 
-    # Map doc_id -> path and select up to 3 most relevant equation pages, guaranteeing per-clause
-    # coverage when the query asks for multiple distinct formulas on different pages
-    # (e.g., `q(x_t | x_{t-1})` on page 2 AND `L_simple(theta)` on page 5).
-    path_by_stem = {Path(p).stem: p for p in valid_paths}
+    # Map doc_id -> path strictly (supporting stripped hash prefixes & document_scope, never guessing valid_paths[0] across multi-PDFs)
+    def _clean_pdf_stem(raw_name: str) -> str:
+        s = Path(str(raw_name)).stem
+        return re.sub(r"^(?:doc_)?[0-9a-f]{6,16}_", "", s, flags=re.IGNORECASE).strip().lower()
+
+    path_by_exact_stem = {Path(p).stem: p for p in valid_paths}
+    clean_stem_counts: dict[str, int] = {}
+    for _vp in valid_paths:
+        cs = _clean_pdf_stem(_vp)
+        if cs:
+            clean_stem_counts[cs] = clean_stem_counts.get(cs, 0) + 1
+    path_by_clean_stem = {
+        _clean_pdf_stem(p): p for p in valid_paths if _clean_pdf_stem(p) and clean_stem_counts.get(_clean_pdf_stem(p), 0) == 1
+    }
+    scope_doc_to_path: dict[str, str] = {}
+    raw_scope = state.get("document_scope")
+    if isinstance(raw_scope, list):
+        for entry in raw_scope:
+            if isinstance(entry, dict):
+                sid = str(entry.get("doc_id") or entry.get("document_scope_id") or entry.get("id") or "").strip()
+                sp = str(entry.get("source_path") or entry.get("path") or entry.get("file_path") or "").strip()
+                if sid and sp and Path(sp).is_file():
+                    scope_doc_to_path[sid] = sp
     units = list(update.get("source_units") or state.get("source_units") or [])
     page_scores: dict[tuple[str, str, int], float] = {}
     page_texts: dict[tuple[str, str, int], str] = {}
@@ -1523,6 +1543,7 @@ def add_vision_equation_evidence(state: AgentState, update: dict, mode: str) -> 
         for c in re.split(r"\b(?:và|and|đồng thời|cũng như|as well as)\b|[;,]", query, flags=re.IGNORECASE)
         if len(c.strip()) >= 8
     ]
+    valid_canon_set = {os.path.normcase(os.path.realpath(p)) for p in valid_paths}
     for rank, u in enumerate(units):
         if not isinstance(u, dict):
             continue
@@ -1531,8 +1552,19 @@ def add_vision_equation_evidence(state: AgentState, update: dict, mode: str) -> 
             continue
         spath = str(u.get("source_path") or "")
         doc_id = str(u.get("doc_id") or "")
-        if not spath or not Path(spath).is_file():
-            spath = path_by_stem.get(doc_id) or valid_paths[0]
+        if spath:
+            if not Path(spath).is_file() or os.path.normcase(os.path.realpath(spath)) not in valid_canon_set:
+                # Strict PDF scope boundary: never render an out-of-selection PDF (e.g. paperC when [paperA, paperB] selected)
+                continue
+        else:
+            spath = (
+                scope_doc_to_path.get(doc_id)
+                or path_by_exact_stem.get(doc_id)
+                or path_by_clean_stem.get(_clean_pdf_stem(doc_id))
+                or (valid_paths[0] if len(valid_paths) == 1 else "")
+            )
+            if not spath or not Path(spath).is_file() or os.path.normcase(os.path.realpath(spath)) not in valid_canon_set:
+                continue
         if not doc_id:
             doc_id = Path(spath).stem
         utxt = str(u.get("text") or "").lower()
@@ -1701,7 +1733,29 @@ def add_vision_scanned_page_evidence(state: AgentState, update: dict, mode: str)
     query = str(state.get("resolved_query") or state.get("query") or "")
     explicit_pages = extract_explicit_page_targets(query)
     units = list(update.get("source_units") or state.get("source_units") or [])
-    path_by_stem = {Path(p).stem: p for p in valid_paths}
+
+    def _clean_scan_stem(raw_name: str) -> str:
+        s = Path(str(raw_name)).stem
+        return re.sub(r"^(?:doc_)?[0-9a-f]{6,16}_", "", s, flags=re.IGNORECASE).strip().lower()
+
+    path_by_exact_stem = {Path(p).stem: p for p in valid_paths}
+    scan_stem_counts: dict[str, int] = {}
+    for _vp in valid_paths:
+        cs = _clean_scan_stem(_vp)
+        if cs:
+            scan_stem_counts[cs] = scan_stem_counts.get(cs, 0) + 1
+    path_by_clean_stem = {
+        _clean_scan_stem(p): p for p in valid_paths if _clean_scan_stem(p) and scan_stem_counts.get(_clean_scan_stem(p), 0) == 1
+    }
+    scope_doc_to_path: dict[str, str] = {}
+    raw_scope = state.get("document_scope")
+    if isinstance(raw_scope, list):
+        for entry in raw_scope:
+            if isinstance(entry, dict):
+                sid = str(entry.get("doc_id") or entry.get("document_scope_id") or entry.get("id") or "").strip()
+                sp = str(entry.get("source_path") or entry.get("path") or entry.get("file_path") or "").strip()
+                if sid and sp and Path(sp).is_file():
+                    scope_doc_to_path[sid] = sp
 
     # Collect candidate scanned pages that either were explicitly requested or carry garbled OCR
     candidate_pages: list[tuple[int, str, str, int]] = []  # (priority, spath, doc_id, pno)
@@ -1716,6 +1770,7 @@ def add_vision_scanned_page_evidence(state: AgentState, update: dict, mode: str)
         seen_page_keys.add(pk)
         candidate_pages.append((priority, spath, doc_id, pno))
 
+    valid_scan_canon_set = {os.path.normcase(os.path.realpath(p)) for p in valid_paths}
     for u in units:
         if not isinstance(u, dict):
             continue
@@ -1724,8 +1779,19 @@ def add_vision_scanned_page_evidence(state: AgentState, update: dict, mode: str)
             continue
         spath = str(u.get("source_path") or "")
         doc_id = str(u.get("doc_id") or "")
-        if not spath or not Path(spath).is_file():
-            spath = path_by_stem.get(doc_id) or valid_paths[0]
+        if spath:
+            if not Path(spath).is_file() or os.path.normcase(os.path.realpath(spath)) not in valid_scan_canon_set:
+                # Strict PDF scope boundary: never render an out-of-selection PDF
+                continue
+        else:
+            spath = (
+                scope_doc_to_path.get(doc_id)
+                or path_by_exact_stem.get(doc_id)
+                or path_by_clean_stem.get(_clean_scan_stem(doc_id))
+                or (valid_paths[0] if len(valid_paths) == 1 else "")
+            )
+            if not spath or not Path(spath).is_file() or os.path.normcase(os.path.realpath(spath)) not in valid_scan_canon_set:
+                continue
         if not doc_id:
             doc_id = Path(spath).stem
         txt = str(u.get("text") or "")
@@ -1738,9 +1804,18 @@ def add_vision_scanned_page_evidence(state: AgentState, update: dict, mode: str)
         elif is_ocr_unit and (is_garbled_ocr_text(txt) or conf <= 0.55):
             _add_candidate(2, spath, doc_id, pno)
 
-    if explicit_pages and not candidate_pages:
+    if explicit_pages and not candidate_pages and len(valid_paths) == 1:
         default_path = valid_paths[0]
-        default_doc = next((str(u.get("doc_id") or "") for u in units if isinstance(u, dict) and u.get("doc_id")), "") or Path(default_path).stem
+        default_doc = next(
+            (
+                str(u.get("doc_id") or "")
+                for u in units
+                if isinstance(u, dict)
+                and u.get("doc_id")
+                and (not u.get("source_path") or str(u.get("source_path")) == default_path)
+            ),
+            "",
+        ) or Path(default_path).stem
         for ep in sorted(explicit_pages)[:2]:
             _add_candidate(3, default_path, default_doc, ep)
 

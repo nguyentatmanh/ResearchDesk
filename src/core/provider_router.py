@@ -234,6 +234,51 @@ class HybridProviderRouter:
     separating ExecutionMode from ModelProvider and preserving local verification invariants.
     """
 
+    @staticmethod
+    def _gpu_ft_supports_role(gpu_ft_caps: Mapping[str, Any], role_key: str) -> bool:
+        """
+        Checks whether the online `gpu_finetune` worker actually exposes the capability needed for
+        `role_key`. Preserves backwards compatibility for minimal test fixtures (`{"online": True}`
+        without an explicit `capabilities` map or role boolean).
+        """
+        if not gpu_ft_caps.get("online"):
+            return False
+        cap_map = gpu_ft_caps.get("capabilities") if isinstance(gpu_ft_caps.get("capabilities"), Mapping) else {}
+        if role_key == "fact_checker":
+            if "fact_checker_nli" in cap_map:
+                return bool(cap_map["fact_checker_nli"])
+            if "factcheck" in cap_map:
+                return bool(cap_map["factcheck"])
+            if "has_nli" in gpu_ft_caps:
+                return bool(gpu_ft_caps["has_nli"])
+            return True
+        if role_key == "embedding":
+            if "embedding" in cap_map:
+                return bool(cap_map["embedding"])
+            if "has_embedding" in gpu_ft_caps:
+                return bool(gpu_ft_caps["has_embedding"])
+            return True
+        if role_key == "reranker":
+            if "reranker" in cap_map:
+                return bool(cap_map["reranker"])
+            if "has_reranker" in gpu_ft_caps:
+                return bool(gpu_ft_caps["has_reranker"])
+            return True
+        if role_key == "planner":
+            if "router" in cap_map:
+                return bool(cap_map["router"])
+            if "qwen_cluster" in cap_map:
+                return bool(cap_map["qwen_cluster"])
+            return True
+        if role_key in {"generator", "summarizer", "critic", "writer"}:
+            cap_key = "generator" if role_key == "summarizer" else role_key
+            if cap_key in cap_map:
+                return bool(cap_map[cap_key])
+            if "qwen_cluster" in cap_map:
+                return bool(cap_map["qwen_cluster"])
+            return True
+        return True
+
     def resolve_chain(
         self,
         role: str,
@@ -247,7 +292,8 @@ class HybridProviderRouter:
           - Generator/Summarizer/Writer keys: 'gemini', 'gpu_finetune', 'gpu_max', 'cpu_max'
           - Fact-Checker keys: 'gpu_finetune', 'cpu_max', 'gpu_max', 'gemini'
           - Planner keys: 'gemini', 'gpu_finetune', 'local'
-        Only includes online/available remote backends plus guaranteed local fallback.
+        Only includes online/available remote backends that declare the required role capability,
+        plus guaranteed local fallback.
         """
         role_key = _clean(role)
         state = state or {}
@@ -257,7 +303,8 @@ class HybridProviderRouter:
         policy = load_hybrid_provider_policy(policy_overrides)
 
         gemini_online = bool(caps.get("gemini", {}).get("online"))
-        gpu_ft_online = bool(caps.get("gpu_finetune", {}).get("online"))
+        gpu_ft_caps = caps.get("gpu_finetune") if isinstance(caps.get("gpu_finetune"), Mapping) else {}
+        gpu_ft_online = self._gpu_ft_supports_role(gpu_ft_caps, role_key)
         gpu_max_online = bool(caps.get("kaggle_max", {}).get("online") and caps.get("kaggle_max", {}).get("has_vllm_32b"))
 
         if role_key == "fact_checker":

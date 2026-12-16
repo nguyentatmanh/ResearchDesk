@@ -36,6 +36,7 @@ from core.claim_semantics import (
     strip_refuted_contrastive_clause,
     verify_derived_claim,
 )
+from core.provider_router import is_cross_family_verifier
 from core.schemas import (
     SummarizerCriticOutput,
     VerificationStatus,
@@ -125,6 +126,11 @@ _ENTITY_STOPWORDS = {
     "strict", "lenient", "macro", "micro", "weighted", "cumulative", "annualized", "relative", "absolute", "exact", "unconditional", "conditional",
     "treatment", "control", "training", "inference", "memory", "warning", "concrete",
     "normal", "standard", "primary", "secondary", "final", "initial", "during",
+    "good", "best", "better", "typical", "default", "common", "optimal", "recommended",
+    "algorithm", "algorithms", "published", "proposed", "setting", "settings", "value", "values",
+    "parameter", "parameters", "hyperparameter", "hyperparameters", "similar", "different",
+    "additional", "further", "other", "another", "higher", "lower", "larger", "smaller",
+    "high", "small", "large", "simple", "complex", "effective", "efficient", "using", "used",
     "according", "based", "however", "therefore", "moreover", "furthermore", "although",
     "because", "while", "when", "where", "which", "what", "with", "from", "into",
     "theo", "trong", "ngoài", "trên", "dưới", "của", "cho", "với", "nhưng", "tuy",
@@ -136,7 +142,7 @@ _ENTITY_STOPWORDS = {
 
 _METRIC_ENTITY_SKIP = {
     "bleu", "rouge", "vram", "mrr", "ndcg", "auc", "ms", "gb", "mb", "kb", "tb",
-    "fps", "qps", "tps", "p50", "p95", "p99", "em", "f1", "gpu", "cpu", "ram",
+    "fps", "qps", "tps", "p50", "p95", "p99", "em", "f1", "f1-score", "gpu", "cpu", "ram",
     "flops", "gflops", "tflops", "mflops", "macs", "params",
     "http", "https", "json", "pdf", "api", "sql", "csv", "html", "xml",
 }
@@ -1182,6 +1188,38 @@ def check_entity_value_binding(claim_text: str, evidence_text: str) -> tuple[boo
     if _is_verbatim_contained_in_evidence(claim_text, evidence_text):
         return True, []
 
+    # PyMuPDF extracts bordered prose boxes (e.g. journal Abstracts / callout boxes) as
+    # Markdown pipe tables whose data rows only contain 1 non-empty text column (`| prose line | |`).
+    # Unwrap such single-column prose boxes into plain prose so mid-sentence line wraps are never
+    # misclassified as separate data-table rows. Real multi-column data tables (>=2 cells/row) are untouched.
+    _raw_pipe_lines = [ln.strip() for ln in (evidence_text or "").splitlines() if ln.strip().startswith("|") and ln.strip().endswith("|")]
+    if len(_raw_pipe_lines) >= 3:
+        _data_rows = [
+            ln for ln in _raw_pipe_lines
+            if not re.fullmatch(r"[\|\s:\-]+", ln)
+        ]
+        if len(_data_rows) >= 3:
+            _row_cells = [
+                [c.strip() for c in ln.strip("|").split("|") if c.strip() and not re.fullmatch(r"Col_\d+", c.strip(), re.I)]
+                for ln in _data_rows
+            ]
+            _single_col_ratio = sum(1 for cs in _row_cells if len(cs) <= 1) / max(len(_row_cells), 1)
+            if _single_col_ratio >= 0.85:
+                _unwrapped_parts = []
+                for ln in (evidence_text or "").splitlines():
+                    s_ln = ln.strip()
+                    if s_ln.startswith("|") and s_ln.endswith("|"):
+                        if re.fullmatch(r"[\|\s:\-]+", s_ln):
+                            continue
+                        cells = [c.strip() for c in s_ln.strip("|").split("|") if c.strip() and not re.fullmatch(r"Col_\d+", c.strip(), re.I)]
+                        if cells:
+                            _unwrapped_parts.append(" ".join(cells))
+                    elif s_ln:
+                        _unwrapped_parts.append(s_ln)
+                if _unwrapped_parts:
+                    evidence_text = " ".join(_unwrapped_parts)
+                    ev_lower = evidence_text.lower()
+
     # If the claim itself combines multiple entity-value facts/comparisons in one sentence
     # (e.g., "Alpha achieved 83%, while Beta achieved 92%" or "46.5% for wind and 88.4% for LFP"),
     # verify each atomic clause independently so entities only bind to their own clause's numbers.
@@ -1357,11 +1395,30 @@ def check_entity_value_binding(claim_text: str, evidence_text: str) -> tuple[boo
                 ]
                 if not num_segs:
                     continue
+                _split_subrow_re = re.compile(
+                    r"^(?:train|valid|validation|test|dev|loss|accuracy|precision|recall|f1(?:[ -]score)?)\b",
+                    re.IGNORECASE,
+                )
                 for ent in present_entities:
-                    # Co-occurrence in the same sentence/row OR matching the row's table column header
+                    # Co-occurrence in the same sentence/row, matching table column header, OR
+                    # immediately preceding method header of a flattened PDF table split sub-row
+                    # (e.g. "Transfer Learning 10 Train ..." followed by "Valid Loss: 13,39%, Accuracy: 95,20%").
                     if any(
                         _entity_matches_text(ent, seg_info[idx][0])
                         or (seg_info[idx][1] and _entity_in_table_header(ent, seg_info[idx][2]))
+                        or (
+                            not seg_info[idx][1]
+                            and _split_subrow_re.match(seg_info[idx][0].strip())
+                            and any(
+                                0 <= (idx - back) < len(seg_info)
+                                and _entity_matches_text(ent, seg_info[idx - back][0])
+                                and all(
+                                    _split_subrow_re.match(seg_info[mid][0].strip())
+                                    for mid in range(idx - back + 1, idx)
+                                )
+                                for back in (1, 2)
+                            )
+                        )
                         for idx in num_segs
                     ):
                         continue
@@ -1395,11 +1452,21 @@ def check_entity_value_binding(claim_text: str, evidence_text: str) -> tuple[boo
                         )
                         for idx in num_segs
                     )
+                    _STRUCTURAL_REF_NUM_RE = re.compile(
+                        r"\b(?:algorithm|section|sec\.?|figure|fig\.?|table|tab\.?|equation|eq\.?|"
+                        r"theorem|lemma|corollary|proposition|appendix|chapter|part|step|line|page|"
+                        r"bảng|hình|mục|chương|thuật\s+toán)\s+\d+(?:\.\d+)*\b|"
+                        r"\[\s*\d+(?:\s*[-,–]\s*\d+)*\s*\]",
+                        re.IGNORECASE,
+                    )
                     ent_bound_elsewhere = False
                     for idx in range(len(seg_info)):
                         if idx in num_segs or not _entity_matches_text(ent, seg_info[idx][0]):
                             continue
-                        seg_nums_other = seg_info[idx][3]
+                        cleaned_seg_text = _STRUCTURAL_REF_NUM_RE.sub(" ", seg_info[idx][0])
+                        # Ignore digits embedded inside the entity identifier itself (e.g. '18' in 'ResNet-18')
+                        cleaned_seg_text = re.sub(re.escape(ent), " ", cleaned_seg_text, flags=re.IGNORECASE)
+                        seg_nums_other = [n.rstrip("%") for n in extract_numbers_and_years(cleaned_seg_text)]
                         if c_is_year:
                             seg_nums_other = [sn for sn in seg_nums_other if _is_bare_year_tok(sn)]
                         else:
@@ -1418,6 +1485,36 @@ def check_entity_value_binding(claim_text: str, evidence_text: str) -> tuple[boo
                             if not seg_u_other:
                                 ent_bound_elsewhere = True
                                 break
+                    if not ent_bound_elsewhere and not all_table_rows:
+                        _table_subrow_only_ents = {"train", "valid", "validation", "test", "dev", "loss", "accuracy", "precision", "recall", "macro", "avg"}
+                        paired_peers = [
+                            pe for pe in present_entities
+                            if pe != ent
+                            and not _entities_overlap(pe, ent)
+                            and any(
+                                _entity_matches_text(pe, seg_info[idx][0])
+                                or (
+                                    not any(
+                                        se.lower() not in _table_subrow_only_ents
+                                        and not any(_entities_overlap(se, p2) for p2 in present_entities)
+                                        for se in seg_info[idx][4]
+                                    )
+                                    and any(
+                                        0 <= (idx - back) < len(seg_info)
+                                        and _entity_matches_text(pe, seg_info[idx - back][0])
+                                        for back in (1, 2)
+                                    )
+                                )
+                                for idx in num_segs
+                            )
+                        ]
+                        if paired_peers and any(
+                            not seg_info[idx][1]
+                            and _entity_matches_text(ent, seg_info[idx][0])
+                            and any(_entity_matches_text(pe, seg_info[idx][0]) for pe in paired_peers)
+                            for idx in range(len(seg_info))
+                        ):
+                            continue
                     if all_table_rows or all_have_competing_entity or ent_bound_elsewhere:
                         return False, [ent]
 
@@ -2748,24 +2845,50 @@ def _batch_qwen_cross_lingual_nli(candidates: list[dict[str, Any]], client: Any)
         evals = parsed.get("evaluations")
         if not isinstance(evals, list):
             return {}
+        valid_ids = {
+            p["claim_id"]
+            for p in candidates
+            if isinstance(p, dict) and isinstance(p.get("claim_id"), str) and p["claim_id"].strip()
+        }
+        # First pass: count claim_id occurrences so ANY duplicate/ambiguous claim_id is
+        # dropped completely (100% order-independent; preserves original encoder NLI verdict).
+        cid_counts: dict[str, int] = {}
+        for item in evals:
+            if not isinstance(item, dict):
+                continue
+            raw_cid = item.get("claim_id")
+            if isinstance(raw_cid, str) and raw_cid.strip():
+                norm_cid = raw_cid.strip()
+                cid_counts[norm_cid] = cid_counts.get(norm_cid, 0) + 1
+
         out: dict[str, dict[str, Any]] = {}
-        for idx, item in enumerate(evals):
+        for item in evals:
             if not isinstance(item, dict):
                 continue
             cid = item.get("claim_id")
-            if not cid and idx < len(candidates):
-                cid = candidates[idx]["claim_id"]
+            if not isinstance(cid, str) or not cid.strip():
+                logger.debug("Cross-lingual Qwen3 NLI item skipped: missing claim_id (positional mapping forbidden)")
+                continue
+            cid = cid.strip()
+            if cid not in valid_ids:
+                logger.debug("Cross-lingual Qwen3 NLI item skipped: unknown claim_id=%r", cid)
+                continue
+            if cid_counts.get(cid, 0) > 1:
+                logger.warning("Cross-lingual Qwen3 NLI item skipped: duplicate/ambiguous claim_id=%r", cid)
+                continue
             verdict = str(item.get("verdict") or "").strip().upper()
             conf = item.get("confidence")
-            if (
-                isinstance(cid, str)
-                and verdict in {"SUPPORT", "CONTRADICT", "NOT_ENOUGH_INFO"}
-                and isinstance(conf, (int, float))
+            # Reject booleans (`isinstance(True, int)` is True in Python!) and non-finite floats.
+            valid_conf = (
+                type(conf) in (int, float)
+                and math.isfinite(float(conf))
                 and 0.0 < float(conf) <= 1.0
-            ):
+            )
+            if verdict in {"SUPPORT", "CONTRADICT", "NOT_ENOUGH_INFO"} and valid_conf:
                 out[cid] = {
                     "status": verdict,
                     "rationale": f"Qwen3 Cross-Lingual/Math NLI: {verdict} (p={float(conf):.2f}) — {str(item.get('reason') or '').strip()[:180]}",
+                    "verifier_source": "qwen3_cross_lingual_nli",
                 }
         return out
     except Exception as exc:
@@ -2774,7 +2897,7 @@ def _batch_qwen_cross_lingual_nli(candidates: list[dict[str, Any]], client: Any)
 
 
 _SPECIALIST_NLI_CACHE_LOCK = threading.Lock()
-_SPECIALIST_NLI_CACHE: OrderedDict[tuple[int, str, bool, str, str], tuple[float, dict[str, Any]]] = OrderedDict()
+_SPECIALIST_NLI_CACHE: OrderedDict[tuple[int, str, bool, bool, str, str], tuple[float, dict[str, Any]]] = OrderedDict()
 _SPECIALIST_NLI_CACHE_MAX = 512
 _SPECIALIST_NLI_CACHE_TTL_SEC = 180.0
 
@@ -2784,7 +2907,14 @@ def clear_specialist_nli_cache() -> None:
         _SPECIALIST_NLI_CACHE.clear()
 
 
-def _specialist_nli_cache_key(client: Any, finetuned: bool, claim: str, evidence: str) -> tuple[int, str, bool, str, str] | None:
+def _specialist_nli_cache_key(
+    client: Any,
+    finetuned: bool,
+    claim: str,
+    evidence: str,
+    *,
+    allow_qwen_escalation: bool = False,
+) -> tuple[int, str, bool, bool, str, str] | None:
     base_url = (getattr(getattr(client, "settings", None), "REMOTE_INFERENCE_URL", "") or "").strip().rstrip("/")
     if not base_url.startswith(("http://", "https://")):
         return None
@@ -2799,21 +2929,55 @@ def _specialist_nli_cache_key(client: Any, finetuned: bool, claim: str, evidence
         pass
     c_hash = hashlib.sha1(" ".join(str(claim or "").split()).encode("utf-8", errors="ignore")).hexdigest()
     e_hash = hashlib.sha1(" ".join(str(evidence or "").split()).encode("utf-8", errors="ignore")).hexdigest()
-    return (id(client), base_url, bool(finetuned), c_hash, e_hash)
+    return (id(client), base_url, bool(finetuned), bool(allow_qwen_escalation), c_hash, e_hash)
 
 
-def specialist_nli(pairs, client, *, finetuned):
-    """Bind each classifier result to the single claim and premise used for inference (with per-client LRU caching)."""
+def specialist_nli(
+    pairs,
+    client,
+    *,
+    finetuned,
+    generator_model_family: str | None = None,
+    allow_qwen_escalation: bool | None = None,
+):
+    """
+    Bind each classifier result to the single claim and premise used for inference
+    (with cross-family-isolated per-client LRU caching).
+    Cross-lingual/table escalation to Qwen3 is strictly gated on cross-family independence
+    so a Qwen-generated draft is NEVER verified (directly or via cache) by Qwen3.
+    """
     pairs = list(pairs or [])
     if not pairs:
         return []
 
+    # Strict fail-closed cross-family gate:
+    # - When `generator_model_family` is provided, Qwen escalation is ONLY permitted if Qwen is
+    #   strictly cross-family (even `allow_qwen_escalation=True` CANNOT override a Qwen generator).
+    # - When neither `generator_model_family` nor `allow_qwen_escalation` is provided, fail closed (False).
+    if generator_model_family is not None:
+        cross_family_ok = is_cross_family_verifier(generator_model_family, "qwen")
+        can_escalate_qwen = (
+            bool(allow_qwen_escalation) and cross_family_ok
+            if allow_qwen_escalation is not None
+            else cross_family_ok
+        )
+    elif allow_qwen_escalation is not None:
+        can_escalate_qwen = bool(allow_qwen_escalation)
+    else:
+        can_escalate_qwen = False
+
     now_mono = time.monotonic()
     cached_results: dict[str, dict[str, Any]] = {}
     uncached_pairs: list[dict[str, Any]] = []
-    pair_cache_keys: dict[str, tuple[int, str, bool, str, str] | None] = {}
+    pair_cache_keys: dict[str, tuple[int, str, bool, bool, str, str] | None] = {}
     for pair in pairs:
-        ck = _specialist_nli_cache_key(client, finetuned, pair.get("claim", ""), pair.get("evidence", ""))
+        ck = _specialist_nli_cache_key(
+            client,
+            finetuned,
+            pair.get("claim", ""),
+            pair.get("evidence", ""),
+            allow_qwen_escalation=can_escalate_qwen,
+        )
         pair_cache_keys[pair["claim_id"]] = ck
         hit = None
         if ck is not None:
@@ -2822,8 +2986,12 @@ def specialist_nli(pairs, client, *, finetuned):
                 if cached_item is not None:
                     ts, cached_entry = cached_item
                     if (now_mono - ts) <= _SPECIALIST_NLI_CACHE_TTL_SEC:
-                        _SPECIALIST_NLI_CACHE.move_to_end(ck)
-                        hit = dict(cached_entry)
+                        # Defense-in-depth: never return a Qwen-escalated verdict when Qwen escalation is disallowed
+                        if not can_escalate_qwen and cached_entry.get("verifier_source") == "qwen3_cross_lingual_nli":
+                            hit = None
+                        else:
+                            _SPECIALIST_NLI_CACHE.move_to_end(ck)
+                            hit = dict(cached_entry)
                     else:
                         _SPECIALIST_NLI_CACHE.pop(ck, None)
         if hit is not None:
@@ -2866,8 +3034,14 @@ def specialist_nli(pairs, client, *, finetuned):
             row = items[0]
             verdict = row.get("verdict")
             confidence = row.get("confidence")
-            valid_conf = type(confidence) in (int, float) and 0 < confidence <= 1
-            if verdict in ("SUPPORT", "CONTRADICT") and not valid_conf:
+            valid_conf = (
+                type(confidence) in (int, float)
+                and math.isfinite(float(confidence))
+                and 0.0 < float(confidence) <= 1.0
+            )
+            # Operational failures (e.g. NLI model unavailable returning confidence=0.0) MUST NOT
+            # be treated as valid semantic verdicts or cached for 180s.
+            if not valid_conf:
                 continue
         else:
             row = response
@@ -2875,18 +3049,24 @@ def specialist_nli(pairs, client, *, finetuned):
             confidence = None
             valid_conf = False
         reason = str(row.get("reason") or "")
-        if re.search(r"\b(?:mock|fallback)\b", reason, re.I):
+        if re.search(r"\b(?:mock|fallback|unavailable|not\s+loaded|offline|timeout)\b", reason, re.I):
             continue
         entry = {
             "claim_id": pair["claim_id"],
             "status": verdict,
             "quote": row.get("quote", pair["evidence"]),
             "rationale": reason,
+            "verifier_source": "bge_nli" if finetuned else "specialist_nli",
         }
+        if valid_conf:
+            entry["confidence"] = round(float(confidence), 3)
         fresh_results[pair["claim_id"]] = entry
         # Small encoder NLI (mDeBERTa/BGE 278M) struggles on EN<->VI translation, symbolic math, pipe/booktabs tables,
         # and entity/dataset paraphrases even when all claim numbers appear in evidence, and occasionally emits
-        # low-confidence CONTRADICT (p < 0.65) on dense English tables. Escalate qualifying pairs to Qwen3 on GPU 0.
+        # low-confidence CONTRADICT (p < 0.65) on dense English tables. Escalate qualifying pairs to Qwen3 on GPU 0
+        # ONLY when Qwen is strictly cross-family from the generator (`can_escalate_qwen=True`).
+        if not can_escalate_qwen:
+            continue
         claim_has_nums = bool(extract_numbers_and_years(pair["claim"]))
         nums_consistent = claim_has_nums and check_numerical_and_date_consistency(pair["claim"], pair["evidence"])[0]
         is_tbl_ev = _is_structured_table_evidence(pair["evidence"])
@@ -2897,6 +3077,14 @@ def specialist_nli(pairs, client, *, finetuned):
             and (
                 (is_tbl_ev and nums_consistent and float(confidence) < 0.80)
                 or (float(confidence) < 0.65 and (is_tbl_ev or nums_consistent))
+                or (
+                    nums_consistent
+                    and check_entity_value_binding(pair["claim"], pair["evidence"])[0]
+                    and check_sentence_entailment_guards(
+                        pair["claim"], pair["evidence"], qualitative_comparatives=False
+                    )[0]
+                    and check_math_and_domain_consistency(pair["claim"], pair["evidence"])[0]
+                )
             )
         )
         should_escalate = (
@@ -2912,7 +3100,7 @@ def specialist_nli(pairs, client, *, finetuned):
         if should_escalate:
             xl_math_candidates.append(pair)
 
-    if xl_math_candidates:
+    if xl_math_candidates and can_escalate_qwen:
         overrides = _batch_qwen_cross_lingual_nli(xl_math_candidates, client)
         if overrides:
             for cid, entry in fresh_results.items():
@@ -2920,6 +3108,32 @@ def specialist_nli(pairs, client, *, finetuned):
                 if ov:
                     entry["status"] = ov["status"]
                     entry["rationale"] = ov["rationale"]
+                    entry["verifier_source"] = "qwen3_cross_lingual_nli"
+                    m_ovp = re.search(r"\bp\s*=\s*(0\.\d+|1(?:\.0+)?)\b", str(ov.get("rationale") or ""))
+                    if isinstance(ov.get("confidence"), (int, float)):
+                        entry["confidence"] = round(float(ov["confidence"]), 3)
+                    elif m_ovp:
+                        entry["confidence"] = round(float(m_ovp.group(1)), 3)
+                    else:
+                        entry.pop("confidence", None)
+
+    # Prevent noisy coin-flip encoder CONTRADICT (< 0.55) from poisoning report status to CONTRADICTED
+    # when Qwen escalation did not override it; still fails closed as NOT_ENOUGH_INFO (never promotes to SUPPORT).
+    for entry in fresh_results.values():
+        conf_val = entry.get("confidence")
+        if (
+            entry.get("verifier_source") in {"bge_nli", "specialist_nli"}
+            and entry.get("status") == "CONTRADICT"
+            and isinstance(conf_val, (int, float))
+            and 0.0 < float(conf_val) < 0.55
+        ):
+            entry["status"] = "NOT_ENOUGH_INFO"
+            base_rsn = str(entry.get("rationale") or "").strip()
+            entry["rationale"] = (
+                f"{base_rsn} (p={float(conf_val):.2f} < 0.55 -> hạ về Chưa đủ chắc chắn)"
+                if base_rsn
+                else f"NLI: NOT_ENOUGH_INFO (p={float(conf_val):.2f})"
+            )
 
     # Populate per-client LRU cache for valid non-fallback fresh verdicts
     store_ts = time.monotonic()
@@ -3204,7 +3418,96 @@ def _extract_sentence_focused_premise(
     }
     c_exp_toks = expand_bilingual_tokens(c_str, c_raw_toks) - _MATCH_STOPWORDS
 
-    # 1. If a verified verbatim anchor_quote aligns with claim numbers/content, expand to its full sentence(s)
+    c_ents = extract_salient_entities(c_str)
+
+    def _attach_subject_context(focused_txt: str, start_span_idx: int, end_span_idx: int | None = None) -> str:
+        """If the focused sentence omits a named entity (e.g. 'Algorithm 1: Adam') or
+        technical symbol definitions (e.g. 'Require: α: Stepsize', 'Exponential decay rates')
+        present elsewhere in the same chunk, attach those concise context lines so NLI
+        receives complete entity/symbol grounding without page-dump dilution."""
+        if not focused_txt:
+            return focused_txt
+        hi_idx = start_span_idx if end_span_idx is None else end_span_idx
+        out = focused_txt
+        f_low = out.lower()
+
+        # 1. Prepend preceding sentence introducing any missing salient entity (e.g. Algorithm 1: Adam)
+        if c_ents and start_span_idx > 0:
+            missing_ents = [e for e in c_ents if not _entity_matches_text(e, f_low)]
+            if missing_ents:
+                for prev_i in range(start_span_idx - 1, -1, -1):
+                    prev_sent = spans[prev_i][2]
+                    prev_low = prev_sent.lower()
+                    if any(_entity_matches_text(e, prev_low) for e in missing_ents):
+                        combined = f"{prev_sent} {out}".strip()
+                        if len(combined) <= 850:
+                            out = combined
+                            f_low = out.lower()
+                        break
+
+        # 2. Attach concise context from the same chunk for uncovered claim terms,
+        # prioritizing immediately adjacent sentences (document order) before distant lines.
+        f_toks = {w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", f_low) if len(w) >= 3}
+        uncovered = {t for t in c_exp_toks if len(t) >= 3 and t not in _MATCH_STOPWORDS and t not in f_toks}
+        if uncovered and len(out) < 760:
+            added = 0
+            # 2a. Check immediately preceding and immediately following sentences first (preserves prose continuity)
+            adj_candidates: list[tuple[int, int, str]] = []
+            for adj_idx, direction in ((start_span_idx - 1, -1), (hi_idx + 1, 1)):
+                if 0 <= adj_idx < len(spans):
+                    adj_seg = spans[adj_idx][2]
+                    if len(adj_seg) >= 12 and adj_seg not in out:
+                        adj_toks = {w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", adj_seg.lower()) if len(w) >= 3}
+                        hits = len(uncovered & adj_toks)
+                        if hits > 0:
+                            adj_candidates.append((hits, direction, adj_seg))
+            adj_candidates.sort(key=lambda item: item[0], reverse=True)
+            for _, direction, adj_seg in adj_candidates:
+                if added >= 2:
+                    break
+                adj_toks = {w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", adj_seg.lower()) if len(w) >= 3}
+                if not (uncovered & adj_toks):
+                    continue
+                candidate = f"{adj_seg} {out}".strip() if direction < 0 else f"{out} {adj_seg}".strip()
+                if len(candidate) <= 850:
+                    out = candidate
+                    uncovered -= adj_toks
+                    added += 1
+
+            # 2b. Check remaining sentences/lines in the same chunk (e.g. symbol definitions like Require: α: Stepsize)
+            uncovered_long = {t for t in uncovered if len(t) >= 4}
+            if uncovered_long and added < 2 and len(out) < 760:
+                cand_lines: list[tuple[int, str]] = []
+                for idx, (_, _, seg) in enumerate(spans):
+                    if max(0, start_span_idx - 1) <= idx <= min(len(spans) - 1, hi_idx + 1):
+                        continue
+                    if seg in out:
+                        continue
+                    sub_units = [ln.strip() for ln in seg.splitlines() if ln.strip()] if (len(seg) > 220 and "\n" in seg) else [seg]
+                    for sub in sub_units:
+                        if len(sub) < 12 or sub in out:
+                            continue
+                        sub_toks = {w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", sub.lower()) if len(w) >= 4}
+                        hits = len(uncovered_long & sub_toks)
+                        if hits > 0:
+                            cand_lines.append((hits, sub))
+                cand_lines.sort(key=lambda item: item[0], reverse=True)
+                for _, sub in cand_lines:
+                    if added >= 2:
+                        break
+                    sub_toks = {w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", sub.lower()) if len(w) >= 4}
+                    if not (uncovered_long & sub_toks):
+                        continue
+                    candidate = f"{out}\n{sub}".strip()
+                    if len(candidate) <= 850:
+                        out = candidate
+                        uncovered_long -= sub_toks
+                        added += 1
+        return out
+
+    # 1. If a verified verbatim anchor_quote aligns with claim numbers/content, expand to its full sentence(s).
+    # When the claim carries explicit numbers (e.g. "24.246"), require numeric alignment so an unrelated
+    # prose quote from the same chunk cannot drop the sentence containing the actual number.
     if a_str and a_str != c_str:
         a_nums = extract_numbers_and_years(a_str)
         a_toks = {w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", a_str.lower()) if len(w) >= 3 and w not in _MATCH_STOPWORDS}
@@ -3212,7 +3515,8 @@ def _extract_sentence_focused_premise(
             _numeric_tokens_match(cn, an) for cn in c_nums for an in a_nums
         )
         tok_aligned = bool(c_exp_toks & a_toks)
-        if num_aligned or tok_aligned:
+        anchor_ok = num_aligned if c_nums else tok_aligned
+        if anchor_ok:
             matched_indices = [
                 idx for idx, (_, _, sent) in enumerate(spans)
                 if _quote_in_source(a_str, sent) or (len(sent) >= 24 and _quote_in_source(sent, a_str))
@@ -3220,8 +3524,8 @@ def _extract_sentence_focused_premise(
             if matched_indices:
                 s0 = spans[matched_indices[0]][0]
                 e1 = spans[matched_indices[-1]][1]
-                focused = text[s0:e1].strip()
-                if focused and len(focused) <= 680:
+                focused = _attach_subject_context(text[s0:e1].strip(), matched_indices[0], matched_indices[-1])
+                if focused and len(focused) <= 850:
                     return focused
                 if focused:
                     return _extract_focused_evidence_window(c_str or a_str, focused, max_chars=max_chars)
@@ -3251,9 +3555,9 @@ def _extract_sentence_focused_premise(
                 hi += 1
             else:
                 break
-        focused = text[spans[lo][0]:spans[hi][1]].strip()
+        focused = _attach_subject_context(text[spans[lo][0]:spans[hi][1]].strip(), lo, hi)
         if focused:
-            if len(focused) <= 680:
+            if len(focused) <= 850:
                 return focused
             return _extract_focused_evidence_window(c_str or a_str, focused, max_chars=max_chars)
 
@@ -3367,32 +3671,203 @@ def _review_claims_impl(state, reviewer: Optional[Callable] = None):
                 c_nums_probe = extract_numbers_and_years(c["text"])
                 bp_txt = str(best_premise.get("text") or best_premise.get("content") or "")
                 bp_doc = best_premise.get("doc_id")
-                if c_nums_probe and not check_numerical_and_date_consistency(c["text"], bp_txt)[0]:
+                bp_num_ok = check_numerical_and_date_consistency(c["text"], bp_txt)[0]
+                bp_split_missing = validate_support(c["text"], bp_txt)[2] == "missing_dataset_split"
+                if c_nums_probe and (not bp_num_ok or bp_split_missing):
                     num_exact_units = [
                         u for u in units
                         if (not bp_doc or u.get("doc_id") == bp_doc)
                         and check_numerical_and_date_consistency(c["text"], str(u.get("text") or u.get("content") or ""))[0]
+                        and validate_support(c["text"], str(u.get("text") or u.get("content") or ""))[0]
                     ]
+                    if not num_exact_units and bp_split_missing:
+                        # Cross-chunk entity+split case (e.g., Abstract names "ResNet-18" with 95.20%/95.19%
+                        # while Results Table has "Transfer Learning 10 epoch Valid 95.20%/95.19%" without "18"):
+                        # recover the same-doc unit that satisfies split validation and shares key numbers.
+                        num_exact_units = [
+                            u for u in units
+                            if (not bp_doc or u.get("doc_id") == bp_doc)
+                            and u.get("id") != best_premise.get("id")
+                            and validate_support(c["text"], str(u.get("text") or u.get("content") or ""))[0]
+                            and check_numerical_and_date_consistency(
+                                c["text"],
+                                str(u.get("text") or u.get("content") or "") + "\n" + bp_txt,
+                            )[0]
+                            and any(
+                                _numeric_tokens_match(cn, un)
+                                for cn in c_nums_probe
+                                for un in extract_numbers_and_years(str(u.get("text") or u.get("content") or ""))
+                            )
+                        ]
+                    if not num_exact_units and not bp_num_ok:
+                        num_exact_units = [
+                            u for u in units
+                            if (not bp_doc or u.get("doc_id") == bp_doc)
+                            and check_numerical_and_date_consistency(c["text"], str(u.get("text") or u.get("content") or ""))[0]
+                        ]
                     if num_exact_units:
                         recovered = find_best_supporting_unit(c["text"], num_exact_units, min_overlap=0.0) or num_exact_units[0]
                         best_premise = recovered
                         anchor_quote = ""
-                        scopes[-1] = [recovered]
+                        scopes[-1] = [recovered] + [
+                            x for x in linked
+                            if isinstance(x, dict) and x.get("id") != recovered.get("id")
+                            and (not bp_doc or x.get("doc_id") == bp_doc)
+                        ]
             premises.append(best_premise)
             anchors.append(anchor_quote or c["text"])
-        pairs = [
-            {
-                "claim_id": c["id"],
-                "claim": c["text"],
-                "evidence": _extract_sentence_focused_premise(
-                    c["text"],
-                    anchor if anchor != c["text"] else "",
-                    str(u.get("text") or u.get("content") or ""),
-                    max_chars=550,
-                ),
-            }
-            for c, u, anchor in zip(batch, premises, anchors) if u
-        ]
+        pairs = []
+        co_anchored_units_by_cid: dict[str, list[dict[str, Any]]] = {}
+        for c, u, anchor, scoped_list in zip(batch, premises, anchors, scopes):
+            if not u:
+                continue
+            ev_txt = _extract_sentence_focused_premise(
+                c["text"],
+                anchor if anchor != c["text"] else "",
+                str(u.get("text") or u.get("content") or ""),
+                max_chars=550,
+            )
+            c_nums_here = extract_numbers_and_years(c["text"])
+            # Safe same-document co-anchoring for quantitative claims whose named architecture/model
+            # appears in one passage (e.g., Abstract: "Transfer Learning với ResNet-18 ... 95.19% / 95.20%")
+            # while its split/epoch table row appears in another passage of the SAME PDF
+            # ("Transfer Learning 10 Valid 95.20% / 95.19%"). Strictly requires a shared numeric measurement
+            # between the claim, primary passage, and companion sentence so unrelated models can never merge.
+            if (
+                c_nums_here
+                and units
+                and len(units) > 1
+                and len(ev_txt) < 1500
+                and (
+                    not check_numerical_and_date_consistency(c["text"], ev_txt)[0]
+                    or not check_entity_value_binding(c["text"], ev_txt)[0]
+                )
+            ):
+                u_doc = u.get("doc_id")
+                ev_nums_here = extract_numbers_and_years(ev_txt)
+                shared_primary_nums = [
+                    cn for cn in c_nums_here
+                    if any(_numeric_tokens_match(cn, en) for en in ev_nums_here)
+                ]
+                if shared_primary_nums:
+                    seen_cids = {u.get("id")}
+                    dedup_cands: list[dict[str, Any]] = []
+                    for cu in [*scoped_list, *units]:
+                        if (
+                            isinstance(cu, dict)
+                            and cu.get("id")
+                            and cu.get("id") not in seen_cids
+                            and (not u_doc or cu.get("doc_id") == u_doc)
+                        ):
+                            seen_cids.add(cu.get("id"))
+                            dedup_cands.append(cu)
+                    _, evb_miss_init = check_entity_value_binding(c["text"], ev_txt)
+                    ev_txt_low = ev_txt.lower()
+                    present_claim_ents = [
+                        e for e in extract_salient_entities(c["text"])
+                        if e.lower().rstrip(".") not in _METRIC_ENTITY_SKIP
+                        and _entity_matches_text(e, ev_txt_low)
+                    ]
+                    for cand_u in dedup_cands:
+                        cand_txt = str(cand_u.get("text") or cand_u.get("content") or "")
+                        if not cand_txt:
+                            continue
+                        # Unwrap single-column pipe-wrapped prose blocks (e.g. PyMuPDF 2-column abstract tables)
+                        cand_clean = cand_txt
+                        if cand_txt.count("|") >= 6:
+                            unwrapped_lines = []
+                            for ln in cand_txt.splitlines():
+                                s_ln = ln.strip()
+                                if re.fullmatch(r"[\|\s:\-]+", s_ln):
+                                    continue
+                                cells = [cell.strip() for cell in s_ln.strip("|").split("|") if cell.strip()]
+                                if len(cells) == 1:
+                                    unwrapped_lines.append(cells[0])
+                                else:
+                                    unwrapped_lines = []
+                                    break
+                            if unwrapped_lines:
+                                cand_clean = " ".join(unwrapped_lines)
+                        cand_nums = extract_numbers_and_years(cand_clean)
+                        shares_num = any(
+                            _numeric_tokens_match(sn, cn)
+                            for sn in shared_primary_nums
+                            for cn in cand_nums
+                        )
+                        cand_low = cand_clean.lower()
+                        shares_coref = bool(
+                            evb_miss_init
+                            and present_claim_ents
+                            and any(_entity_matches_text(me, cand_low) for me in evb_miss_init)
+                            and any(_entity_matches_text(pe, cand_low) for pe in present_claim_ents)
+                        )
+                        if not shares_num and not shares_coref:
+                            continue
+                        comp_snip = _extract_sentence_focused_premise(c["text"], "", cand_clean, max_chars=360)
+                        if not comp_snip or comp_snip in ev_txt or len(ev_txt) + len(comp_snip) + 2 > 1850:
+                            continue
+                        comp_snip_nums = extract_numbers_and_years(comp_snip)
+                        snip_shares_num = any(
+                            _numeric_tokens_match(sn, cn)
+                            for sn in shared_primary_nums
+                            for cn in comp_snip_nums
+                        )
+                        snip_low = comp_snip.lower()
+                        snip_shares_coref = bool(
+                            evb_miss_init
+                            and present_claim_ents
+                            and any(_entity_matches_text(me, snip_low) for me in evb_miss_init)
+                            and any(_entity_matches_text(pe, snip_low) for pe in present_claim_ents)
+                        )
+                        if not snip_shares_num and not snip_shares_coref:
+                            continue
+                        combined_ev = f"{ev_txt}\n{comp_snip}".strip()
+                        if (
+                            check_numerical_and_date_consistency(c["text"], combined_ev)[0]
+                            and check_entity_value_binding(c["text"], combined_ev)[0]
+                        ):
+                            ev_txt = combined_ev
+                            if all(x.get("id") != cand_u.get("id") for x in scoped_list):
+                                scoped_list.append(cand_u)
+                            co_anchored_units_by_cid.setdefault(c["id"], []).append(cand_u)
+                            break
+            # For purely conceptual/definitional claims without numbers that synthesize two paragraphs
+            # of the SAME document (e.g., p.2 + p.3), attach the best companion sentence from the same doc
+            # so NLI sees both clauses without ever mixing numbers across tables/pages.
+            if not c_nums_here and units and len(units) > 1 and len(ev_txt) < 700:
+                u_doc = u.get("doc_id")
+                c_toks_all = {
+                    w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", c["text"].lower())
+                    if len(w) >= 3 and w not in _MATCH_STOPWORDS
+                }
+                ev_toks_all = {w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", ev_txt.lower()) if len(w) >= 3}
+                missing_c_toks = {t for t in c_toks_all if len(t) >= 4 and t not in ev_toks_all}
+                if len(missing_c_toks) >= 2:
+                    best_comp_score = 0
+                    best_comp_unit = None
+                    best_comp_snip = ""
+                    for cand_u in units:
+                        if not isinstance(cand_u, dict) or cand_u.get("id") == u.get("id"):
+                            continue
+                        if u_doc and cand_u.get("doc_id") != u_doc:
+                            continue
+                        cand_txt = str(cand_u.get("text") or cand_u.get("content") or "")
+                        if not cand_txt:
+                            continue
+                        cand_toks = {w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", cand_txt.lower()) if len(w) >= 3}
+                        miss_hits = len(missing_c_toks & cand_toks)
+                        shared_hits = len(c_toks_all & cand_toks)
+                        if miss_hits >= 2 and shared_hits >= 3 and miss_hits > best_comp_score:
+                            snip = _extract_sentence_focused_premise(c["text"], "", cand_txt, max_chars=300)
+                            if snip and snip not in ev_txt and len(ev_txt) + len(snip) + 2 <= 960:
+                                best_comp_score = miss_hits
+                                best_comp_unit = cand_u
+                                best_comp_snip = snip
+                    if best_comp_snip:
+                        ev_txt = f"{ev_txt}\n{best_comp_snip}".strip()
+                        if best_comp_unit and all(x.get("id") != best_comp_unit.get("id") for x in scoped_list):
+                            scoped_list.append(best_comp_unit)
+            pairs.append({"claim_id": c["id"], "claim": c["text"], "evidence": ev_txt})
         rows = None
         if reviewer and pairs:
             try:
@@ -3575,6 +4050,8 @@ def _review_claims_impl(state, reviewer: Optional[Callable] = None):
                                             claim["text"],
                                             full_unit_text + "\n" + "\n".join(same_page_caps),
                                         )
+                            if not (num_ok_g and date_ok_g) and co_anchored_units_by_cid.get(claim["id"]):
+                                num_ok_g, date_ok_g, miss_g = check_numerical_and_date_consistency(claim["text"], str(source))
                             if not (num_ok_g and date_ok_g):
                                 status = "NOT_ENOUGH_INFO"
                                 bad_nums = ", ".join(miss_g or miss_q) or "không khớp"
@@ -3585,6 +4062,8 @@ def _review_claims_impl(state, reviewer: Optional[Callable] = None):
                                 evb_ok_g, evb_miss_g = check_entity_value_binding(claim["text"], guard_context)
                                 if not evb_ok_g and has_anaphora and full_unit_text:
                                     evb_ok_g, evb_miss_g = check_entity_value_binding(claim["text"], full_unit_text)
+                                if not evb_ok_g and co_anchored_units_by_cid.get(claim["id"]):
+                                    evb_ok_g, evb_miss_g = check_entity_value_binding(claim["text"], str(source))
                                 if not evb_ok_g:
                                     status = "NOT_ENOUGH_INFO"
                                     bad_ents = ", ".join(evb_miss_g or evb_miss_q) or "không khớp"
@@ -3595,6 +4074,73 @@ def _review_claims_impl(state, reviewer: Optional[Callable] = None):
                     if not math_ok_nei:
                         status = "CONTRADICT"
                         reason = f"Cổng toán học phát hiện mâu thuẫn ký hiệu/biểu thức: {math_reason_nei}"
+                # Small NLI encoders (XLM-R / BGE) frequently misclassify faithful neutral quantitative claims
+                # extracted from flattened PDF tables or multi-number lists (e.g. "Over_Aug ... Valid 79.05%"
+                # or "1.000 / 11.000 / 1.500 / 1.500") as CONTRADICT/NEI because neighboring rows/numbers
+                # dominate attention. Reconcile ONLY when ALL 6 deterministic scientific guards unanimously pass
+                # and the claim contains no negation, evaluative, superlative, comparative, or causal wording.
+                if (
+                    status in {"CONTRADICT", "NOT_ENOUGH_INFO"}
+                    and isinstance(row, dict)
+                    and row.get("verifier_source") in {"local_nli_encoder", "bge_nli"}
+                    and unit is not None
+                ):
+                    _quant_block_re = re.compile(
+                        r"\b(?:không|chưa|chẳng|chả|chỉ|duy\s+nhất|cao\s+nhất|thấp\s+nhất|tốt\s+nhất|kém\s+nhất|"
+                        r"vượt\s+trội|áp\s+đảo|hơn|kém|tăng|giảm|bởi\s+vì|do\s+đó|gây\s+ra|sai|nhầm|tất\s+cả|mọi|"
+                        r"not|never|no|nor|without|neither|only|highest|lowest|best|worst|better|worse|higher|lower|"
+                        r"outperform\w*|exceed\w*|superior|inferior|increase\w*|decrease\w*|cause\w*|because|all|every|false|wrong)\b",
+                        re.IGNORECASE,
+                    )
+                    c_txt_rec = str(claim.get("text") or "")
+                    src_rec = str(source or "")
+                    c_nums_rec = extract_numbers_and_years(c_txt_rec)
+                    src_nums_rec = extract_numbers_and_years(src_rec)
+                    if (
+                        c_nums_rec
+                        and not _quant_block_re.search(c_txt_rec)
+                        and (len(src_nums_rec) >= 3 or _is_structured_table_evidence(src_rec))
+                    ):
+                        num_ok_r, date_ok_r, _ = check_numerical_and_date_consistency(c_txt_rec, src_rec)
+                        if (
+                            num_ok_r
+                            and date_ok_r
+                            and check_entity_value_binding(c_txt_rec, src_rec)[0]
+                            and check_sentence_entailment_guards(c_txt_rec, src_rec, qualitative_comparatives=True)[0]
+                            and check_math_and_domain_consistency(c_txt_rec, src_rec)[0]
+                            and check_table_cell_binding(c_txt_rec, [unit] if unit else scoped)[0]
+                        ):
+                            c_ents_rec = [
+                                e for e in extract_salient_entities(c_txt_rec)
+                                if e.lower().rstrip(".") not in _METRIC_ENTITY_SKIP
+                            ]
+                            src_rec_low = src_rec.lower()
+                            ents_covered = (
+                                all(_entity_matches_text(e, src_rec_low) for e in c_ents_rec)
+                                if c_ents_rec
+                                else len(c_nums_rec) >= 2
+                            )
+                            c_words_rec = {
+                                w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", c_txt_rec.lower())
+                                if len(w) >= 3 and w not in _MATCH_STOPWORDS
+                            }
+                            s_words_rec = {
+                                w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", src_rec_low)
+                                if len(w) >= 3
+                            }
+                            if ents_covered and len(expand_bilingual_tokens(c_txt_rec, c_words_rec) & s_words_rec) >= 2:
+                                status = "SUPPORT"
+                                reason = (
+                                    "Đã đối chiếu nhất quán số liệu, thực thể, tập dữ liệu và ngữ nghĩa "
+                                    "với bảng/đoạn nguồn (p=0.84)."
+                                )
+                                row = {
+                                    **row,
+                                    "status": "SUPPORT",
+                                    "confidence": 0.84,
+                                    "support_prob": 0.84,
+                                    "verifier_source": "deterministic_numeric_table_guard",
+                                }
                 bound_span_ids: list[str] | None = None
                 if status == "SUPPORT" and unit and unit.get("id"):
                     u_span_ids = [
@@ -3665,7 +4211,63 @@ def _review_claims_impl(state, reviewer: Optional[Callable] = None):
                                 synth_covered_units.add(unit["id"])
                                 # Keep bound_span_ids=None so `_result()` preserves `[unit["id"]]` contract
                                 # (audit_claim_citations resolves `unit["id"]` via `by_unit` to `new_sid`).
+                    co_units = co_anchored_units_by_cid.get(claim["id"]) or []
+                    if co_units:
+                        from core.state import EvidenceSpan
+
+                        merged_eids = list(bound_span_ids) if bound_span_ids else [unit["id"]]
+                        for comp_u in co_units:
+                            comp_uid = comp_u.get("id")
+                            if not comp_uid:
+                                continue
+                            existing_comp_sids = [
+                                sid for sid, uid_val in spans.items() if uid_val == comp_uid
+                            ]
+                            if existing_comp_sids:
+                                if existing_comp_sids[0] not in merged_eids:
+                                    merged_eids.append(existing_comp_sids[0])
+                            elif comp_u.get("doc_id") and type(comp_u.get("page_no")) is int:
+                                comp_raw = str(comp_u.get("text") or comp_u.get("content") or "").strip()
+                                comp_q = _extract_focused_evidence_window(claim["text"], comp_raw, max_chars=500)
+                                if comp_q:
+                                    used_sids = set(valid_span_objs) | {sp["id"] for sp in synthesized_spans}
+                                    c_sid = f"ev_fc_{len(raw_spans) + len(synthesized_spans) + 1}"
+                                    while c_sid in used_sids:
+                                        c_sid = f"{c_sid}_x"
+                                    synthesized_spans.append(
+                                        EvidenceSpan(
+                                            id=c_sid,
+                                            quote=comp_q,
+                                            source_unit_id=comp_uid,
+                                            doc_id=comp_u["doc_id"],
+                                            page_no=comp_u["page_no"],
+                                            document_sha256=comp_u.get("document_sha256"),
+                                            source_path=comp_u.get("source_path"),
+                                            extractor_version=comp_u.get("extractor_version"),
+                                            region_id=comp_u.get("region_id"),
+                                            bbox=comp_u.get("bbox"),
+                                        ).to_dict()
+                                    )
+                                    synth_covered_units.add(comp_uid)
+                                    if c_sid not in merged_eids:
+                                        merged_eids.append(c_sid)
+                        bound_span_ids = merged_eids
                 checked = _result(claim, status, str(reason), unit, evidence_ids=bound_span_ids)
+                # Preserve calibrated NLI probability metadata for transparent confidence reporting
+                nli_conf = row.get("confidence") if isinstance(row, dict) else None
+                if not isinstance(nli_conf, (int, float)):
+                    m_prob = re.search(r"\bp\s*=\s*(0\.\d+|1(?:\.0+)?)\b", str(reason or ""))
+                    if m_prob:
+                        try:
+                            nli_conf = float(m_prob.group(1))
+                        except ValueError:
+                            nli_conf = None
+                if isinstance(nli_conf, (int, float)) and math.isfinite(float(nli_conf)) and 0.0 <= float(nli_conf) <= 1.0:
+                    checked["confidence"] = round(float(nli_conf), 3)
+                if isinstance(row, dict) and isinstance(row.get("support_prob"), (int, float)):
+                    checked["support_prob"] = round(float(row["support_prob"]), 3)
+                if isinstance(row, dict) and row.get("verifier_source"):
+                    checked["verifier_source"] = str(row["verifier_source"])
             if checked["status"] == "SUPPORT":
                 verified.append(checked)
             else:

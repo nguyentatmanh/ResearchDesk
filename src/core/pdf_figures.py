@@ -224,9 +224,25 @@ def _detect_scanned_diagram_box(page, bounds: fitz.Rect) -> fitz.Rect | None:
     return boxes[0] if boxes else None
 
 
-def _page_figures(page):
+def _page_figures(page, *, doc_sha256: str = "", page_no: int = 0):
     bounds = page.rect * page.derotation_matrix
     blocks = _text_blocks(page)
+    if blocks:
+        from core.pdf_ingest import is_garbled_native_pdf_text, ocr_pdf_page_if_needed
+
+        sample_txt = " ".join(txt for _, txt in blocks)
+        if is_garbled_native_pdf_text(sample_txt):
+            ocr_res = ocr_pdf_page_if_needed(page, doc_sha256=doc_sha256, page_no=page_no or (page.number + 1))
+            ocr_blocks = []
+            for ln in (ocr_res.get("lines") or []):
+                t = _clean_pdf_caption_text(str(ln.get("text") or ""))
+                b = ln.get("bbox")
+                if t and isinstance(b, (list, tuple)) and len(b) == 4:
+                    r = fitz.Rect(b) & bounds
+                    if not r.is_empty:
+                        ocr_blocks.append((r, t))
+            if ocr_blocks:
+                blocks = ocr_blocks
     captions = [(rect, text, match["label"]) for rect, text in blocks if (match := _CAPTION.match(text))]
     regions = []
     full_images = []
@@ -362,7 +378,7 @@ def _figure_index(path: Path, version: str):
         if not doc.is_pdf or doc.needs_pass:
             raise ValueError("The file must be an accessible PDF.")
         for page_no, page in enumerate(doc, 1):
-            for ordinal, item in enumerate(_page_figures(page), 1):
+            for ordinal, item in enumerate(_page_figures(page, doc_sha256=full_hex, page_no=page_no), 1):
                 figure_id = f"fig-{digest}-p{page_no}-f{ordinal}"
                 figures[figure_id] = {
                     **item, "figure_id": figure_id, "page_no": page_no,
@@ -395,7 +411,7 @@ def _page_figure_index(path: Path, version: str, page_no: int) -> dict[str, dict
         if page_no < 1 or page_no > len(doc):
             return figures
         page = doc[page_no - 1]
-        for ordinal, item in enumerate(_page_figures(page), 1):
+        for ordinal, item in enumerate(_page_figures(page, doc_sha256=version, page_no=page_no), 1):
             figure_id = f"fig-{digest}-p{page_no}-f{ordinal}"
             figures[figure_id] = {
                 **item, "figure_id": figure_id, "page_no": page_no, "source_path": str(path),
@@ -424,11 +440,30 @@ def figure_reference(figure: dict, query_terms: set[str]) -> dict | None:
         return None
     mention = re.compile(r"\b(?:fig(?:ure)?\.?|hình|biểu đồ|sơ đồ)\s*" + re.escape(number[0]) + r"(?![\w.-]\d|\w)", re.I)
     candidates = []
+    from core.pdf_ingest import compute_file_sha256, is_garbled_native_pdf_text, ocr_pdf_page_if_needed
+
+    doc_sha = ""
+    try:
+        doc_sha = compute_file_sha256(figure["source_path"])
+    except OSError:
+        doc_sha = ""
     with fitz.open(figure["source_path"]) as doc:
         origin = figure["page_no"] - 1
         for page_index in range(max(0, origin - 2), min(len(doc), origin + 3)):
-            for block in doc[page_index].get_text("blocks"):
-                text = _clean_pdf_caption_text(block[4])
+            pg = doc[page_index]
+            raw_blocks = list(pg.get_text("blocks") or [])
+            page_sample = " ".join(_clean_pdf_caption_text(str(b[4])) for b in raw_blocks if len(b) >= 5)
+            text_entries: list[tuple[str, list[float]]] = []
+            if page_sample and is_garbled_native_pdf_text(page_sample):
+                ocr_res = ocr_pdf_page_if_needed(pg, doc_sha256=doc_sha, page_no=page_index + 1)
+                ocr_txt = _clean_pdf_caption_text(str(ocr_res.get("text") or ""))
+                ocr_box = list(ocr_res.get("bbox") or list(pg.rect * pg.derotation_matrix))
+                if ocr_txt:
+                    text_entries.append((ocr_txt, ocr_box))
+            else:
+                for block in raw_blocks:
+                    text_entries.append((_clean_pdf_caption_text(block[4]), list(block[:4])))
+            for text, blk_box in text_entries:
                 if not mention.search(text) or (figure["caption"] and text.startswith(figure["caption"])):
                     continue
                 # Keep an initial 'Fig.' abbreviation attached to its number.
@@ -437,7 +472,7 @@ def figure_reference(figure: dict, query_terms: set[str]) -> dict | None:
                         continue
                     words = set(re.findall(r"\w+", sentence.casefold()))
                     score = (len(words & query_terms), -abs(page_index - origin))
-                    candidates.append((score, {"text": sentence, "page_no": page_index + 1, "bbox": list(block[:4])}))
+                    candidates.append((score, {"text": sentence, "page_no": page_index + 1, "bbox": blk_box}))
     return max(candidates, key=lambda item: item[0])[1] if candidates else None
 
 
