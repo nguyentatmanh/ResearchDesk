@@ -2,6 +2,7 @@
 
 import math
 import re
+import threading
 from typing import Any
 
 import httpx
@@ -13,6 +14,18 @@ from core.token_usage import metered_post
 
 MAX_CANDIDATES = 15
 MAX_TEXT_LENGTH = 4096
+
+_LAST_RERANK_META = threading.local()
+
+
+def get_last_rerank_model() -> str | None:
+    """Returns the concrete model name returned by the most recent `rerank_passages()` call on this thread."""
+    val = getattr(_LAST_RERANK_META, "model", None)
+    return str(val) if isinstance(val, str) and val.strip() else None
+
+
+def clear_last_rerank_model() -> None:
+    _LAST_RERANK_META.model = None
 
 
 ALLOWED_QWEN3_RERANKER_MODELS = frozenset({
@@ -59,6 +72,7 @@ def rerank_passages(
         data = response.json()
         if data["model"] != model and data["model"] not in ALLOWED_QWEN3_RERANKER_MODELS:
             raise RerankError("reranker_model_mismatch")
+        _LAST_RERANK_META.model = str(data["model"])
         revision, scores, indices = data["revision"], data["scores"], data["ranked_indices"]
         if not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{40}", revision):
             raise ValueError("Invalid reranker revision")

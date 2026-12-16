@@ -123,7 +123,7 @@ class HybridRetrievalAgent(BaseAgent):
         )
 
         caps = probe_all_capabilities()
-        from core.provider_router import provider_router
+        from core.provider_router import is_gemini_permitted, provider_router
 
         planner_chain = provider_router.resolve_chain("planner", state=state, caps=caps)
         is_gpu_online = caps.get("gpu_finetune", {}).get("online")
@@ -205,6 +205,7 @@ class HybridRetrievalAgent(BaseAgent):
         use_gemini_dense = bool(
             self.enable_dense
             and self.settings.GEMINI_DENSE_ENABLED
+            and is_gemini_permitted("hybrid", role="embedding")
             and caps.get("gemini", {}).get("online")
             and self.settings.GEMINI_API_KEY
         )

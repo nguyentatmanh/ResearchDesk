@@ -8,8 +8,15 @@ Full Scientific NLI Verification:
 
 from __future__ import annotations
 
-from typing import Any
+import os
+import re
+import threading
+import unicodedata
+from pathlib import Path
+from typing import Any, Callable
+
 from core.base_agent import BaseAgent
+from core.config import get_run_settings
 from core.schemas import collect_extraction_caveats, resolve_verification_status
 from core.state import AgentState, EvidenceGap
 from core.verifier import review_abstention, review_claims
@@ -17,6 +24,284 @@ from agents.agent4_fact_checker.components.claim_extractor import ClaimExtractor
 from agents.agent4_fact_checker.components.judge import FactCheckJudge
 from agents.agent4_fact_checker.components.numeric_verifier import verify_numbers_in_claim
 from agents.agent4_fact_checker.components.dates import verify_dates_in_claim
+from utils.logger import logger
+
+
+_LOCAL_NLI_LOCK = threading.Lock()
+_LOCAL_NLI_CACHE: dict[str, tuple[Any, Any, str, dict[int, str]]] = {}
+_LOCAL_NLI_FAILED: set[str] = set()
+
+_NLI_MATH_SYMBOL_MAP = {
+    "α": "alpha", "β": "beta", "γ": "gamma", "δ": "delta", "ϵ": "epsilon", "ε": "epsilon",
+    "ζ": "zeta", "η": "eta", "θ": "theta", "Θ": "Theta", "λ": "lambda", "μ": "mu",
+    "ν": "nu", "π": "pi", "ρ": "rho", "σ": "sigma", "Σ": "Sigma", "τ": "tau",
+    "φ": "phi", "ϕ": "phi", "ω": "omega", "Ω": "Omega",
+    "−": "-", "–": "-", "—": "-", "×": " x ", "·": " * ", "⊙": " * ",
+    "≤": "<=", "≥": ">=", "∈": " in ", "←": " = ",
+}
+_NLI_SCRIPT_TRANS = str.maketrans("₀₁₂₃₄₅₆₇₈₉⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺", "01234567890123456789-+")
+
+
+def _normalize_math_for_nli(text: str) -> str:
+    """Unifies LaTeX math (e.g. `$\\alpha = 0.001$`, `10^{-8}`) and PDF Unicode math
+    (`α = 0.001`, `10−8`) ONLY for the local NLI tokenizer input without altering quotes/bboxes."""
+    s = str(text or "")
+    if not s:
+        return ""
+    s = s.replace("$$", " ").replace("$", " ")
+    s = re.sub(r"\\(?:hat|bar|tilde|vec|mathbf|mathrm|mathcal|text|operatorname)\s*\{([^}]*)\}", r"\1", s)
+    s = re.sub(r"\\times\b", " x ", s)
+    s = re.sub(r"\\cdot\b", " * ", s)
+    s = re.sub(r"\\(?:leq|le)\b", "<=", s)
+    s = re.sub(r"\\(?:geq|ge)\b", ">=", s)
+    s = re.sub(r"\\in\b", " in ", s)
+    s = re.sub(r"\\([A-Za-z]+)", r"\1", s)
+    s = re.sub(r"_\{([^}]*)\}", r"_\1", s)
+    s = re.sub(r"\^\{([^}]*)\}", r"^\1", s)
+    # Remove combining accents placed on single math variables (e.g. L̂ -> L) while preserving Vietnamese words
+    s = re.sub(r"(?<=[A-Za-z])[\u0302\u0304\u0303](?=_[A-Za-z0-9]|[^A-Za-zÀ-ỹ]|$)", "", unicodedata.normalize("NFD", s))
+    s = unicodedata.normalize("NFC", s)
+    for sym, rep in _NLI_MATH_SYMBOL_MAP.items():
+        if sym in s:
+            s = s.replace(sym, rep)
+    s = s.translate(_NLI_SCRIPT_TRANS)
+    # Harmonize variable subscripts like `beta_1` <-> `beta1`
+    s = re.sub(r"\b(alpha|beta|gamma|delta|epsilon|theta|sigma|lambda)_(\d+)\b", r"\1\2", s, flags=re.IGNORECASE)
+    s = re.sub(r"(\b10)\s*-\s*(\d+)\b", r"\1^-\2", s)
+    s = re.sub(r"[{}]", "", s)
+    s = re.sub(r"\s+([,.;:])", r"\1", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _harmonize_nli_pair(premise: str, hypothesis: str) -> tuple[str, str]:
+    """Normalizes math/symbols and decimal separators ONLY for NLI tokenizer input.
+    Fixes Vietnamese/English decimal comma vs dot mismatch (e.g. '59,23%' vs '59.23%'),
+    which causes XLM-R/BGE to misclassify identical numbers as CONTRADICT (p>0.95).
+    Never alters actual numeric values, displayed quotes, or PDF bboxes."""
+    p = _normalize_math_for_nli(premise)
+    h = _normalize_math_for_nli(hypothesis)
+    if not p or not h:
+        return p, h
+    p = re.sub(r"(?<!\d)(\d+),(\d{1,2})\s*%", r"\1.\2%", p)
+    h = re.sub(r"(?<!\d)(\d+),(\d{1,2})\s*%", r"\1.\2%", h)
+    p = re.sub(r"(?<!\d)0,(\d+)\b", r"0.\1", p)
+    h = re.sub(r"(?<!\d)0,(\d+)\b", r"0.\1", h)
+    p_dots = set(re.findall(r"(?<!\d)(\d+)\.(\d+)(?!\d)", p))
+    h_dots = set(re.findall(r"(?<!\d)(\d+)\.(\d+)(?!\d)", h))
+    p_commas = set(re.findall(r"(?<!\d)(\d+),(\d+)(?!\d)", p))
+    h_commas = set(re.findall(r"(?<!\d)(\d+),(\d+)(?!\d)", h))
+    for d1, d2 in (p_dots & h_commas):
+        h = re.sub(rf"(?<!\d){re.escape(d1)},{re.escape(d2)}(?!\d)", f"{d1}.{d2}", h)
+    for d1, d2 in (h_dots & p_commas):
+        p = re.sub(rf"(?<!\d){re.escape(d1)},{re.escape(d2)}(?!\d)", f"{d1}.{d2}", p)
+    return p, h
+
+
+_NLI_EVAL_OR_POLARITY_RE = re.compile(
+    r"\b(?:không|chưa|chẳng|chả|chỉ|thấp|cao|nhất|tốt|kém|hơn|vượt|ít|nhiều|"
+    r"giảm|tăng|đáng\s+kể|sai|nhầm|mâu\s+thuẫn|"
+    r"not|never|no|nor|without|neither|only|just|low|high|lower|higher|lowest|highest|"
+    r"best|worst|better|worse|outperform\w*|exceed\w*|superior|inferior|false|wrong|incorrect)\b",
+    re.IGNORECASE,
+)
+
+
+def _neutralize_evaluative_tone_for_nli(premise: str, hypothesis: str) -> str | None:
+    """When a neutral quantitative claim (no polarity/evaluative/comparative words) matches
+    all deterministic numeric, entity-value, and semantic guards against a premise that wraps
+    the measurement in non-negating Vietnamese/English tone hedges (e.g. 'lại chỉ đạt độ chính xác
+    thấp là 59.23%'), returns a tone-neutralized premise for a second NLI check so ViFactCheck
+    qualifier artifacts do not cause false CONTRADICT verdicts."""
+    if not premise or not hypothesis or _NLI_EVAL_OR_POLARITY_RE.search(hypothesis):
+        return None
+    from core.claim_semantics import check_sentence_entailment_guards
+    from core.verifier import (
+        check_entity_value_binding,
+        check_numerical_and_date_consistency,
+        extract_numbers_and_years,
+    )
+
+    if not extract_numbers_and_years(hypothesis):
+        return None
+    if not check_numerical_and_date_consistency(hypothesis, premise)[0]:
+        return None
+    if not check_entity_value_binding(hypothesis, premise)[0]:
+        return None
+    if not check_sentence_entailment_guards(hypothesis, premise, qualitative_comparatives=False)[0]:
+        return None
+
+    cleaned = premise
+    cleaned = re.sub(r"\blại\s+chỉ\s+(đạt)\b", r"\1", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bchỉ\s+(đạt)\b", r"\1", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(
+        r"\b(độ\s+chính\s+xác|hiệu\s+suất|kết\s+quả|điểm\s+số|tỷ\s+lệ)\s+"
+        r"(?:rất\s+|khá\s+|tương\s+đối\s+)?(?:thấp|cao)(?:\s+nhất)?\s+(là)\b",
+        r"\1 \2",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"\b(mức|ngưỡng)\s+(?:rất\s+|khá\s+|tương\s+đối\s+)?(?:thấp|cao)(?:\s+nhất)?\s+(là)\b",
+        r"\1 \2",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"\bonly\s+(achiev\w*|reach\w*|obtain\w*|yield\w*)\s+(?:a\s+)?(?:very\s+|relatively\s+)?(?:low|modest|poor)\b",
+        r"\1",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned if cleaned != premise else None
+
+
+def _canonical_nli_label(raw_label: str) -> str:
+    low = str(raw_label or "").strip().lower()
+    if low in {"support", "supported", "entailment", "entailed"} or "entail" in low or "support" in low:
+        return "SUPPORT"
+    if low in {"contradict", "contradicted", "contradiction", "refuted", "refute"} or "contra" in low:
+        return "CONTRADICT"
+    return "NOT_ENOUGH_INFO"
+
+
+def _load_local_nli_bundle(model_path: str) -> tuple[Any, Any, str, dict[int, str]] | None:
+    resolved = str(Path(model_path).resolve())
+    if resolved in _LOCAL_NLI_CACHE:
+        return _LOCAL_NLI_CACHE[resolved]
+    if resolved in _LOCAL_NLI_FAILED or not Path(resolved).is_dir():
+        return None
+    with _LOCAL_NLI_LOCK:
+        if resolved in _LOCAL_NLI_CACHE:
+            return _LOCAL_NLI_CACHE[resolved]
+        if resolved in _LOCAL_NLI_FAILED:
+            return None
+        try:
+            import torch
+            from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+            use_cuda = bool(torch.cuda.is_available())
+            device = "cuda:0" if use_cuda else "cpu"
+            dtype = torch.float16 if use_cuda else torch.float32
+            tokenizer = AutoTokenizer.from_pretrained(resolved, local_files_only=True)
+            try:
+                model = AutoModelForSequenceClassification.from_pretrained(resolved, dtype=dtype, local_files_only=True)
+            except TypeError:
+                model = AutoModelForSequenceClassification.from_pretrained(resolved, torch_dtype=dtype, local_files_only=True)
+            try:
+                model.to(device)
+            except RuntimeError:
+                device = "cpu"
+                model = model.to(dtype=torch.float32).to("cpu")
+            model.eval()
+            id2label = {
+                int(k): _canonical_nli_label(v)
+                for k, v in (getattr(model.config, "id2label", None) or {}).items()
+            }
+            if not id2label:
+                id2label = {0: "CONTRADICT", 1: "NOT_ENOUGH_INFO", 2: "SUPPORT"}
+            bundle = (tokenizer, model, device, id2label)
+            _LOCAL_NLI_CACHE[resolved] = bundle
+            logger.info("[CPU Max FactChecker] Loaded local multilingual NLI model from %s on %s", resolved, device)
+            return bundle
+        except Exception as exc:
+            _LOCAL_NLI_FAILED.add(resolved)
+            logger.warning("[CPU Max FactChecker] Failed to load local NLI model from %s (%s); using deterministic fallback.", resolved, exc)
+            return None
+
+
+def _get_local_nli_reviewer() -> Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None:
+    if os.getenv("PYTEST_CURRENT_TEST") and not os.getenv("ALLOW_LOCAL_NLI_IN_TESTS"):
+        return None
+    cfg = get_run_settings()
+    model_path = str(getattr(cfg, "LOCAL_NLI_MODEL_PATH", "") or os.getenv("LOCAL_NLI_MODEL_PATH", "")).strip()
+    if not model_path:
+        return None
+    bundle = _load_local_nli_bundle(model_path)
+    if bundle is None:
+        return None
+    tokenizer, model, device, id2label = bundle
+
+    def _score_batch(prems: list[str], hyps: list[str]) -> list[list[float]]:
+        import torch
+
+        with _LOCAL_NLI_LOCK:
+            enc = tokenizer(
+                prems,
+                hyps,
+                padding=True,
+                truncation=True,
+                max_length=512,
+                return_tensors="pt",
+            )
+            enc = {k: v.to(device) for k, v in enc.items()}
+            with torch.inference_mode():
+                logits = model(**enc).logits
+                return torch.softmax(logits.float(), dim=-1).detach().cpu().tolist()
+
+    def _review(pairs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not pairs:
+            return []
+
+        norm_pairs = [
+            _harmonize_nli_pair(str(p.get("evidence") or ""), str(p.get("claim") or ""))
+            for p in pairs
+        ]
+        premises = [np[0] for np in norm_pairs]
+        hypotheses = [np[1] for np in norm_pairs]
+        probs = _score_batch(premises, hypotheses)
+        support_idx = next((idx for idx, lbl in id2label.items() if lbl == "SUPPORT"), None)
+        out: list[dict[str, Any]] = []
+        retry_indices: list[int] = []
+        retry_prems: list[str] = []
+        retry_hyps: list[str] = []
+        for idx, (pair, row_probs) in enumerate(zip(pairs, probs)):
+            best_idx = max(range(len(row_probs)), key=lambda i: row_probs[i])
+            verdict = id2label.get(best_idx, "NOT_ENOUGH_INFO")
+            conf = float(row_probs[best_idx])
+            support_prob = (
+                float(row_probs[support_idx])
+                if (support_idx is not None and support_idx < len(row_probs))
+                else (conf if verdict == "SUPPORT" else 0.0)
+            )
+            if verdict != "SUPPORT":
+                cleaned_prem = _neutralize_evaluative_tone_for_nli(premises[idx], hypotheses[idx])
+                if cleaned_prem:
+                    retry_indices.append(idx)
+                    retry_prems.append(cleaned_prem)
+                    retry_hyps.append(hypotheses[idx])
+            # Prevent noisy coin-flip CONTRADICT (<0.55) from poisoning report status to CONTRADICTED;
+            # still fails closed as NOT_ENOUGH_INFO (never promotes to SUPPORT).
+            if verdict == "CONTRADICT" and conf < 0.55:
+                verdict = "NOT_ENOUGH_INFO"
+            out.append({
+                "claim_id": pair["claim_id"],
+                "status": verdict,
+                "quote": pair.get("evidence", ""),
+                "confidence": round(conf, 3),
+                "support_prob": round(support_prob, 3),
+                "rationale": f"Local NLI ({device}): {verdict} (p={conf:.2f})",
+                "verifier_source": "local_nli_encoder",
+            })
+        if retry_indices:
+            retry_probs = _score_batch(retry_prems, retry_hyps)
+            for out_idx, row_probs in zip(retry_indices, retry_probs):
+                best_idx = max(range(len(row_probs)), key=lambda i: row_probs[i])
+                verdict = id2label.get(best_idx, "NOT_ENOUGH_INFO")
+                conf = float(row_probs[best_idx])
+                support_prob = (
+                    float(row_probs[support_idx])
+                    if (support_idx is not None and support_idx < len(row_probs))
+                    else (conf if verdict == "SUPPORT" else 0.0)
+                )
+                if verdict == "SUPPORT" and conf >= 0.65:
+                    out[out_idx]["status"] = "SUPPORT"
+                    out[out_idx]["confidence"] = round(conf, 3)
+                    out[out_idx]["support_prob"] = round(support_prob, 3)
+                    out[out_idx]["rationale"] = f"Local NLI ({device}): SUPPORT (p={conf:.2f})"
+        return out
+
+    return _review
 
 
 class CPUMaxFactCheckerAgent(BaseAgent):
@@ -62,14 +347,18 @@ class CPUMaxFactCheckerAgent(BaseAgent):
             }
 
         if self.judge.classifier is None:
-            result = review_claims(state)
-            result["verifier_model_family"] = "cpu_max_deterministic_nli"
+            local_reviewer = _get_local_nli_reviewer()
+            result = review_claims(state, local_reviewer)
+            result["verifier_model_family"] = (
+                "local_minicheck_nli" if local_reviewer is not None else "cpu_max_deterministic_nli"
+            )
             result.setdefault("reasoning_trace", []).append(
                 self.log_action(
                     "cpu_max_fact_check_completed",
                     {
                         "label": result["fact_check_label"],
                         "verification_status": result.get("verification_status"),
+                        "local_nli_enabled": local_reviewer is not None,
                     },
                 )
             )

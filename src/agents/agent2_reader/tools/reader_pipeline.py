@@ -33,7 +33,7 @@ def _normalized_stem(raw: str | None) -> str:
     if not raw:
         return ""
     stem = os.path.splitext(os.path.basename(str(raw)))[0]
-    stem = re.sub(r"^[0-9a-f]{8}_", "", stem, flags=re.IGNORECASE)
+    stem = re.sub(r"^(?:doc_)?[0-9a-f]{6,16}_", "", stem, flags=re.IGNORECASE)
     return stem.strip().lower()
 
 
@@ -203,6 +203,239 @@ def find_uncovered_pdf_paths(
         return []
     covered = resolve_covered_pdf_paths(ordered_paths, units, document_scope=document_scope)
     return [p for p in ordered_paths if p not in covered]
+
+
+def _iter_unit_occurrences(
+    unit: SourceUnit | Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """
+    Yields independent document occurrence records for `unit`:
+      1. The unit's own primary occurrence `(scope_id, source_path, doc_sha, doc_id, page_no)`.
+      2. Each deduplicated provenance entry with its OWN `(scope_id, source_path, doc_sha, doc_id, page_no)`.
+    Never mixes primary `doc_id` or `page_no` onto a provenance entry (or vice versa).
+    """
+    occurrences: list[dict[str, Any]] = []
+    if isinstance(unit, SourceUnit):
+        u_meta = unit.metadata if isinstance(unit.metadata, Mapping) else {}
+        occurrences.append({
+            "scope_id": str(u_meta.get("document_scope_id") or "").strip(),
+            "source_path": str(unit.source_path or "").strip(),
+            "doc_sha": str(unit.document_sha256 or "").strip(),
+            "doc_id": str(unit.doc_id or "").strip(),
+            "page_no": physical_page(unit.page_no),
+            "is_primary": True,
+        })
+        provenance = unit.provenance or []
+    elif isinstance(unit, Mapping):
+        u_meta = unit.get("metadata") if isinstance(unit.get("metadata"), Mapping) else {}
+        occurrences.append({
+            "scope_id": str(unit.get("document_scope_id") or u_meta.get("document_scope_id") or "").strip(),
+            "source_path": str(unit.get("source_path") or "").strip(),
+            "doc_sha": str(unit.get("document_sha256") or "").strip(),
+            "doc_id": str(unit.get("doc_id") or unit.get("title") or "").strip(),
+            "page_no": physical_page(unit.get("page_no", unit.get("page"))),
+            "is_primary": True,
+        })
+        provenance = unit.get("provenance") or []
+    else:
+        return occurrences
+
+    for p_entry in provenance:
+        if not isinstance(p_entry, Mapping):
+            continue
+        occurrences.append({
+            "scope_id": str(p_entry.get("document_scope_id") or "").strip(),
+            "source_path": str(p_entry.get("source_path") or "").strip(),
+            "doc_sha": str(p_entry.get("document_sha256") or "").strip(),
+            "doc_id": str(p_entry.get("doc_id") or "").strip(),
+            "page_no": physical_page(p_entry.get("page_no", p_entry.get("page"))),
+            "is_primary": False,
+        })
+    return occurrences
+
+
+def _match_occurrence_owner(
+    occ: Mapping[str, Any],
+    ordered_paths: list[str],
+    *,
+    canon_to_path: dict[str, str],
+    scope_id_to_path: dict[str, str],
+    unambiguous_stem_to_path: dict[str, str],
+    ensure_sha_index: Callable[[], dict[str, list[str]]],
+) -> str | None:
+    """
+    Strictly resolves WHICH single PDF path in `ordered_paths` owns one occurrence record.
+    Never crosses occurrences and never falls back to `ordered_paths[0]` when any identity
+    signal (`source_path`, `scope_id`, `doc_sha`) is present and mismatches.
+    """
+    s_id = str(occ.get("scope_id") or "").strip()
+    s_path = str(occ.get("source_path") or "").strip()
+    s_sha = str(occ.get("doc_sha") or "").strip()
+    d_id = str(occ.get("doc_id") or "").strip()
+
+    constraints: list[set[str]] = []
+    if s_id:
+        constraints.append({scope_id_to_path[s_id]} if s_id in scope_id_to_path else set())
+    if d_id in scope_id_to_path:
+        constraints.append({scope_id_to_path[d_id]})
+    if s_path:
+        match = canon_to_path.get(canonical_doc_path(s_path))
+        constraints.append({match} if match else set())
+    if s_sha:
+        constraints.append(set(ensure_sha_index().get(s_sha, [])))
+    if constraints:
+        matches = set.intersection(*constraints)
+        return next(iter(matches)) if len(matches) == 1 else None
+    if d_id:
+        st = _normalized_stem(d_id)
+        if st and st in unambiguous_stem_to_path:
+            return unambiguous_stem_to_path[st]
+    # Single-PDF safe fallback ONLY when NO identity field (`source_path`, `scope_id`, `doc_sha`) was given
+    if len(ordered_paths) == 1 and not s_path and not s_id and not s_sha:
+        return ordered_paths[0]
+    return None
+
+
+def build_pages_by_pdf(
+    units: Iterable[SourceUnit | Mapping[str, Any]],
+    pdf_paths: Iterable[str],
+    *,
+    document_scope: Any = None,
+) -> dict[str, list[int]]:
+    """
+    Maps each PDF path in `pdf_paths` strictly to the physical page numbers covered by
+    occurrences belonging to THAT exact PDF (ranked order, deduplicated).
+    Never bleeds page numbers between primary and deduplicated provenance entries or across PDFs.
+    """
+    ordered_paths = [str(p) for p in pdf_paths if isinstance(p, str) and p.strip()]
+    if not ordered_paths:
+        return {}
+
+    canon_to_path: dict[str, str] = {}
+    stem_counts: dict[str, int] = {}
+    for p in ordered_paths:
+        canon_to_path[canonical_doc_path(p)] = p
+        st = _normalized_stem(p)
+        if st:
+            stem_counts[st] = stem_counts.get(st, 0) + 1
+    unambiguous_stem_to_path: dict[str, str] = {
+        _normalized_stem(p): p
+        for p in ordered_paths
+        if _normalized_stem(p) and stem_counts.get(_normalized_stem(p), 0) == 1
+    }
+    scope_id_to_canon = _parse_document_scope(document_scope)
+    scope_id_to_path: dict[str, str] = {
+        sid: canon_to_path[cpath]
+        for sid, cpath in scope_id_to_canon.items()
+        if cpath in canon_to_path
+    }
+    sha_cache: dict[str, str] = {}
+    sha_to_paths: dict[str, list[str]] | None = None
+
+    def _ensure_sha_index() -> dict[str, list[str]]:
+        nonlocal sha_to_paths
+        if sha_to_paths is None:
+            sha_to_paths = {}
+            for p in ordered_paths:
+                dig = _safe_file_sha256(p, sha_cache)
+                if dig:
+                    sha_to_paths.setdefault(dig, []).append(p)
+        return sha_to_paths
+
+    pages_by_pdf: dict[str, list[int]] = {p: [] for p in ordered_paths}
+    for u in units or ():
+        for occ in _iter_unit_occurrences(u):
+            pno = occ.get("page_no")
+            if pno is None:
+                continue
+            owner = _match_occurrence_owner(
+                occ,
+                ordered_paths,
+                canon_to_path=canon_to_path,
+                scope_id_to_path=scope_id_to_path,
+                unambiguous_stem_to_path=unambiguous_stem_to_path,
+                ensure_sha_index=_ensure_sha_index,
+            )
+            if owner and pno not in pages_by_pdf[owner]:
+                pages_by_pdf[owner].append(pno)
+
+    return pages_by_pdf
+
+
+def resolve_canonical_doc_id(
+    pdf_path: str,
+    units: Iterable[SourceUnit | Mapping[str, Any]],
+    *,
+    pdf_paths: Optional[Iterable[str]] = None,
+    document_scope: Any = None,
+) -> str:
+    """
+    Returns the canonical `doc_id` belonging strictly to `pdf_path` by inspecting each
+    occurrence (primary or deduplicated provenance) independently.
+    Never borrows a sibling PDF's primary `doc_id` after text deduplication.
+    """
+    target_path = str(pdf_path or "").strip()
+    if not target_path:
+        return "extracted_tables"
+    ordered_paths = list(dict.fromkeys([
+        *(str(p) for p in (pdf_paths or ()) if isinstance(p, str) and p.strip()),
+        target_path,
+    ]))
+    canon_target = canonical_doc_path(target_path)
+    canon_to_path = {canonical_doc_path(p): p for p in ordered_paths}
+    stem_counts: dict[str, int] = {}
+    for p in ordered_paths:
+        st = _normalized_stem(p)
+        if st:
+            stem_counts[st] = stem_counts.get(st, 0) + 1
+    unambiguous_stem_to_path = {
+        _normalized_stem(p): p
+        for p in ordered_paths
+        if _normalized_stem(p) and stem_counts.get(_normalized_stem(p), 0) == 1
+    }
+    scope_id_to_canon = _parse_document_scope(document_scope)
+    scope_id_to_path = {
+        sid: canon_to_path[cpath]
+        for sid, cpath in scope_id_to_canon.items()
+        if cpath in canon_to_path
+    }
+    sha_cache: dict[str, str] = {}
+    sha_to_paths: dict[str, list[str]] | None = None
+
+    def _ensure_sha_index() -> dict[str, list[str]]:
+        nonlocal sha_to_paths
+        if sha_to_paths is None:
+            sha_to_paths = {}
+            for p in ordered_paths:
+                dig = _safe_file_sha256(p, sha_cache)
+                if dig:
+                    sha_to_paths.setdefault(dig, []).append(p)
+        return sha_to_paths
+
+    # 1. Explicit verified document_scope ID if provided for target_path
+    for sid, cpath in scope_id_to_canon.items():
+        if cpath == canon_target and sid:
+            return sid
+
+    # 2. Occurrence-exact match (returns THAT occurrence's own doc_id — primary OR provenance!)
+    for u in units or ():
+        for occ in _iter_unit_occurrences(u):
+            owner = _match_occurrence_owner(
+                occ,
+                ordered_paths,
+                canon_to_path=canon_to_path,
+                scope_id_to_path=scope_id_to_path,
+                unambiguous_stem_to_path=unambiguous_stem_to_path,
+                ensure_sha_index=_ensure_sha_index,
+            )
+            if owner and canonical_doc_path(owner) == canon_target:
+                did = str(occ.get("doc_id") or "").strip()
+                if did:
+                    return did
+
+    raw_stem = os.path.splitext(os.path.basename(target_path))[0]
+    cleaned = re.sub(r"^[0-9a-f]{8}_", "", raw_stem, flags=re.IGNORECASE).strip()
+    return cleaned or raw_stem or "extracted_tables"
 
 
 def _select_round_robin_docs(
