@@ -1,5 +1,9 @@
 FROM python:3.11-slim
 
+LABEL org.opencontainers.image.source="https://github.com/nguyentatmanh/ResearchDesk" \
+      org.opencontainers.image.title="ResearchDesk" \
+      org.opencontainers.image.description="Evidence-first Multi-Agent Scientific RAG with NLI fact-checking and PDF visual citation anchoring"
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONUTF8=1 \
