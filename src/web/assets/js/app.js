@@ -145,8 +145,78 @@ document.addEventListener("DOMContentLoaded", () => {
     autoScout: false,
     isKaggleOnline: false,
     isGeminiOnline: true,
+    publicDemoMode: false,
+    adminAccess: true,
+    serverlessRemote: false,
     maxReflectionLoops: parseInt(localStorage.getItem("researchdesk_loops") || "2", 10),
   };
+
+  const BYOK_STORAGE_KEY = "researchdesk_byok_gemini_key";
+  const DEVICE_ID_STORAGE_KEY = "researchdesk_device_fp";
+
+  function computeNonInvasiveDeviceId() {
+    try {
+      const existing = (localStorage.getItem(DEVICE_ID_STORAGE_KEY) || "").trim();
+      if (/^[a-zA-Z0-9_\-]{16,64}$/.test(existing)) return existing;
+    } catch (_) {}
+    // Non-invasive deterministic-plus-random device fingerprint (safe across browsers & VM sandboxes)
+    const nav = typeof navigator !== "undefined" ? navigator : {};
+    const scr = typeof screen !== "undefined" ? screen : (typeof window !== "undefined" && window.screen ? window.screen : {});
+    let tz = "";
+    try { tz = String(Intl.DateTimeFormat().resolvedOptions().timeZone || ""); } catch (_) {}
+    const parts = [
+      nav.platform || "",
+      nav.language || "",
+      String(nav.hardwareConcurrency || ""),
+      String(scr.width || "") + "x" + String(scr.height || ""),
+      tz,
+    ].join("|");
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b9;
+    for (let i = 0; i < parts.length; i++) {
+      const ch = parts.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b) >>> 0;
+    }
+    const rnd = (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function")
+      ? Array.from(crypto.getRandomValues(new Uint8Array(6))).map(b => b.toString(16).padStart(2, "0")).join("")
+      : Math.random().toString(16).slice(2, 14).padEnd(12, "0");
+    const fp = `dev_${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}_${rnd}`;
+    try { localStorage.setItem(DEVICE_ID_STORAGE_KEY, fp); } catch (_) {}
+    return fp;
+  }
+
+  const CLIENT_DEVICE_ID = computeNonInvasiveDeviceId();
+
+  function getStoredByokGeminiKey() {
+    try {
+      return (localStorage.getItem(BYOK_STORAGE_KEY) || "").trim();
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function getApiHeaders(extra = {}) {
+    const headers = { ...extra };
+    if (CLIENT_DEVICE_ID) {
+      headers["X-Device-Id"] = CLIENT_DEVICE_ID;
+    }
+    const byokKey = getStoredByokGeminiKey();
+    if (byokKey) {
+      headers["X-Gemini-Api-Key"] = byokKey;
+    }
+    return headers;
+  }
+
+  function submitRunFeedback(runId, rating) {
+    const cleanId = String(runId || "").trim();
+    if (!cleanId) return;
+    fetch("/api/feedback", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ run_id: cleanId, rating: rating || "" }),
+    }).catch(() => {});
+  }
 
   // Non-blocking Toast Notification helper (replaces intrusive browser alert())
   function showToast(message, type = "info", duration = 2800) {
@@ -810,6 +880,10 @@ document.addEventListener("DOMContentLoaded", () => {
       activeTheatrePane = resolvedPane;
     }
     activeWorkspaceView = next;
+    if (typeof isCompactViewport === "function" && isCompactViewport()) {
+      if (typeof closeSidebarDrawer === "function") closeSidebarDrawer();
+      if (next !== "research" && typeof closeSidecarDrawer === "function") closeSidecarDrawer();
+    }
     document.body.classList.toggle("view-motion", next === "motion");
     document.body.classList.toggle("view-theatre", next === "theatre");
     document.querySelectorAll("[data-workspace-view]").forEach((btn) => {
@@ -1767,6 +1841,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
     clearActivePolling();
     clearActiveTimer();
+    cleanupEphemeralDemoDoc();
     state.activeSessionId = sessionId;
     localStorage.setItem("researchdesk_active_session", sessionId);
 
@@ -1774,6 +1849,9 @@ document.addEventListener("DOMContentLoaded", () => {
       chatHistoryList.querySelectorAll(".history-item").forEach(el => {
         el.classList.toggle("active", el.dataset.id === sessionId);
       });
+    }
+    if (typeof isCompactViewport === "function" && isCompactViewport()) {
+      closeSidebarDrawer();
     }
 
     // Optimistic 0ms feedback: immediately cancel stale PDF loads from the previous chat and align sidebar doc
@@ -1998,6 +2076,17 @@ document.addEventListener("DOMContentLoaded", () => {
     if (mainCanvas) mainCanvas.classList.toggle("reading-mode", Boolean(active));
   }
 
+  function cleanupEphemeralDemoDoc() {
+    if (!state.ephemeralDemoDocId) return;
+    const demoId = state.ephemeralDemoDocId;
+    state.ephemeralDemoDocId = null;
+    state.isShowcaseDemoActive = false;
+    state.documents = state.documents.filter(d => d.id !== demoId || !d._ephemeralDemo);
+    if (docCount) docCount.textContent = state.documents.length;
+    if (docCountBadge) docCountBadge.textContent = state.documents.length;
+    renderDocuments();
+  }
+
   function resetToWelcomeScreen() {
     activeSessionSwitchToken++;
     if (activeSessionAbortController) {
@@ -2008,6 +2097,7 @@ document.addEventListener("DOMContentLoaded", () => {
     clearActivePolling();
     clearActiveTimer();
     destroyInlineMotionStages();
+    cleanupEphemeralDemoDoc();
     messageFeed.innerHTML = "";
     if (welcomeHero) {
       messageFeed.appendChild(welcomeHero);
@@ -2063,6 +2153,236 @@ document.addEventListener("DOMContentLoaded", () => {
       setButtonState("idle");
       promptInput.focus();
     }
+  }
+
+  let showcaseDemoCache = null;
+
+  async function seedLiveSamplePdf(triggerBtn = null) {
+    const btn = triggerBtn || document.getElementById("seedLiveSamplePdfBtn");
+    const origHtml = btn ? btn.innerHTML : "";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Đang nạp PDF mẫu...";
+    }
+    try {
+      const res = await fetch("/api/documents/demo", { method: "POST" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      state.ephemeralDemoDocId = null;
+      await loadDocuments();
+      const targetDoc = (data.document && data.document.id)
+        || (state.documents.find(d => d.id === "demo_vaswani_2017") || state.documents[0])?.id;
+      if (targetDoc) {
+        applyDocumentSelectionState([targetDoc], { scrollSidebar: true });
+        if (!isCompactViewport()) {
+          viewDocumentInSidecar(targetDoc, { preserveTab: false, openIfCollapsed: false, pageNo: 1 });
+        }
+      }
+      showToast(
+        "Đã nạp bài báo mẫu Vaswani (2017) vào Kho tài liệu — bạn có thể bấm gợi ý hoặc đặt câu hỏi AI thật ngay!",
+        "success",
+        3800
+      );
+      if (promptInput && !isPhoneViewport()) promptInput.focus();
+    } catch (err) {
+      console.warn("Seed sample PDF error:", err);
+      showToast("Chưa thể nạp PDF mẫu: " + (err?.message || "Lỗi kết nối"), "error", 3400);
+    } finally {
+      if (btn) {
+        btn.innerHTML = origHtml;
+        btn.disabled = false;
+      }
+    }
+  }
+
+  async function launchInteractiveShowcaseDemo(triggerBtn = null) {
+    const btn = triggerBtn || document.getElementById("launchShowcaseDemoBtn");
+    const origHtml = btn ? btn.innerHTML : "";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Đang mở Demo...";
+    }
+    try {
+      let data = showcaseDemoCache;
+      if (!data) {
+        const res = await fetch("/api/demo/showcase", { cache: "no-store" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        data = await res.json();
+        showcaseDemoCache = data;
+      }
+
+      const demoDoc = data.document;
+      const demoSession = data.session;
+      const demoRun = data.run;
+      if (!demoDoc || !demoRun) throw new Error("Dữ liệu demo không hợp lệ");
+
+      activeSessionSwitchToken++;
+      clearActivePolling();
+      clearActiveTimer();
+      destroyInlineMotionStages();
+
+      // Mount demo PDF transiently if not already persisted in real catalog
+      const alreadyInCatalog = state.documents.some(d => d.id === demoDoc.id && !d._ephemeralDemo);
+      if (!alreadyInCatalog) {
+        state.documents = state.documents.filter(d => d.id !== demoDoc.id);
+        state.documents.unshift({ ...demoDoc, _ephemeralDemo: true });
+        state.ephemeralDemoDocId = demoDoc.id;
+      } else {
+        state.ephemeralDemoDocId = null;
+      }
+      state.isShowcaseDemoActive = true;
+      state.activeSessionId = demoSession.id;
+      state.activeRunId = demoRun.id;
+      state.activeSessionRuns = [demoRun];
+      applyDocumentSelectionState([demoDoc.id], { scrollSidebar: false });
+
+      if (welcomeHero) welcomeHero.style.display = "none";
+      setChatReadingMode(true);
+      if (isCompactViewport()) closeSidebarDrawer();
+
+      // Build Interactive Showcase Banner + Complete Demo Report Bubble
+      const frag = document.createDocumentFragment();
+      const banner = document.createElement("div");
+      banner.className = "showcase-demo-banner";
+      banner.id = "showcaseDemoBanner";
+      banner.innerHTML = `
+        <div class="showcase-banner-meta">
+          <div class="showcase-banner-tag">
+            <span class="showcase-banner-dot" aria-hidden="true"></span>
+            <span>Chế độ Demo Tương Tác · $0 GPU &amp; 0 API</span>
+          </div>
+          <div class="showcase-banner-desc">
+            Bài báo mẫu <strong>Vaswani et al. (2017)</strong> — 7 Agent · 2 vòng đối soát NLI · 5 trích dẫn PDF khớp tọa độ.
+          </div>
+        </div>
+        <div class="showcase-banner-actions">
+          <button type="button" class="showcase-act-btn primary" data-demo-act="theatre" title="Phát lại con trỏ 7 Agent lướt trên PDF &amp; khoanh công thức">
+            ▶ Diễn hoạt PDF
+          </button>
+          <button type="button" class="showcase-act-btn" data-demo-act="motion" title="Mở Sơ đồ 7 Agent Orbital / S-Curve và phát lại chuyển giao">
+            ✦ Sơ đồ 7 Agent
+          </button>
+          <button type="button" class="showcase-act-btn" data-demo-act="pdf" title="Mở bài báo PDF gốc ở trang 2 tại công thức Attention">
+            Mở PDF gốc
+          </button>
+          <button type="button" class="showcase-act-btn ghost" data-demo-act="exit" title="Thoát Demo để tải PDF hoặc hỏi AI thật">
+            ✕ Thoát Demo
+          </button>
+        </div>
+      `;
+      frag.appendChild(banner);
+
+      const userDiv = document.createElement("div");
+      userDiv.className = "message-card user-message-card";
+      userDiv.innerHTML = `
+        <div class="user-query-row">
+          <div class="user-query-bubble">${escapeHtml(demoRun.question)}</div>
+        </div>
+      `;
+      frag.appendChild(userDiv);
+
+      const messageCard = createAgentSkeleton();
+      frag.appendChild(messageCard);
+      renderFinalAnswer(messageCard, demoRun, demoRun.question, demoRun.elapsed_seconds, {
+        syncSidecar: true,
+        autoScroll: false,
+      });
+
+      if (pdfAgentOverlay) {
+        pdfAgentOverlay.clearCursor({ keepOverlays: false });
+        if (typeof pdfAgentOverlay.hideLiveTheatreBar === "function") pdfAgentOverlay.hideLiveTheatreBar();
+      }
+      messageFeed.innerHTML = "";
+      messageFeed.appendChild(frag);
+      messageFeed.scrollTop = 0;
+
+      // Wire Interactive Showcase Banner actions
+      banner.querySelectorAll("[data-demo-act]").forEach(actBtn => {
+        actBtn.addEventListener("click", () => {
+          const act = actBtn.dataset.demoAct;
+          if (act === "theatre") {
+            switchWorkspaceView("theatre", { autoPlayIfReplay: true, pane: "pdf" });
+            if (sharedPlaybackController && typeof sharedPlaybackController.seek === "function") {
+              sharedPlaybackController.seek(0);
+              if (typeof sharedPlaybackController.resume === "function") sharedPlaybackController.resume();
+            }
+          } else if (act === "motion") {
+            switchWorkspaceView("motion", { autoPlayIfReplay: true, pane: "map" });
+            if (sharedPlaybackController && typeof sharedPlaybackController.seek === "function") {
+              sharedPlaybackController.seek(0);
+              if (typeof sharedPlaybackController.resume === "function") sharedPlaybackController.resume();
+            }
+          } else if (act === "pdf") {
+            const eqEv = (demoRun.evidence || [])[1] || (demoRun.evidence || [])[0];
+            viewDocumentInSidecar(demoDoc.id, {
+              preserveTab: false,
+              openIfCollapsed: true,
+              pageNo: eqEv?.page || 2,
+              highlightQuote: eqEv?.quote || "",
+              highlightRegions: eqEv ? pdfRegionsForEvidence(eqEv, eqEv.page || 2) : [],
+            });
+          } else if (act === "exit") {
+            switchWorkspaceView("research");
+            resetToWelcomeScreen();
+          }
+        });
+      });
+
+      // Feed Motion Studio, PDF Theatre & Right Sidecar PDF Viewer identically to real runs
+      const sessionMotionMeta = buildMotionSessionMeta(demoSession, demoRun);
+      preloadPdfDocument(catalogPdfUrl(demoDoc.id));
+      if (sharedMotionSession) {
+        sharedMotionSession.beginRun({
+          sessionId: demoSession.id,
+          runId: demoRun.id,
+          question: demoRun.question,
+          documents: sessionMotionMeta.documents,
+          isPolling: false,
+        });
+        sharedMotionSession.ingestRun(demoRun, sessionMotionMeta, { isViewingOnly: true });
+      }
+      if (motionWorkspaceV2Controller && typeof motionWorkspaceV2Controller.setSessionRuns === "function") {
+        motionWorkspaceV2Controller.setSessionRuns([demoRun], demoRun.id);
+      }
+      if (agentMotionStudio) {
+        agentMotionStudio.setSessionRuns([demoRun], sessionMotionMeta, { selectRunId: demoRun.id });
+      }
+      if (agentTheatre) {
+        agentTheatre.setSessionRuns([demoRun], sessionMotionMeta, { selectRunId: demoRun.id });
+      }
+
+      // Open Sidecar PDF Viewer cleanly on Desktop so user immediately sees Split-Screen Report + Highlighted PDF
+      if (!isCompactViewport()) {
+        const eqEv = (demoRun.evidence || [])[1] || (demoRun.evidence || [])[0];
+        viewDocumentInSidecar(demoDoc.id, {
+          preserveTab: false,
+          openIfCollapsed: true,
+          pageNo: eqEv?.page || 2,
+          highlightQuote: eqEv?.quote || "",
+          highlightRegions: eqEv ? pdfRegionsForEvidence(eqEv, eqEv.page || 2) : [],
+        });
+      }
+
+      showToast("Đang ở chế độ Demo Tương Tác ($0) — bấm '▶ Diễn hoạt PDF' hoặc '✦ Sơ đồ 7 Agent' để xem chuyển động trực tiếp!", "info", 4200);
+    } catch (err) {
+      console.error("Failed to launch interactive showcase demo:", err);
+      showToast("Chưa thể mở Demo tương tác: " + (err?.message || "Lỗi kết nối"), "error", 3600);
+    } finally {
+      if (btn) {
+        btn.innerHTML = origHtml;
+        btn.disabled = false;
+      }
+    }
+  }
+
+  window.launchResearchDeskDemo = launchInteractiveShowcaseDemo;
+  const launchShowcaseDemoBtn = document.getElementById("launchShowcaseDemoBtn");
+  if (launchShowcaseDemoBtn) {
+    launchShowcaseDemoBtn.addEventListener("click", () => launchInteractiveShowcaseDemo(launchShowcaseDemoBtn));
+  }
+  const seedLiveSamplePdfBtn = document.getElementById("seedLiveSamplePdfBtn");
+  if (seedLiveSamplePdfBtn) {
+    seedLiveSamplePdfBtn.addEventListener("click", () => seedLiveSamplePdf(seedLiveSamplePdfBtn));
   }
 
   function formatRunTime(isoStr) {
@@ -2207,7 +2527,21 @@ document.addEventListener("DOMContentLoaded", () => {
   function renderDocuments() {
     if (!docList) return;
     if (!state.documents.length) {
-      docList.innerHTML = `<div class="doc-empty-state">Kho tài liệu trống</div>`;
+      docList.innerHTML = `
+        <div class="doc-empty-state">
+          <div>Kho tài liệu trống</div>
+          <button type="button" class="sidebar-seed-demo-btn" id="sidebarSeedSampleBtn">
+            + Nạp bài báo PDF mẫu
+          </button>
+        </div>
+      `;
+      const sbSeedBtn = document.getElementById("sidebarSeedSampleBtn");
+      if (sbSeedBtn) {
+        sbSeedBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          seedLiveSamplePdf(sbSeedBtn);
+        });
+      }
       if (activeDocName && !state.autoScout) activeDocName.textContent = "Chưa có tài liệu";
       state.checkedDocIds.clear();
       updateDocDeleteUI();
@@ -2630,6 +2964,31 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!text) return;
 
     clearActivePolling();
+    // Seamless transition from Interactive Showcase Demo ($0) -> Real Live AI Query:
+    // Clear the ephemeral demo session & silently register the sample PDF in DB if the user kept it selected.
+    if (state.isShowcaseDemoActive) {
+      state.isShowcaseDemoActive = false;
+      state.activeSessionId = null;
+      state.activeRunId = null;
+      const demoBanner = document.getElementById("showcaseDemoBanner");
+      if (demoBanner) demoBanner.remove();
+      messageFeed.innerHTML = "";
+      if (state.ephemeralDemoDocId) {
+        const demoId = state.ephemeralDemoDocId;
+        const stillSelected = state.selectedDocId === demoId || state.checkedDocIds.has(demoId);
+        if (stillSelected) {
+          try {
+            const seedRes = await fetch("/api/documents/demo", { method: "POST" });
+            if (seedRes.ok) {
+              state.ephemeralDemoDocId = null;
+              state.documents.forEach(d => { if (d.id === demoId) delete d._ephemeralDemo; });
+            }
+          } catch (_) {}
+        } else {
+          cleanupEphemeralDemoDoc();
+        }
+      }
+    }
     if (state.activeSessionId) invalidateSessionCache(state.activeSessionId);
     promptInput.value = "";
     promptInput.style.height = "48px";
@@ -2650,7 +3009,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if ((val.startsWith("kaggle") || val.startsWith("gpu")) && !state.isKaggleOnline) {
         return true;
       }
-      if (val === "gemini" && !state.isGeminiOnline) {
+      if (val === "gemini" && !state.isGeminiOnline && !getStoredByokGeminiKey() && !state.cloudServerMode) {
         return true;
       }
       return false;
@@ -2769,15 +3128,34 @@ document.addEventListener("DOMContentLoaded", () => {
 
       const res = await fetch("/api/runs", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getApiHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify(payload),
       });
 
       if (!res.ok) {
         clearActiveTimer();
+        if (res.status === 429) {
+          let detailMsg = "Bạn đã hết lượt dùng thử miễn phí hôm nay. Hãy dán Gemini API Key cá nhân (BYOK) trong Cài đặt để tiếp tục.";
+          try {
+            const errBody = await res.json();
+            if (errBody && errBody.detail) detailMsg = String(errBody.detail);
+          } catch (_) {}
+          showToast(detailMsg, "warn", 5500);
+          throw new Error(detailMsg);
+        }
         throw new Error("HTTP " + res.status);
       }
       const data = await res.json();
+      if (data && data.quota_mode === "qwen_fallback") {
+        showToast(
+          data.quota_notice || "Đã hết lượt Gemini miễn phí hôm nay — đang dự phòng mượt bằng Qwen3-32B trên Modal L4.",
+          "info",
+          4800
+        );
+      }
+      if (typeof refreshByokQuotaBadge === "function") {
+        refreshByokQuotaBadge();
+      }
       state.activeRunId = data.id;
       pendingSubmission = null;
       if (submission.cancelRequested) {
@@ -4020,6 +4398,7 @@ document.addEventListener("DOMContentLoaded", () => {
             else localStorage.removeItem(feedbackKey);
           } catch (_) {}
           syncFeedbackButtons(next);
+          submitRunFeedback(data && data.id, next);
           if (next) showToast("Cảm ơn đánh giá hữu ích của bạn!", "success", 2000);
         });
       }
@@ -4031,6 +4410,7 @@ document.addEventListener("DOMContentLoaded", () => {
             else localStorage.removeItem(feedbackKey);
           } catch (_) {}
           syncFeedbackButtons(next);
+          submitRunFeedback(data && data.id, next);
           if (next) showToast("Đã ghi nhận phản hồi để cải thiện độ chính xác.", "info", 2200);
         });
       }
@@ -7271,21 +7651,76 @@ document.addEventListener("DOMContentLoaded", () => {
     attachDrag(sidecarResizer, "right");
   }
 
+  const mobileDrawerBackdrop = document.getElementById("mobileDrawerBackdrop");
+  const mobileSheetBackdrop = document.getElementById("mobileSheetBackdrop");
+  const mobileSidebarCloseBtn = document.getElementById("mobileSidebarCloseBtn");
+  const mobileTopbarBrand = document.getElementById("mobileTopbarBrand");
+
+  function isCompactViewport() {
+    return typeof window !== "undefined" && Number(window.innerWidth || 0) > 0 && window.innerWidth <= 1024;
+  }
+
+  function isPhoneViewport() {
+    return typeof window !== "undefined" && Number(window.innerWidth || 0) > 0 && window.innerWidth <= 768;
+  }
+
+  function closeSidebarDrawer() {
+    if (!sidebar || sidebar.classList.contains("collapsed")) return;
+    sidebar.classList.add("collapsed");
+    document.body.classList.add("sidebar-collapsed");
+    if (toggleSidebarBtn) toggleSidebarBtn.classList.remove("active");
+    const rdmSbBtn = document.getElementById("rdmToggleSidebarBtn");
+    if (rdmSbBtn) rdmSbBtn.classList.remove("active");
+    syncMobileDrawerBackdrop();
+  }
+
+  function closeSidecarDrawer() {
+    if (!sidecar || sidecar.classList.contains("collapsed")) return;
+    sidecar.classList.add("collapsed");
+    if (toggleSidecarBtn) toggleSidecarBtn.classList.remove("active");
+    syncSidecarResizerVisibility();
+    syncMobileDrawerBackdrop();
+  }
+
+  function syncMobileDrawerBackdrop() {
+    const compact = isCompactViewport();
+    const sidebarOpen = Boolean(compact && sidebar && !sidebar.classList.contains("collapsed"));
+    const sidecarOpen = Boolean(compact && sidecar && !sidecar.classList.contains("collapsed"));
+    const popoverSheetOpen = Boolean(isPhoneViewport() && agentMatrixPopover && agentMatrixPopover.classList.contains("open"));
+    if (typeof document !== "undefined" && document.body && document.body.classList) {
+      document.body.classList.toggle("mobile-sheet-open", popoverSheetOpen);
+    }
+    if (mobileSheetBackdrop) {
+      mobileSheetBackdrop.setAttribute("aria-hidden", popoverSheetOpen ? "false" : "true");
+    }
+    if (!mobileDrawerBackdrop) return;
+    const showBackdrop = sidebarOpen || sidecarOpen;
+    mobileDrawerBackdrop.classList.toggle("visible", showBackdrop);
+    mobileDrawerBackdrop.setAttribute("aria-hidden", showBackdrop ? "false" : "true");
+  }
+
   function openSidecar() {
     if (sidecar) {
+      if (isCompactViewport()) closeSidebarDrawer();
       sidecar.classList.remove("collapsed");
       if (toggleSidecarBtn) toggleSidecarBtn.classList.add("active");
       syncSidecarResizerVisibility();
+      syncMobileDrawerBackdrop();
     }
   }
 
   function toggleSidecar() {
     if (!sidecar) return;
+    const willOpen = sidecar.classList.contains("collapsed");
+    if (willOpen && isCompactViewport()) {
+      closeSidebarDrawer();
+    }
     const isNowCollapsed = sidecar.classList.toggle("collapsed");
     if (toggleSidecarBtn) {
       toggleSidecarBtn.classList.toggle("active", !isNowCollapsed);
     }
     syncSidecarResizerVisibility();
+    syncMobileDrawerBackdrop();
     if (!isNowCollapsed) {
       if (pendingSidecarPdfTarget && pendingSidecarPdfTarget.docId) {
         const { docId, pageNo } = pendingSidecarPdfTarget;
@@ -7301,6 +7736,11 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function toggleSidebar() {
     if (sidebar) {
+      const willOpen = sidebar.classList.contains("collapsed");
+      if (willOpen && isCompactViewport()) {
+        closeSidecarDrawer();
+        if (agentMatrixPopover) agentMatrixPopover.classList.remove("open");
+      }
       const isNowCollapsed = sidebar.classList.toggle("collapsed");
       document.body.classList.toggle("sidebar-collapsed", isNowCollapsed);
       if (toggleSidebarBtn) {
@@ -7310,11 +7750,15 @@ document.addEventListener("DOMContentLoaded", () => {
       if (rdmSbBtn) {
         rdmSbBtn.classList.toggle("active", !isNowCollapsed);
       }
+      syncMobileDrawerBackdrop();
     }
   }
 
-  // Initial sync for panel buttons & pane resizers
+  // Initial sync for panel buttons & pane resizers (auto-collapse sidebar drawer on tablet/mobile)
   if (sidebar) {
+    if (isCompactViewport()) {
+      sidebar.classList.add("collapsed");
+    }
     const sbCollapsed = sidebar.classList.contains("collapsed");
     document.body.classList.toggle("sidebar-collapsed", sbCollapsed);
     if (toggleSidebarBtn) toggleSidebarBtn.classList.toggle("active", !sbCollapsed);
@@ -7325,14 +7769,154 @@ document.addEventListener("DOMContentLoaded", () => {
     toggleSidecarBtn.classList.toggle("active", !sidecar.classList.contains("collapsed"));
   }
   initPaneResizers();
+  syncMobileDrawerBackdrop();
 
   if (toggleSidebarBtn) toggleSidebarBtn.addEventListener("click", toggleSidebar);
   if (toggleSidecarBtn) toggleSidecarBtn.addEventListener("click", toggleSidecar);
+  if (mobileSidebarCloseBtn) {
+    mobileSidebarCloseBtn.addEventListener("click", closeSidebarDrawer);
+  }
+  if (mobileDrawerBackdrop) {
+    mobileDrawerBackdrop.addEventListener("click", () => {
+      closeSidebarDrawer();
+      closeSidecarDrawer();
+      if (agentMatrixPopover) agentMatrixPopover.classList.remove("open");
+      syncMobileDrawerBackdrop();
+    });
+  }
+  if (mobileSheetBackdrop) {
+    mobileSheetBackdrop.addEventListener("click", () => {
+      if (agentMatrixPopover) agentMatrixPopover.classList.remove("open");
+      syncMobileDrawerBackdrop();
+    });
+  }
   if (closeSidecarBtn) {
     closeSidecarBtn.addEventListener("click", () => {
-      if (sidecar) sidecar.classList.add("collapsed");
-      if (toggleSidecarBtn) toggleSidecarBtn.classList.remove("active");
-      syncSidecarResizerVisibility();
+      closeSidecarDrawer();
+    });
+  }
+
+  // VisualViewport tracking for iOS Safari / Android mobile soft keyboards + responsive PDF sidecar auto-refit
+  if (typeof window !== "undefined") {
+    const syncMobilePlaceholder = () => {
+      if (!promptInput) return;
+      if (isPhoneViewport()) {
+        promptInput.placeholder = "Hỏi về tài liệu hoặc gõ / chọn lệnh...";
+      } else {
+        promptInput.placeholder = "Đặt câu hỏi nghiên cứu về tài liệu... (Gõ / để mở danh sách lệnh nhanh: /tom-tat, /so-sanh...)";
+      }
+    };
+    syncMobilePlaceholder();
+
+    let vvRafId = 0;
+    const syncVisualViewportNow = () => {
+      vvRafId = 0;
+      try {
+        const rootStyle = document.documentElement.style;
+        if (!isCompactViewport()) {
+          rootStyle.removeProperty("--vvh");
+          rootStyle.removeProperty("--vvt");
+          if (document.body && document.body.classList) {
+            document.body.classList.remove("mobile-keyboard-open");
+          }
+          return;
+        }
+        const vv = window.visualViewport;
+        if (vv && vv.height > 180) {
+          const vvh = Math.round(vv.height);
+          const vvt = Math.max(0, Math.round(vv.offsetTop || 0));
+          rootStyle.setProperty("--vvh", `${vvh}px`);
+          rootStyle.setProperty("--vvt", `${vvt}px`);
+          const layoutH = Number(window.innerHeight || 0);
+          const activeTag = document.activeElement && document.activeElement.tagName
+            ? document.activeElement.tagName.toLowerCase()
+            : "";
+          const inputFocused = activeTag === "textarea" || activeTag === "input";
+          const kbOpen = Boolean(
+            (layoutH > 0 && (layoutH - vvh) > 110) ||
+            (inputFocused && vvh < 560 && isPhoneViewport())
+          );
+          if (document.body && document.body.classList) {
+            document.body.classList.toggle("mobile-keyboard-open", kbOpen);
+          }
+        } else {
+          rootStyle.removeProperty("--vvh");
+          rootStyle.setProperty("--vvt", "0px");
+          if (document.body && document.body.classList) {
+            document.body.classList.remove("mobile-keyboard-open");
+          }
+        }
+      } catch (_) {}
+    };
+
+    const syncVisualViewportHeight = () => {
+      if (vvRafId) return;
+      if (typeof requestAnimationFrame === "function") {
+        vvRafId = requestAnimationFrame(syncVisualViewportNow);
+      } else {
+        syncVisualViewportNow();
+      }
+    };
+
+    if (window.visualViewport && typeof window.visualViewport.addEventListener === "function") {
+      window.visualViewport.addEventListener("resize", syncVisualViewportHeight);
+      window.visualViewport.addEventListener("scroll", syncVisualViewportHeight);
+      syncVisualViewportNow();
+    }
+
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("focusin", (e) => {
+        if (!isCompactViewport()) return;
+        const tag = e.target && e.target.tagName ? e.target.tagName.toLowerCase() : "";
+        if (tag === "textarea" || tag === "input") {
+          const settle = () => {
+            try { if (window.scrollY > 0) window.scrollTo(0, 0); } catch (_) {}
+            syncVisualViewportNow();
+          };
+          setTimeout(settle, 60);
+          setTimeout(settle, 260);
+        }
+      });
+      document.addEventListener("focusout", () => {
+        if (!isCompactViewport()) return;
+        setTimeout(() => {
+          try { window.scrollTo(0, 0); } catch (_) {}
+          syncVisualViewportNow();
+        }, 120);
+      });
+    }
+
+    let responsiveResizeTimer = null;
+    let lastResponsiveWidth = Number(window.innerWidth || 0);
+    const handleResponsiveViewportChange = () => {
+      syncMobilePlaceholder();
+      syncVisualViewportHeight();
+      syncMobileDrawerBackdrop();
+      const curW = Number(window.innerWidth || 0);
+      if (Math.abs(curW - lastResponsiveWidth) >= 24) {
+        lastResponsiveWidth = curW;
+        if (responsiveResizeTimer) clearTimeout(responsiveResizeTimer);
+        responsiveResizeTimer = setTimeout(() => {
+          responsiveResizeTimer = null;
+          if (
+            pdfAutoFitMode &&
+            currentPdfDoc &&
+            currentPdfUrl &&
+            sidecar &&
+            !sidecar.classList.contains("collapsed")
+          ) {
+            renderPdfWithHighlight(currentPdfUrl, highlightedPdfPage || currentPdfPage, currentHighlightPhrase, {
+              regions: currentHighlightRegions,
+              figureBox: currentFigureBox,
+              forceRebuild: true,
+            });
+          }
+        }, 220);
+      }
+    };
+    window.addEventListener("resize", handleResponsiveViewportChange);
+    window.addEventListener("orientationchange", () => {
+      setTimeout(handleResponsiveViewportChange, 180);
     });
   }
 
@@ -7342,8 +7926,13 @@ document.addEventListener("DOMContentLoaded", () => {
     state.activeRunId = null;
     localStorage.removeItem("researchdesk_active_run");
     localStorage.removeItem("researchdesk_active_session");
+    if (isCompactViewport()) closeSidebarDrawer();
     switchWorkspaceView("research");
     resetToWelcomeScreen();
+  }
+
+  if (mobileTopbarBrand) {
+    mobileTopbarBrand.addEventListener("click", returnToHomeScreen);
   }
 
   // Click Logo / Brand -> Return to main Welcome screen
@@ -7424,10 +8013,18 @@ document.addEventListener("DOMContentLoaded", () => {
 
         const res = await fetch("/api/documents/upload", {
           method: "POST",
+          headers: getApiHeaders(),
           body: formData,
         });
 
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (!res.ok) {
+          let detail = `HTTP ${res.status}`;
+          try {
+            const errJson = await res.json();
+            if (errJson && errJson.detail) detail = errJson.detail;
+          } catch (_) {}
+          throw new Error(detail);
+        }
         const data = await res.json();
         
         await loadDocuments();
@@ -7451,26 +8048,36 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  // ==================== 9. MODEL POPOVER ====================
+  // ==================== 9. MODEL POPOVER (TOP-LEVEL PORTAL) ====================
+  // Portal #agentMatrixPopover & #mobileSheetBackdrop directly onto document.body so they sit cleanly
+  // above .winter-snow-cap, #winter-snow-canvas, and .input-dock-mono backdrop-filter stacking contexts.
+  if (mobileSheetBackdrop && mobileSheetBackdrop.parentElement !== document.body) {
+    document.body.appendChild(mobileSheetBackdrop);
+  }
+  if (agentMatrixPopover && agentMatrixPopover.parentElement !== document.body) {
+    document.body.appendChild(agentMatrixPopover);
+  }
+
   function positionAgentMatrixPopover() {
     if (!agentMatrixPopover || !agentMatrixPopover.classList.contains("open")) return;
-    agentMatrixPopover.style.left = "0px";
-    agentMatrixPopover.style.width = "";
-    const canvasEl = document.getElementById("mainCanvas");
-    const anchorRect = modelDropdownBtn.getBoundingClientRect();
-    const availTop = Math.max(240, anchorRect.top - 22);
-    agentMatrixPopover.style.maxHeight = `${Math.min(620, Math.floor(availTop))}px`;
-    if (canvasEl) {
-      const cRect = canvasEl.getBoundingClientRect();
-      const targetW = Math.max(340, Math.min(486, Math.floor(cRect.width - 28)));
-      agentMatrixPopover.style.width = `${targetW}px`;
-      const popRect = agentMatrixPopover.getBoundingClientRect();
-      if (popRect.right > cRect.right - 12) {
-        const shift = popRect.right - (cRect.right - 12);
-        const maxShift = Math.max(0, anchorRect.left - (cRect.left + 12));
-        agentMatrixPopover.style.left = `${-Math.min(shift, maxShift)}px`;
-      }
+    if (isPhoneViewport()) {
+      agentMatrixPopover.style.left = "";
+      agentMatrixPopover.style.bottom = "";
+      agentMatrixPopover.style.top = "";
+      agentMatrixPopover.style.width = "";
+      agentMatrixPopover.style.maxHeight = "";
+      return;
     }
+    const anchorRect = modelDropdownBtn.getBoundingClientRect();
+    const targetW = Math.max(360, Math.min(486, Math.floor(window.innerWidth - 28)));
+    const clampedLeft = Math.max(12, Math.min(anchorRect.left, window.innerWidth - targetW - 12));
+    const bottomPx = Math.max(12, Math.round(window.innerHeight - anchorRect.top + 12));
+    const availTop = Math.max(260, anchorRect.top - 24);
+    agentMatrixPopover.style.top = "auto";
+    agentMatrixPopover.style.left = `${Math.round(clampedLeft)}px`;
+    agentMatrixPopover.style.bottom = `${bottomPx}px`;
+    agentMatrixPopover.style.width = `${targetW}px`;
+    agentMatrixPopover.style.maxHeight = `${Math.min(640, Math.floor(availTop))}px`;
   }
 
   if (modelDropdownBtn && agentMatrixPopover) {
@@ -7478,11 +8085,21 @@ document.addEventListener("DOMContentLoaded", () => {
       e.stopPropagation();
       agentMatrixPopover.classList.toggle("open");
       if (agentMatrixPopover.classList.contains("open")) {
+        if (isCompactViewport()) {
+          closeSidebarDrawer();
+          closeSidecarDrawer();
+        }
+        if (isPhoneViewport()) {
+          agentMatrixPopover.scrollTop = 0;
+        }
         positionAgentMatrixPopover();
         updateGeminiUsageBadge();
         checkKaggleStatus();
-        checkOllamaStatus();
+        if (!state.cloudServerMode) {
+          checkOllamaStatus();
+        }
       }
+      syncMobileDrawerBackdrop();
     });
 
     window.addEventListener("resize", () => {
@@ -7491,21 +8108,87 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     });
 
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && agentMatrixPopover.classList.contains("open")) {
+        agentMatrixPopover.classList.remove("open");
+        syncMobileDrawerBackdrop();
+      }
+    });
+
     if (closePopoverBtn) {
       closePopoverBtn.addEventListener("click", (e) => {
         e.stopPropagation();
         agentMatrixPopover.classList.remove("open");
+        syncMobileDrawerBackdrop();
       });
     }
 
     document.addEventListener("click", (e) => {
       if (!agentMatrixPopover.contains(e.target) && !modelDropdownBtn.contains(e.target)) {
-        agentMatrixPopover.classList.remove("open");
+        if (agentMatrixPopover.classList.contains("open")) {
+          agentMatrixPopover.classList.remove("open");
+          syncMobileDrawerBackdrop();
+        }
       }
     });
   }
 
-  // ==================== 10. SYSTEM CONFIG & KAGGLE ====================
+  // ==================== 10. SYSTEM CONFIG & CLOUD SERVER MODE ====================
+  const CLOUD_ALLOWED_MODES = new Set(["hybrid", "gemini"]);
+
+  function sanitizeCloudMode(mode) {
+    const clean = (mode || "").toLowerCase().trim();
+    if (clean === "gemini" || clean === "api") return "gemini";
+    return "hybrid";
+  }
+
+  function applyCloudServerModeUI(isCloud) {
+    state.cloudServerMode = Boolean(isCloud);
+    if (document.body) {
+      document.body.classList.toggle("cloud-server-mode", state.cloudServerMode);
+    }
+    if (agentMatrixPopover) {
+      agentMatrixPopover.classList.toggle("cloud-server-mode", state.cloudServerMode);
+    }
+    if (!state.cloudServerMode) return;
+
+    // Physically strip non-cloud options from per-agent <select> so iOS Safari native wheel pickers
+    // ONLY show the 2 server-supported modes (Hybrid Modal GPU + Gemini, and Gemini API).
+    document.querySelectorAll(".agent-model-select").forEach(select => {
+      const prevVal = select.value;
+      Array.from(select.options).forEach(opt => {
+        if (!CLOUD_ALLOWED_MODES.has(opt.value)) {
+          opt.remove();
+        }
+      });
+      Array.from(select.options).forEach(opt => {
+        if (opt.value === "hybrid") {
+          opt.disabled = false;
+          opt.textContent = "Hybrid (Modal GPU + Gemini)";
+        } else if (opt.value === "gemini") {
+          opt.disabled = false;
+          opt.textContent = "Gemini API";
+        }
+      });
+      // Reorder so Hybrid appears first, then Gemini API
+      const hybridOpt = Array.from(select.options).find(o => o.value === "hybrid");
+      if (hybridOpt && select.firstElementChild !== hybridOpt) {
+        select.insertBefore(hybridOpt, select.firstElementChild);
+      }
+      select.value = sanitizeCloudMode(prevVal);
+    });
+
+    const helpEl = document.getElementById("kaggleConfigHelp");
+    if (helpEl) {
+      helpEl.textContent =
+        "Cụm GPU L4 Serverless trên Modal: Qwen3-Embedding-8B · Reranker-4B LoRA · XLM-R NLI · Qwen3-32B (ngủ $0 khi rảnh).";
+    }
+    const hybridQuickSub = document.getElementById("hybridQuickSub");
+    if (hybridQuickSub) {
+      hybridQuickSub.textContent = "Modal GPU + Gemini";
+    }
+  }
+
   function updateModelOptionsAvailability(isKaggleOnline, isGeminiOnline, isOllamaOnline) {
     if (isKaggleOnline !== undefined) state.isKaggleOnline = Boolean(isKaggleOnline);
     if (isGeminiOnline !== undefined) state.isGeminiOnline = Boolean(isGeminiOnline);
@@ -7523,13 +8206,15 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     });
 
-    // Hybrid luôn khả dụng (tự điều phối Kaggle GPU khi Online, hoặc Gemini API + CPU cục bộ khi GPU tắt)
+    // Hybrid luôn khả dụng (tự điều phối Modal/Kaggle GPU khi Online, hoặc Gemini API dự phòng khi GPU ngủ)
     const hybridBtn = document.querySelector('.quick-select-btn[data-mode="hybrid"]');
     if (hybridBtn) {
       hybridBtn.classList.remove("mode-offline-dimmed");
-      hybridBtn.title = state.isKaggleOnline
-        ? "Hybrid (Kaggle GPU + Gemini/CPU — Đang sẵn sàng đầy đủ)"
-        : "Hybrid (Tự động chuyển sang Gemini API + CPU cục bộ khi Kaggle GPU tắt)";
+      hybridBtn.title = state.cloudServerMode
+        ? "Hybrid tối ưu (Kết hợp Gemini API + cụm GPU Modal L4: Qwen3-8B, Reranker-4B LoRA, XLM-R NLI, Qwen3-32B)"
+        : (state.isKaggleOnline
+            ? "Hybrid (Kaggle GPU + Gemini/CPU — Đang sẵn sàng đầy đủ)"
+            : "Hybrid (Tự động chuyển sang Gemini API + CPU cục bộ khi Kaggle GPU tắt)");
     }
 
     // Cập nhật trạng thái GPU Max (Khi Online nhưng chưa tiến hành hoán đổi VRAM sang 32B)
@@ -7583,7 +8268,9 @@ document.addEventListener("DOMContentLoaded", () => {
           opt.disabled = false;
           opt.dataset.connected = "true";
           opt.classList.remove("model-option-disabled");
-          opt.textContent = state.isKaggleOnline ? "Hybrid (GPU + API)" : "Hybrid (API + CPU)";
+          opt.textContent = state.cloudServerMode
+            ? "Hybrid (Modal GPU + Gemini)"
+            : (state.isKaggleOnline ? "Hybrid (GPU + API)" : "Hybrid (API + CPU)");
         } else if (opt.value === "cpu_max") {
           opt.disabled = !state.isOllamaOnline;
           if (!state.isOllamaOnline) {
@@ -7597,7 +8284,11 @@ document.addEventListener("DOMContentLoaded", () => {
           }
         } else if (opt.value === "gemini") {
           opt.disabled = false;
-          if (!isGeminiOnline) {
+          if (state.cloudServerMode) {
+            opt.dataset.connected = "true";
+            opt.classList.remove("model-option-disabled");
+            opt.textContent = "Gemini API";
+          } else if (!isGeminiOnline) {
             opt.dataset.connected = "false";
             opt.classList.add("model-option-disabled");
             if (!opt.textContent.includes("(Chưa kết nối)")) {
@@ -7618,8 +8309,12 @@ document.addEventListener("DOMContentLoaded", () => {
       // Tự động fallback nhẹ nếu option GPU thuần hiện tại đang bị disabled (giữ nguyên rag_preferred_mode)
       const curOpt = select.options[select.selectedIndex];
       if (curOpt && curOpt.disabled) {
-        const preferred = localStorage.getItem("rag_preferred_mode");
-        select.value = preferred === "hybrid" ? "hybrid" : "cpu_min";
+        if (state.cloudServerMode) {
+          select.value = "hybrid";
+        } else {
+          const preferred = localStorage.getItem("rag_preferred_mode");
+          select.value = preferred === "hybrid" ? "hybrid" : "cpu_min";
+        }
       }
     });
 
@@ -7652,10 +8347,14 @@ document.addEventListener("DOMContentLoaded", () => {
     if (selects.length > 0) {
       const firstVal = selects[0].value;
       if (firstVal && selects.every(s => s.value === firstVal)) {
-        return firstVal;
+        return state.cloudServerMode ? sanitizeCloudMode(firstVal) : firstVal;
       }
     }
-    return localStorage.getItem("rag_preferred_mode") || "cpu_min";
+    const stored = localStorage.getItem("rag_preferred_mode");
+    if (state.cloudServerMode) {
+      return sanitizeCloudMode(stored || "hybrid");
+    }
+    return stored || "cpu_min";
   }
 
   function syncModelLabelsFromDropdowns() {
@@ -7730,6 +8429,14 @@ document.addEventListener("DOMContentLoaded", () => {
 
   async function checkOllamaStatus() {
     if (!ollamaToggleBtn) return false;
+    if (state.publicDemoMode && !state.adminAccess) {
+      state.isOllamaOnline = false;
+      ollamaToggleBtn.className = "split-action-btn offline";
+      ollamaToggleBtn.innerHTML = '<span class="action-text">OFF</span>';
+      ollamaToggleBtn.title = "CPU Max cục bộ tắt trong chế độ Demo Cloud.";
+      updateModelOptionsAvailability(state.isKaggleOnline, state.isGeminiOnline, false);
+      return false;
+    }
     try {
       const res = await fetch("/api/config/local-cpu/test");
       const data = await res.json();
@@ -7794,29 +8501,172 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  async function refreshByokQuotaBadge() {
+    const badge = document.getElementById("byokQuotaBadge");
+    if (!badge) return;
+    const hasByok = Boolean(getStoredByokGeminiKey());
+    try {
+      const res = await fetch("/api/config/quota-status", {
+        cache: "no-store",
+        headers: getApiHeaders(),
+      });
+      if (!res.ok) return;
+      const q = await res.json();
+      badge.classList.remove("byok-active", "fallback-active");
+      if (hasByok || q.byok_active_in_request) {
+        badge.textContent = "Đang dùng Key cá nhân (Không giới hạn)";
+        badge.classList.add("byok-active");
+        return;
+      }
+      if (Number(q.daily_limit) > 0) {
+        const rem = Number(q.remaining_free_today ?? 0);
+        if (rem > 0) {
+          badge.textContent = `Key máy chủ (còn ${rem}/${q.daily_limit} lượt hôm nay)`;
+        } else if (q.qwen_fallback_available) {
+          badge.textContent = "Hết lượt miễn phí • Dự phòng Qwen3-32B";
+          badge.classList.add("fallback-active");
+        } else {
+          badge.textContent = `Hết lượt miễn phí (0/${q.daily_limit})`;
+          badge.classList.add("fallback-active");
+        }
+      } else {
+        badge.textContent = "Key máy chủ";
+      }
+    } catch (_) {
+      if (hasByok) {
+        badge.textContent = "Đang dùng Key cá nhân (Không giới hạn)";
+        badge.classList.add("byok-active");
+      }
+    }
+  }
+
+  function initByokAndWarmupControls() {
+    const byokInput = document.getElementById("byokGeminiKeyInput");
+    const toggleBtn = document.getElementById("toggleByokVisBtn");
+    const saveByokBtn = document.getElementById("saveByokBtn");
+    const clearByokBtn = document.getElementById("clearByokBtn");
+    const warmupBtn = document.getElementById("warmupGpuBtn");
+
+    if (byokInput) {
+      byokInput.value = getStoredByokGeminiKey();
+    }
+    if (toggleBtn && byokInput) {
+      toggleBtn.addEventListener("click", () => {
+        const showing = byokInput.type === "text";
+        byokInput.type = showing ? "password" : "text";
+        toggleBtn.textContent = showing ? "Hiện" : "Ẩn";
+      });
+    }
+    if (saveByokBtn && byokInput) {
+      saveByokBtn.addEventListener("click", () => {
+        const val = (byokInput.value || "").trim();
+        if (!val) {
+          showToast("Vui lòng dán Gemini API Key (hoặc bấm Xóa để dùng lại key máy chủ).", "warn", 3000);
+          return;
+        }
+        if (val.length < 20 || /\s/.test(val)) {
+          showToast("Định dạng Gemini API Key chưa hợp lệ (không có khoảng trắng, tối thiểu 20 ký tự).", "warn", 3400);
+          return;
+        }
+        try {
+          localStorage.setItem(BYOK_STORAGE_KEY, val);
+        } catch (_) {}
+        showToast("Đã lưu Gemini API Key cá nhân trên trình duyệt (chỉ dùng cho lượt hỏi của bạn).", "success", 3200);
+        refreshByokQuotaBadge();
+      });
+    }
+    if (clearByokBtn && byokInput) {
+      clearByokBtn.addEventListener("click", () => {
+        byokInput.value = "";
+        try {
+          localStorage.removeItem(BYOK_STORAGE_KEY);
+        } catch (_) {}
+        showToast("Đã xóa Gemini API Key cá nhân — quay lại dùng key máy chủ.", "info", 2800);
+        refreshByokQuotaBadge();
+      });
+    }
+    if (warmupBtn) {
+      warmupBtn.addEventListener("click", async () => {
+        warmupBtn.disabled = true;
+        const prev = warmupBtn.textContent;
+        warmupBtn.textContent = "Đang thức...";
+        showToast("Đang đánh thức GPU L4 trên Modal (~30–60 giây lần đầu)...", "info", 4500);
+        try {
+          const res = await fetch("/api/remote/warmup", {
+            method: "POST",
+            headers: getApiHeaders(),
+          });
+          const data = await res.json();
+          if (res.ok && data.is_online) {
+            state.isKaggleOnline = true;
+            if (kaggleStatusBadge) {
+              kaggleStatusBadge.textContent = "Online";
+              kaggleStatusBadge.className = "kaggle-status-badge online";
+            }
+            updateModelOptionsAvailability(true, state.isGeminiOnline, state.isOllamaOnline);
+            showToast(`GPU L4 đã sẵn sàng sau ${data.elapsed_seconds || "?"}s!`, "success", 3200);
+          } else {
+            showToast(data.detail || "GPU server chưa sẵn sàng.", "warn", 4000);
+          }
+        } catch (err) {
+          showToast("Không đánh thức được GPU server: " + err.message, "error", 3800);
+        } finally {
+          warmupBtn.textContent = prev;
+          warmupBtn.disabled = false;
+        }
+      });
+    }
+  }
+
+  let backgroundPollingStarted = false;
+
   async function loadSystemConfig() {
     try {
       const res = await fetch("/api/config");
       const config = await res.json();
 
-      if (config.remote_worker && config.remote_worker !== "Local API") {
+      state.serverlessRemote = Boolean(config.serverless_remote);
+      if (config.public_demo_mode) {
+        state.publicDemoMode = true;
+      }
+      const isCloudServer = Boolean(config.cloud_server_mode || config.serverless_remote || config.public_demo_mode);
+      applyCloudServerModeUI(isCloudServer);
+
+      if (config.remote_worker && config.remote_worker !== "Local API" && kaggleUrlInput) {
         kaggleUrlInput.value = config.remote_worker;
       }
 
+      // Public Demo Mode UI guard: hide admin-only config edits & bulk deletions for guests
+      if (state.publicDemoMode && !state.adminAccess) {
+        if (kaggleUrlInput) kaggleUrlInput.disabled = true;
+        if (saveKaggleBtn) saveKaggleBtn.hidden = true;
+        if (clearAllHistoryBtn) clearAllHistoryBtn.hidden = true;
+        if (deleteDocsBtn) deleteDocsBtn.hidden = true;
+        const noticeEl = document.getElementById("publicDemoNotice");
+        if (noticeEl) noticeEl.hidden = false;
+      }
+
+      initByokAndWarmupControls();
       await checkKaggleStatus();
-      // Tự động kiểm tra lại khi người dùng quay lại tab trình duyệt
-      window.addEventListener("focus", () => {
-        checkKaggleStatus();
-        checkOllamaStatus();
-      });
 
-      // Heartbeat kiểm tra định kỳ mỗi 15 giây
-      setInterval(() => {
-        checkKaggleStatus();
+      // Zero-Idle-Burn: NEVER run background 15s polling loops on Modal Serverless / Public Cloud
+      // (otherwise an idle browser tab would keep WebApp CPU or GPU L4 awake 24/7).
+      const allowBackgroundPolling = !state.serverlessRemote && !state.publicDemoMode;
+      if (allowBackgroundPolling && !backgroundPollingStarted) {
+        backgroundPollingStarted = true;
+        window.addEventListener("focus", () => {
+          checkKaggleStatus();
+          checkOllamaStatus();
+        });
+        setInterval(() => {
+          checkKaggleStatus();
+          checkOllamaStatus();
+        }, 15000);
+        setInterval(updateGeminiUsageBadge, 15000);
         checkOllamaStatus();
-      }, 15000);
-      checkOllamaStatus();
-
+      } else if (!state.publicDemoMode && !state.cloudServerMode) {
+        checkOllamaStatus();
+      }
 
       // Khôi phục cấu hình từng Agent (Tùy biến) nếu người dùng đã chỉnh tay, ngược lại khôi phục preset chung
       let restoredCustom = false;
@@ -7828,37 +8678,58 @@ document.addEventListener("DOMContentLoaded", () => {
             document.querySelectorAll(".agent-model-select").forEach(select => {
               const key = select.dataset.agent;
               let val = parsed[key];
-              if (val === "gpu_ft" || val === "kaggle_fn" || val === "fn" || val === "ft") {
-                val = "gpu_finetune";
-              }
-              if (val === "gpu_max" && !isGpuMaxActive) {
-                val = state.isKaggleOnline ? "gpu_finetune" : "hybrid";
+              if (state.cloudServerMode) {
+                val = sanitizeCloudMode(val);
+              } else {
+                if (val === "gpu_ft" || val === "kaggle_fn" || val === "fn" || val === "ft") {
+                  val = "gpu_finetune";
+                }
+                if (val === "gpu_max" && !isGpuMaxActive) {
+                  val = state.isKaggleOnline ? "gpu_finetune" : "hybrid";
+                }
               }
               if (val && Array.from(select.options).some(o => o.value === val)) {
                 select.value = val;
               }
             });
             syncModelLabelsFromDropdowns();
-            await fetch("/api/config/agents", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ agent_modes: getSelectedAgentModes() }),
-            });
+            if (state.cloudServerMode) {
+              try {
+                if (isCustomAgentMix()) {
+                  localStorage.setItem("rag_custom_agent_modes", JSON.stringify(getSelectedAgentModes()));
+                } else {
+                  localStorage.removeItem("rag_custom_agent_modes");
+                  localStorage.setItem("rag_preferred_mode", getCurrentSelectedMode());
+                }
+              } catch (_) {}
+            }
+            if (!state.publicDemoMode || state.adminAccess) {
+              await fetch("/api/config/agents", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ agent_modes: getSelectedAgentModes() }),
+              });
+            }
             restoredCustom = true;
           }
         }
       } catch (_) {}
       if (!restoredCustom) {
         let savedMode = localStorage.getItem("rag_preferred_mode") || "hybrid";
-        if (savedMode === "gpu_ft" || savedMode === "kaggle_fn" || savedMode === "fn" || savedMode === "ft") {
-          savedMode = "gpu_finetune";
-        }
-        if (savedMode === "gpu_max" && !isGpuMaxActive) {
-          savedMode = state.isKaggleOnline ? "gpu_finetune" : "hybrid";
+        if (state.cloudServerMode) {
+          savedMode = sanitizeCloudMode(savedMode);
+        } else {
+          if (savedMode === "gpu_ft" || savedMode === "kaggle_fn" || savedMode === "fn" || savedMode === "ft") {
+            savedMode = "gpu_finetune";
+          }
+          if (savedMode === "gpu_max" && !isGpuMaxActive) {
+            savedMode = state.isKaggleOnline ? "gpu_finetune" : "hybrid";
+          }
         }
         await setAllAgentsMode(savedMode);
       }
       await updateGeminiUsageBadge();
+      await refreshByokQuotaBadge();
     } catch (e) {
       console.warn("Failed to load /api/config:", e);
     }
@@ -7877,8 +8748,13 @@ document.addEventListener("DOMContentLoaded", () => {
         const activeMode = (data.active_mode || (data.raw_health && data.raw_health.active_mode) || "").toLowerCase();
         isGpuMaxActive = Boolean(activeMode === "gpu_max");
         if (kaggleStatusBadge) {
-          kaggleStatusBadge.textContent = "Online";
-          kaggleStatusBadge.className = "kaggle-status-badge online";
+          if (data.standby) {
+            kaggleStatusBadge.textContent = "Standby ($0)";
+            kaggleStatusBadge.className = "kaggle-status-badge online standby";
+          } else {
+            kaggleStatusBadge.textContent = "Online";
+            kaggleStatusBadge.className = "kaggle-status-badge online";
+          }
         }
         updateGpuMutualExclusionUI(isGpuMaxActive);
         updateModelOptionsAvailability(true, state.isGeminiOnline, state.isOllamaOnline);
@@ -8010,11 +8886,35 @@ document.addEventListener("DOMContentLoaded", () => {
       const origHtml = autoSelectBestBtn.innerHTML;
       autoSelectBestBtn.innerHTML = `
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
-        <span>Đang phân tích...</span>
+        <span>Đang tối ưu...</span>
       `;
       autoSelectBestBtn.disabled = true;
 
       try {
+        // Trên Modal Cloud Server: Cấu hình tối ưu nhất luôn là Hybrid (Modal GPU L4 + Gemini API)
+        if (state.cloudServerMode) {
+          await setAllAgentsMode("hybrid");
+          if (!state.publicDemoMode || state.adminAccess) {
+            try {
+              await fetch("/api/config/agents/auto-select", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({}),
+              });
+            } catch (_) {}
+          }
+          autoSelectBestBtn.innerHTML = `
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"></polyline></svg>
+            <span>Đã tối ưu!</span>
+          `;
+          showToast(
+            "Đã áp dụng cấu hình tối ưu nhất: Hybrid (Modal GPU L4: Qwen3-8B · Reranker-4B LoRA · XLM-R NLI · Qwen3-32B + Gemini API).",
+            "success",
+            3600
+          );
+          return;
+        }
+
         const res = await fetch("/api/config/agents/auto-select", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -8068,6 +8968,9 @@ document.addEventListener("DOMContentLoaded", () => {
   async function setAllAgentsMode(mode) {
     let canonMode = mode;
     if (canonMode === "kaggle_fn" || canonMode === "fn" || canonMode === "gpu_ft" || canonMode === "ft") canonMode = "gpu_finetune";
+    if (state.cloudServerMode) {
+      canonMode = sanitizeCloudMode(canonMode);
+    }
     try {
       localStorage.setItem("rag_preferred_mode", canonMode);
       localStorage.removeItem("rag_custom_agent_modes");
@@ -8081,13 +8984,17 @@ document.addEventListener("DOMContentLoaded", () => {
         if (matchingOpt) select.value = matchingOpt.value;
       }
       if (!select.value) {
-        select.value = "cpu_min";
+        select.value = state.cloudServerMode ? "hybrid" : "cpu_min";
       }
       agentModes[agentKey] = select.value;
     });
 
     syncModelLabelsFromDropdowns();
     updateGeminiUsageBadge();
+
+    if (state.publicDemoMode && !state.adminAccess) {
+      return;
+    }
 
     try {
       await fetch("/api/config/agents", {
@@ -8347,6 +9254,10 @@ document.addEventListener("DOMContentLoaded", () => {
           localStorage.setItem("rag_preferred_mode", mode);
         }
       } catch (_) {}
+
+      if (state.publicDemoMode && !state.adminAccess) {
+        return;
+      }
 
       try {
         await fetch("/api/config/agents", {
@@ -8733,8 +9644,8 @@ document.addEventListener("DOMContentLoaded", () => {
       .replace(/\[<code class="mono-code">(?:INSUFFICIENT_EVIDENCE|NOT_FOUND_IN_DOCUMENT)<\/code>\]/gi, '<span class="status-pill status-pill-warn">Chưa đủ bằng chứng</span>')
       .replace(/\[<code class="mono-code">CLARIFICATION_NEEDED<\/code>\]/gi, '<span class="status-pill status-pill-info">Cần làm rõ</span>');
 
-    // 4. Headers (ensure newline separation even if glued to previous sentence)
-    html = html.replace(/([^\n])\s*(#{1,4}\s+[^\n]+)/g, '$1\n\n$2\n');
+    // 4. Headers (ensure newline separation even if glued to previous sentence, without splitting ##/###/####)
+    html = html.replace(/([^\n#])\s*(#{1,4}\s+[^\n]+)/g, '$1\n\n$2\n');
     html = html.replace(/^#### (.*$)/gim, '<h4 class="chat-h4">$1</h4>');
     html = html.replace(/^### (.*$)/gim, '<h3 class="chat-h3">$1</h3>');
     html = html.replace(/^## (.*$)/gim, '<h2 class="chat-h2">$1</h2>');
@@ -8906,10 +9817,10 @@ document.addEventListener("DOMContentLoaded", () => {
     const isRangeInput = tag === "input" && String(tgt.type || "").toLowerCase() === "range";
     const isEditable = tag === "input" || tag === "textarea" || tag === "select" || Boolean(tgt && tgt.isContentEditable);
     if (e.key === "Escape") {
-      if (sidecar) sidecar.classList.add("collapsed");
-      if (toggleSidecarBtn) toggleSidecarBtn.classList.remove("active");
-      syncSidecarResizerVisibility();
+      closeSidecarDrawer();
+      if (isCompactViewport()) closeSidebarDrawer();
       if (agentMatrixPopover) agentMatrixPopover.classList.remove("open");
+      syncMobileDrawerBackdrop();
       return;
     }
     if (isEditable || isRangeInput) return;
@@ -9317,8 +10228,9 @@ document.addEventListener("DOMContentLoaded", () => {
       if (!response.ok) throw new Error("Authentication status unavailable");
       const auth = await response.json();
       if (auth.authenticated) {
-        logoutButton.hidden = auth.dev_mode;
-        setInterval(updateGeminiUsageBadge, 15000);
+        state.publicDemoMode = Boolean(auth.public_demo_mode);
+        state.adminAccess = auth.admin_access !== undefined ? Boolean(auth.admin_access) : !state.publicDemoMode;
+        logoutButton.hidden = Boolean(auth.dev_mode || auth.public_demo_mode);
         await init();
         return;
       }
@@ -9627,7 +10539,11 @@ function initSlashCommandsAutosuggest({ textarea, container, onAction }) {
     const match = before.match(/(?:^|\s)\/([a-zA-Z0-9_-]*)$/);
     if (match) {
       const query = match[1].toLowerCase();
+      const isCloud = Boolean(document.body && document.body.classList.contains("cloud-server-mode"));
       const filtered = SLASH_COMMANDS.filter(c => {
+        if (isCloud && (c.action === "set_mode_cpu_min" || c.action === "set_mode_cpu_max")) {
+          return false;
+        }
         const cmdClean = c.cmd.replace(/^\//, "").toLowerCase();
         const lbl = c.label.toLowerCase();
         const d = c.desc.toLowerCase();

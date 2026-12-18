@@ -2,17 +2,36 @@
 <html lang="vi">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" id="metaThemeColor" content="#ffffff">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="ResearchDesk">
+  <meta name="mobile-web-app-capable" content="yes">
   <title>ResearchDesk — Trợ Lý Nghiên Cứu Đa Tác Tử</title>
-  <link rel="icon" type="image/svg+xml" href="assets/icons/medicine-icon-svgrepo-com.svg?v=20261106_flat_sticker_v3">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("researchdesk_color_theme");
+        if (saved === "dark") {
+          document.documentElement.setAttribute("data-theme", "dark");
+          var m = document.getElementById("metaThemeColor");
+          if (m) m.setAttribute("content", "#0b0f19");
+        }
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="manifest" href="assets/manifest.webmanifest?v=20261218_wave71_dark_mode_readability_fix">
+  <link rel="icon" type="image/svg+xml" href="assets/icons/researchdesk-logo.svg?v=20261218_wave71_dark_mode_readability_fix">
+  <link rel="apple-touch-icon" href="assets/icons/researchdesk-logo.svg?v=20261218_wave71_dark_mode_readability_fix">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=STIX+Two+Text:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500;1,600;1,700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
   <link rel="stylesheet" href="assets/vendor/pdf_viewer.min.css">
-  <link rel="stylesheet" href="assets/css/style.css?v=20261216_wave61_nli_conf_badge">
-  <link rel="stylesheet" href="assets/css/agent-motion.css?v=20261214_wave60_bilingual_fix">
-  <link rel="stylesheet" href="assets/css/motion-workspace.css?v=20261214_wave60_bilingual_fix">
+  <link rel="stylesheet" href="assets/css/style.css?v=20261218_wave71_dark_mode_readability_fix">
+  <link rel="stylesheet" href="assets/css/agent-motion.css?v=20261218_wave71_dark_mode_readability_fix">
+  <link rel="stylesheet" href="assets/css/motion-workspace.css?v=20261218_wave71_dark_mode_readability_fix">
 </head>
 <body>
   <!-- Antigravity Interactive Background Canvas -->
@@ -20,22 +39,28 @@
   <canvas id="winter-snow-canvas" aria-hidden="true"></canvas>
 
   <div class="workspace-layout">
+    <div class="mobile-drawer-backdrop" id="mobileDrawerBackdrop" aria-hidden="true"></div>
 
     <!-- 1. LEFT SIDEBAR (ANTIGRAVITY 2.0 MINIMALIST) -->
     <aside class="sidebar-panel" id="sidebar">
       <div class="sidebar-header">
         <div class="brand-badge" id="brandHomeBtn" role="button" tabindex="0" title="Về giao diện chính ResearchDesk" aria-label="Về giao diện chính ResearchDesk">
           <div class="brand-icon" title="Về giao diện chính ResearchDesk">
-            <img src="assets/icons/medicine-icon-svgrepo-com.svg?v=20261106_flat_sticker_v3" alt="ResearchDesk Logo" class="brand-logo-img">
+            <img src="assets/icons/researchdesk-logo.svg?v=20261218_wave71_dark_mode_readability_fix" alt="ResearchDesk Logo" class="brand-logo-img">
           </div>
           <span class="brand-title">ResearchDesk</span>
         </div>
-        <button class="new-chat-pill-btn" id="newChatBtn" title="Cuộc trò chuyện mới (Ctrl+K)">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 5v14M5 12h14"/>
-          </svg>
-          <span>Mới</span>
-        </button>
+        <div class="sidebar-header-right">
+          <button class="new-chat-pill-btn" id="newChatBtn" title="Cuộc trò chuyện mới (Ctrl+K)">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 5v14M5 12h14"/>
+            </svg>
+            <span>Mới</span>
+          </button>
+          <button type="button" class="icon-btn-ghost mobile-sidebar-close-btn" id="mobileSidebarCloseBtn" title="Đóng thanh bên" aria-label="Đóng thanh lịch sử và tài liệu">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
       </div>
 
       <!-- NỬA TRÊN: LỊCH SỬ ĐOẠN CHAT (CHỈ HIỂN THỊ TIÊU ĐỀ GỌN GÀNG Y NHƯ THẬT) -->
@@ -158,6 +183,10 @@
 
       <!-- Unified Top Canvas Header (Zero overlap at any pane width, prevents text bleed behind tabs) -->
       <header class="canvas-top-bar" id="canvasTopBar">
+        <button type="button" class="mobile-topbar-brand" id="mobileTopbarBrand" title="Về giao diện chính ResearchDesk" aria-label="Về giao diện chính ResearchDesk">
+          <img src="assets/icons/researchdesk-logo.svg?v=20261218_wave71_dark_mode_readability_fix" alt="" width="22" height="22">
+          <span>ResearchDesk</span>
+        </button>
         <!-- Segmented Workspace Switcher (Nghiên cứu | Sơ đồ Agent | Diễn hoạt PDF | Báo cáo) -->
         <nav class="workspace-view-switcher" id="researchViewSwitcher" aria-label="Chuyển màn hình làm việc">
           <button type="button" class="view-switch-btn active" data-workspace-view="research" aria-pressed="true">
@@ -183,17 +212,79 @@
 
         <!-- Top-Right Panel Controls (Khối điều khiển bố cục góc cao bên phải) -->
         <div class="canvas-top-right-bar" id="canvasTopRightBar">
-          <button class="layout-toggle-btn active" id="winterFrostToggleBtn" title="Tuyết nhẹ (1) -> Vừa (2) -> Dày nhanh (3) -> Tắt">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <line x1="12" y1="2" x2="12" y2="22"></line>
-              <path d="M17 5l-5 4-5-4"></path>
-              <path d="M17 19l-5-4-5 4"></path>
-              <line x1="2" y1="12" x2="22" y2="12"></line>
-              <path d="M5 7l4 5-4 5"></path>
-              <path d="M19 7l-4 5 4 5"></path>
+          <button type="button" class="layout-toggle-btn" id="themeToggleBtn" title="Chuyển giao diện Sáng / Tối" aria-label="Chuyển giao diện Sáng hoặc Tối">
+            <svg class="theme-icon-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
             </svg>
-            <span class="winter-level-badge" id="winterLevelBadge">1</span>
+            <svg class="theme-icon-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="5"></circle>
+              <line x1="12" y1="1" x2="12" y2="3"></line>
+              <line x1="12" y1="21" x2="12" y2="23"></line>
+              <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line>
+              <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line>
+              <line x1="1" y1="12" x2="3" y2="12"></line>
+              <line x1="21" y1="12" x2="23" y2="12"></line>
+              <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line>
+              <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>
+            </svg>
           </button>
+          <div class="season-control-anchor" id="seasonControlAnchor">
+            <button type="button" class="layout-toggle-btn active" id="winterFrostToggleBtn" aria-expanded="false" aria-haspopup="true" title="Chọn hiệu ứng 4 mùa (Đông · Xuân · Thu · Mưa) &amp; cường độ">
+              <span class="season-btn-icon" id="seasonBtnIcon" aria-hidden="true">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <line x1="12" y1="2" x2="12" y2="22"></line>
+                  <path d="M17 5l-5 4-5-4"></path>
+                  <path d="M17 19l-5-4-5 4"></path>
+                  <line x1="2" y1="12" x2="22" y2="12"></line>
+                  <path d="M5 7l4 5-4 5"></path>
+                  <path d="M19 7l-4 5 4 5"></path>
+                </svg>
+              </span>
+              <span class="winter-level-badge" id="winterLevelBadge">1</span>
+            </button>
+            <div class="season-popover" id="seasonThemePopover" role="dialog" aria-label="Tùy chỉnh hiệu ứng mùa và giao diện">
+              <div class="season-popover-head">
+                <span class="season-popover-title">Hiệu ứng &amp; Giao diện</span>
+                <button type="button" class="season-popover-close" id="closeSeasonPopoverBtn" aria-label="Đóng bảng hiệu ứng">×</button>
+              </div>
+              <div class="season-section-label">Chọn mùa</div>
+              <div class="season-grid" role="radiogroup" aria-label="Chọn hiệu ứng mùa">
+                <button type="button" class="season-option-btn active" data-season="winter" aria-pressed="true">
+                  <span class="season-swatch swatch-winter" aria-hidden="true">❄</span>
+                  <span class="season-opt-text"><strong>Mùa Đông</strong><small>Tuyết &amp; băng giá</small></span>
+                </button>
+                <button type="button" class="season-option-btn" data-season="spring" aria-pressed="false">
+                  <span class="season-swatch swatch-spring" aria-hidden="true">✿</span>
+                  <span class="season-opt-text"><strong>Mùa Xuân</strong><small>Hoa đào rơi</small></span>
+                </button>
+                <button type="button" class="season-option-btn" data-season="autumn" aria-pressed="false">
+                  <span class="season-swatch swatch-autumn" aria-hidden="true">🍂</span>
+                  <span class="season-opt-text"><strong>Mùa Thu</strong><small>Lá vàng rơi</small></span>
+                </button>
+                <button type="button" class="season-option-btn" data-season="rain" aria-pressed="false">
+                  <span class="season-swatch swatch-rain" aria-hidden="true">💧</span>
+                  <span class="season-opt-text"><strong>Mùa Mưa</strong><small>Hạt mưa rơi</small></span>
+                </button>
+              </div>
+              <div class="season-section-label">Cường độ hiệu ứng</div>
+              <div class="season-level-row" role="group" aria-label="Cường độ hiệu ứng">
+                <button type="button" class="season-level-btn" data-season-level="0">Tắt</button>
+                <button type="button" class="season-level-btn active" data-season-level="1">Nhẹ</button>
+                <button type="button" class="season-level-btn" data-season-level="2">Vừa</button>
+                <button type="button" class="season-level-btn" data-season-level="3">Mạnh</button>
+              </div>
+              <div class="season-section-label">Giao diện hiển thị</div>
+              <div class="season-theme-row" role="group" aria-label="Chế độ Sáng hoặc Tối">
+                <button type="button" class="season-theme-btn active" data-theme-choice="light">☀ Sáng</button>
+                <button type="button" class="season-theme-btn" data-theme-choice="dark">☾ Tối</button>
+              </div>
+              <div class="season-section-label">Hiệu ứng hạt trôi nền</div>
+              <div class="season-theme-row" role="group" aria-label="Bật hoặc tắt hiệu ứng hạt trôi nền">
+                <button type="button" class="season-bg-btn active" data-bg-motion="on" aria-pressed="true">✦ Bật</button>
+                <button type="button" class="season-bg-btn" data-bg-motion="off" aria-pressed="false">○ Tắt</button>
+              </div>
+            </div>
+          </div>
           <a class="layout-toggle-btn" href="/log/" target="_blank" rel="noopener noreferrer" title="Mở Terminal Log Hệ Thống (/log/)">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <polyline points="4 17 10 11 4 5"></polyline>
@@ -226,17 +317,11 @@
         <div class="welcome-hero" id="welcomeHero">
           <div class="hero-emblem-stack">
             <div class="hero-glyph" aria-hidden="true">
-              <span class="hero-glyph-ring"></span>
-              <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M12 2.5L20 7.2v9.6L12 21.5 4 16.8V7.2L12 2.5z"></path>
-                <path d="M12 21.5v-9.2"></path>
-                <path d="M20 7.2l-8 5.1-8-5.1"></path>
-                <circle cx="12" cy="12.3" r="1.5" fill="currentColor" stroke="none"></circle>
-              </svg>
+              <img src="assets/icons/researchdesk-logo.svg?v=20261218_wave71_dark_mode_readability_fix" alt="ResearchDesk" width="54" height="54" class="hero-brand-mark">
             </div>
             <div class="hero-eyebrow">
               <span class="hero-eyebrow-dot" aria-hidden="true"></span>
-              <span>Hệ thống 5 tác tử · Đối soát NLI · Trích dẫn PDF gốc</span>
+              <span>Đa tác tử · Đối soát NLI · Trích dẫn PDF gốc</span>
             </div>
           </div>
 
@@ -309,6 +394,18 @@
             </button>
           </div>
 
+          <div class="hero-demo-bar" id="heroDemoBar" aria-label="Trải nghiệm Demo tương tác">
+            <button type="button" class="hero-demo-primary-btn" id="launchShowcaseDemoBtn" title="Trải nghiệm trọn vẹn 7 Agent, Diễn hoạt PDF, Đối soát NLI và Báo cáo KaTeX ngay lập tức (0$ GPU)">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>
+              <span>Xem Demo tương tác</span>
+              <span class="hero-demo-free-pill">Miễn phí $0</span>
+            </button>
+            <button type="button" class="hero-demo-secondary-btn" id="seedLiveSamplePdfBtn" title="Nạp bài báo PDF mẫu Vaswani (2017) vào kho tài liệu để thử đặt câu hỏi AI thật ngay">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="12" y1="18" x2="12" y2="12"></line><line x1="9" y1="15" x2="15" y2="15"></line></svg>
+              <span>Nạp PDF mẫu hỏi AI thật</span>
+            </button>
+          </div>
+
           <div class="hero-pipeline-strip" aria-label="Đội ngũ tác tử chuyên môn">
             <span class="hero-agent-item"><i style="--dot:#7c3aed"></i>Scout</span>
             <span class="hero-agent-item"><i style="--dot:#0891b2"></i>Retrieval</span>
@@ -322,6 +419,7 @@
 
       <!-- 3. MINIMALIST CAPSULE INPUT DOCK (Tiêu chí 1, 2, 3, 4, 5) -->
       <div class="input-dock-wrapper">
+        <div class="mobile-sheet-backdrop" id="mobileSheetBackdrop" aria-hidden="true"></div>
         <div class="input-dock-mono">
           <canvas class="winter-snow-cap" id="winterSnowCap" aria-hidden="true"></canvas>
           <div class="winter-frost-overlay" aria-hidden="true">
@@ -350,8 +448,8 @@
 
               <!-- Pill Chọn Model Capsule Thuần Trắng Đen (Đã bỏ chấm xanh) -->
               <div class="model-selector-wrapper">
-                <button class="action-pill-btn" id="modelDropdownBtn" title="Cấu hình mô hình cho từng Agent &amp; GPU Kaggle">
-                  <span class="model-btn-text" id="activeModelLabel">CPU Min</span>
+                <button class="action-pill-btn" id="modelDropdownBtn" title="Cấu hình mô hình cho từng Agent &amp; GPU Server">
+                  <span class="model-btn-text" id="activeModelLabel">Hybrid</span>
                   <span class="gemini-pill-badge" id="geminiPillBadge" style="display: none;">0 / 1.500</span>
                   <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"></polyline></svg>
                 </button>
@@ -366,7 +464,7 @@
                     <div class="popover-header-actions">
                       <button class="auto-select-best-btn" id="autoSelectBestBtn" title="Tự động kiểm tra và cấu hình mô hình tối ưu nhất">
                         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
-                        <span>Tự động chọn tối ưu</span>
+                        <span>Tự động tối ưu</span>
                       </button>
                       <button class="popover-close-btn" id="closePopoverBtn" title="Đóng" aria-label="Đóng bảng cấu hình">
                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
@@ -378,14 +476,18 @@
                   <div class="quick-select-box">
                     <div class="quick-select-header">
                       <span class="quick-select-title">Chọn Nhanh Toàn Bộ Agent</span>
-                      <span class="quick-active-pill" id="quickActivePill">CPU Min</span>
+                      <span class="quick-active-pill" id="quickActivePill">Hybrid</span>
                     </div>
                     <div class="quick-btn-group">
+                      <button class="quick-select-btn" data-mode="hybrid" title="Áp dụng Hybrid (Kết hợp Gemini API + cụm GPU tốt nhất trên Modal)">
+                        <span class="quick-btn-name">Hybrid</span>
+                        <span class="quick-btn-sub" id="hybridQuickSub">Modal GPU + Gemini</span>
+                      </button>
                       <button class="quick-select-btn" data-mode="gemini" title="Áp dụng Gemini API cho toàn bộ 5 Agent">
                         <span class="quick-btn-name">Gemini API</span>
                         <span class="gemini-popover-badge" id="geminiPopoverBadge">0 / 1.500</span>
                       </button>
-                      <button class="quick-select-btn active" data-mode="cpu_min" title="Áp dụng CPU Min cho toàn bộ 5 Agent">
+                      <button class="quick-select-btn" data-mode="cpu_min" title="Áp dụng CPU Min cho toàn bộ 5 Agent">
                         CPU Min
                       </button>
                       <div class="quick-btn-split mode-offline-dimmed" id="cpuMaxSplit">
@@ -402,9 +504,6 @@
                       <button class="quick-select-btn mode-offline-dimmed" data-mode="gpu_max" title="Áp dụng GPU Max (Đại mô hình 32B AWQ TP=2) cho toàn bộ 5 Agent">
                         GPU Max
                       </button>
-                      <button class="quick-select-btn" data-mode="hybrid" title="Áp dụng Hybrid (Tự động kết hợp Kaggle GPU, Gemini API &amp; CPU cục bộ)">
-                        Hybrid
-                      </button>
                     </div>
 
                     <!-- Banner Thông Báo Độc Quyền VRAM khi chạy 32B -->
@@ -417,17 +516,41 @@
                     </div>
                   </div>
 
-                  <!-- Ô Điền Link Kaggle Tunnel (Cloudflare / Ngrok) -->
+                  <!-- Ô Điền Link GPU Inference Server (Modal / Kaggle) -->
                   <div class="kaggle-config-box">
                     <div class="kaggle-label-row">
-                      <label class="config-label" for="kaggleUrlInput">GPU Kaggle Tunnel (Cloudflare / Ngrok):</label>
+                      <label class="config-label" for="kaggleUrlInput">GPU Inference Server (Modal / Kaggle):</label>
                       <span class="kaggle-status-badge" id="kaggleStatusBadge">Offline</span>
                     </div>
                     <div class="kaggle-input-row">
-                      <input type="text" id="kaggleUrlInput" class="config-input" placeholder="https://xxxx.trycloudflare.com hoặc https://xxxx.ngrok-free.app">
+                      <input type="text" id="kaggleUrlInput" class="config-input" placeholder="https://xxxx--research-assist-specialistgateway-web.modal.run">
+                      <button type="button" class="config-secondary-btn" id="warmupGpuBtn" title="Đánh thức GPU L4 từ trạng thái ngủ $0">Đánh thức</button>
                       <button class="config-save-btn" id="saveKaggleBtn">Lưu</button>
                     </div>
-                    <div class="config-help">Kết nối cụm GPU Dual T4 trên Kaggle để tăng tốc độ suy luận.</div>
+                    <div class="config-help" id="kaggleConfigHelp">Kết nối GPU L4 Serverless trên Modal (ngủ $0 khi rảnh) hoặc Kaggle Dual T4.</div>
+                  </div>
+
+                  <!-- Ô nhập Gemini API Key cá nhân (BYOK — Tùy chọn) -->
+                  <div class="byok-config-box" id="byokConfigBox">
+                    <div class="kaggle-label-row">
+                      <label class="config-label" for="byokGeminiKeyInput">Gemini API Key cá nhân (BYOK — Tùy chọn):</label>
+                      <span class="byok-status-badge" id="byokQuotaBadge">Key máy chủ</span>
+                    </div>
+                    <div class="kaggle-input-row">
+                      <input type="password" id="byokGeminiKeyInput" class="config-input" autocomplete="off" spellcheck="false" placeholder="AIza... (lưu cục bộ trên trình duyệt của bạn)">
+                      <button type="button" class="config-secondary-btn" id="toggleByokVisBtn" title="Hiện / Ẩn API Key">Hiện</button>
+                      <button type="button" class="config-save-btn" id="saveByokBtn">Lưu</button>
+                      <button type="button" class="config-danger-btn" id="clearByokBtn" title="Xóa API Key cá nhân khỏi trình duyệt">Xóa</button>
+                    </div>
+                    <div class="config-help">
+                      Chỉ lưu trên trình duyệt của bạn, không lưu DB/log. Tạo key miễn phí tại
+                      <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Google AI Studio</a>
+                      để hỏi không giới hạn.
+                    </div>
+                  </div>
+
+                  <div class="public-demo-notice" id="publicDemoNotice" hidden>
+                    Chế độ Demo dùng chung — vui lòng không tải lên tài liệu bảo mật. Hết lượt miễn phí sẽ tự dự phòng sang Qwen3-32B (Modal L4).
                   </div>
 
                   <div class="matrix-divider"></div>
@@ -1013,6 +1136,13 @@
         </div>
       </div>
 
+      <!-- Mobile/Tablet 3-Mode Pane Switcher (PDF / Split / Report) -->
+      <div class="theatre-mobile-pane-bar" id="theatreMobilePaneBar" role="tablist" aria-label="Chế độ xem trên màn hình nhỏ">
+        <button type="button" class="theatre-mobile-pane-btn active" data-theatre-mobile-pane="pdf" role="tab" aria-selected="true">PDF &amp; Con trỏ Agent</button>
+        <button type="button" class="theatre-mobile-pane-btn" data-theatre-mobile-pane="split" role="tab" aria-selected="false">Chia đôi</button>
+        <button type="button" class="theatre-mobile-pane-btn" data-theatre-mobile-pane="report" role="tab" aria-selected="false">Báo cáo trực tiếp</button>
+      </div>
+
       <!-- 50/50 Split Cinema Theatre -->
       <div class="theatre-body" id="theatreSplitBody" style="display: none;">
         <!-- LEFT 50%: Continuous Original PDF with Multi-Page Overview, Camera Follow & Minimap Rail -->
@@ -1148,7 +1278,7 @@
             </svg>
           </button>
           <button type="button" class="rdm-brand" data-rdm-back-research="1" title="Quay lại Nghiên cứu">
-            <img src="assets/icons/medicine-icon-svgrepo-com.svg?v=20261106_flat_sticker_v3" alt="" class="rdm-brand-logo" width="24" height="24">
+            <img src="assets/icons/researchdesk-logo.svg?v=20261218_wave71_dark_mode_readability_fix" alt="" class="rdm-brand-logo" width="24" height="24">
             <span>ResearchDesk</span>
           </button>
         </div>
@@ -1174,6 +1304,22 @@
         </nav>
         <div class="rdm-topbar-right">
           <span class="rdm-status-chip" id="rdMotionStatusChip">Sẵn sàng</span>
+          <button type="button" class="rdm-tool-btn rdm-theme-toggle" id="rdmThemeToggleBtn" title="Chuyển giao diện Sáng / Tối" aria-label="Chuyển giao diện Sáng hoặc Tối">
+            <svg class="theme-icon-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+            </svg>
+            <svg class="theme-icon-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="5"></circle>
+              <line x1="12" y1="1" x2="12" y2="3"></line>
+              <line x1="12" y1="21" x2="12" y2="23"></line>
+              <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line>
+              <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line>
+              <line x1="1" y1="12" x2="3" y2="12"></line>
+              <line x1="21" y1="12" x2="23" y2="12"></line>
+              <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line>
+              <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>
+            </svg>
+          </button>
           <a class="rdm-tool-btn" href="/log/" target="_blank" rel="noopener noreferrer" title="Mở Terminal Log Hệ Thống (/log/)" aria-label="Mở Terminal Log Hệ Thống">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="4 17 10 11 4 5"></polyline>
@@ -1315,15 +1461,15 @@
 
   <div class="toast-container" id="toastContainer" aria-live="polite" aria-atomic="true"></div>
 
-  <script src="assets/js/antigravity-bg.js?v=20261214_wave60_bilingual_fix"></script>
-  <script src="assets/js/winter-frost.js?v=20261214_wave60_bilingual_fix"></script>
+  <script src="assets/js/antigravity-bg.js?v=20261218_wave71_dark_mode_readability_fix"></script>
+  <script src="assets/js/winter-frost.js?v=20261218_wave71_dark_mode_readability_fix"></script>
   <script src="assets/vendor/pdf.min.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
-  <script src="assets/js/agent-motion.js?v=20261214_wave60_bilingual_fix"></script>
-  <script src="assets/js/motion-art.js?v=20261214_wave60_bilingual_fix"></script>
-  <script src="assets/js/motion-session.js?v=20261214_wave60_bilingual_fix"></script>
-  <script src="assets/js/motion-playback.js?v=20261214_wave60_bilingual_fix"></script>
-  <script src="assets/js/motion-workspace.js?v=20261214_wave60_bilingual_fix"></script>
-  <script src="assets/js/app.js?v=20261216_wave61_nli_conf_badge"></script>
+  <script src="assets/js/agent-motion.js?v=20261218_wave71_dark_mode_readability_fix"></script>
+  <script src="assets/js/motion-art.js?v=20261218_wave71_dark_mode_readability_fix"></script>
+  <script src="assets/js/motion-session.js?v=20261218_wave71_dark_mode_readability_fix"></script>
+  <script src="assets/js/motion-playback.js?v=20261218_wave71_dark_mode_readability_fix"></script>
+  <script src="assets/js/motion-workspace.js?v=20261218_wave71_dark_mode_readability_fix"></script>
+  <script src="assets/js/app.js?v=20261218_wave71_dark_mode_readability_fix"></script>
 </body>
 </html>

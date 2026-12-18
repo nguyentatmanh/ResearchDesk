@@ -6402,12 +6402,18 @@
       });
     }
     if (els.toggleInspectorBtn && els.inspector) {
+      if (typeof window !== "undefined" && Number(window.innerWidth || 0) > 0 && window.innerWidth <= 1024) {
+        state.inspectorOpen = false;
+        els.inspector.classList.add("collapsed");
+        els.toggleInspectorBtn.classList.remove("active");
+      }
       els.toggleInspectorBtn.addEventListener("click", () => {
         state.inspectorOpen = !state.inspectorOpen;
         els.inspector.classList.toggle("collapsed", !state.inspectorOpen);
         els.toggleInspectorBtn.classList.toggle("active", state.inspectorOpen);
         setTimeout(() => {
           if (state.isVisible) {
+            if (state.autoFit) fitStageToViewport();
             redrawSvgConnectors();
             if (state.storyboard?.steps?.[state.currentIndex]) {
               animateCursorsForStep(state.storyboard.steps[state.currentIndex]);
@@ -6519,17 +6525,73 @@
       let panStartY = 0;
       let panScrollLeft = 0;
       let panScrollTop = 0;
+      const activePointers = new Map();
+      let pinchActive = false;
+      let pinchStartDist = 0;
+      let pinchStartZoom = 1;
+      let lastTapTs = 0;
+      let lastTapX = 0;
+      let lastTapY = 0;
+
+      const getPinchMetrics = () => {
+        const pts = Array.from(activePointers.values());
+        if (pts.length < 2) return null;
+        const dx = pts[1].x - pts[0].x;
+        const dy = pts[1].y - pts[0].y;
+        return {
+          dist: Math.max(10, Math.hypot(dx, dy)),
+          midX: (pts[0].x + pts[1].x) * 0.5,
+          midY: (pts[0].y + pts[1].y) * 0.5,
+        };
+      };
+
       els.stageScroll.addEventListener("pointerdown", (e) => {
-        if (e.button !== 0) return;
+        if (e.pointerType === "mouse" && e.button !== 0) return;
         if (e.target && e.target.closest && e.target.closest("button, a, select, input")) return;
-        panActive = true;
-        panMoved = false;
-        panStartX = e.clientX;
-        panStartY = e.clientY;
-        panScrollLeft = els.stageScroll.scrollLeft;
-        panScrollTop = els.stageScroll.scrollTop;
+        activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+        if (activePointers.size === 2) {
+          const metrics = getPinchMetrics();
+          if (metrics) {
+            pinchActive = true;
+            panActive = false;
+            panMoved = true;
+            pinchStartDist = metrics.dist;
+            pinchStartZoom = state.zoom || 1;
+            els.stageScroll.classList.remove("is-panning");
+          }
+          return;
+        }
+
+        if (activePointers.size === 1) {
+          pinchActive = false;
+          panActive = true;
+          panMoved = false;
+          panStartX = e.clientX;
+          panStartY = e.clientY;
+          panScrollLeft = els.stageScroll.scrollLeft;
+          panScrollTop = els.stageScroll.scrollTop;
+        }
       });
+
       els.stageScroll.addEventListener("pointermove", (e) => {
+        if (activePointers.has(e.pointerId)) {
+          activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        }
+
+        if (pinchActive && activePointers.size >= 2) {
+          const metrics = getPinchMetrics();
+          if (metrics && pinchStartDist > 0) {
+            const nextZoom = pinchStartZoom * (metrics.dist / pinchStartDist);
+            applyStageZoom(nextZoom, {
+              autoFit: false,
+              anchorClientX: metrics.midX,
+              anchorClientY: metrics.midY,
+            });
+          }
+          return;
+        }
+
         if (!panActive) return;
         const dx = e.clientX - panStartX;
         const dy = e.clientY - panStartY;
@@ -6543,10 +6605,56 @@
           els.stageScroll.scrollTop = panScrollTop - dy;
         }
       });
+
       const endPan = (e) => {
-        if (!panActive) return;
+        const wasTouch = e && e.pointerType === "touch";
+        const wasPanMoved = panMoved;
+        const wasPinch = pinchActive;
+        if (e && e.pointerId !== undefined) {
+          activePointers.delete(e.pointerId);
+        } else {
+          activePointers.clear();
+        }
+
+        if (activePointers.size < 2) {
+          pinchActive = false;
+        }
+        if (activePointers.size === 1) {
+          const remaining = Array.from(activePointers.values())[0];
+          panActive = true;
+          panStartX = remaining.x;
+          panStartY = remaining.y;
+          panScrollLeft = els.stageScroll.scrollLeft;
+          panScrollTop = els.stageScroll.scrollTop;
+          return;
+        }
+
+        // Double-tap on touch stage background toggles cleanly between Auto-Fit and 100% zoom
+        if (
+          wasTouch &&
+          !wasPanMoved &&
+          !wasPinch &&
+          e &&
+          !(e.target && e.target.closest && e.target.closest(".ams-station, .ams-hub, button, a, select, input"))
+        ) {
+          const now = Date.now();
+          if (now - lastTapTs < 320 && Math.hypot(e.clientX - lastTapX, e.clientY - lastTapY) < 42) {
+            lastTapTs = 0;
+            if (state.autoFit || state.zoom < 0.88) {
+              applyStageZoom(1, { autoFit: false, anchorClientX: e.clientX, anchorClientY: e.clientY });
+            } else {
+              fitStageToViewport();
+            }
+          } else {
+            lastTapTs = now;
+            lastTapX = e.clientX;
+            lastTapY = e.clientY;
+          }
+        }
+
+        if (!panActive && !wasPinch) return;
         panActive = false;
-        if (panMoved) {
+        if (wasPanMoved || wasPinch) {
           suppressNextClick = true;
           setTimeout(() => { suppressNextClick = false; }, 120);
         }
@@ -6563,6 +6671,18 @@
       }, true);
       els.stageScroll.addEventListener("pointerup", endPan);
       els.stageScroll.addEventListener("pointercancel", endPan);
+
+      if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+        window.addEventListener("orientationchange", () => {
+          setTimeout(() => {
+            if (!state.isVisible || !state.storyboard) return;
+            if (state.autoFit) fitStageToViewport();
+            redrawSvgConnectors();
+            const curStep = state.storyboard.steps[state.currentIndex];
+            if (curStep) animateCursorsForStep(curStep);
+          }, 180);
+        });
+      }
     }
 
     // Dynamic ResizeObserver so Auto-Fit, SVG connectors & cursor anchors NEVER misalign on resize!
@@ -12513,6 +12633,26 @@
     }
     if (els.layoutOverviewBtn) {
       els.layoutOverviewBtn.addEventListener("click", () => setPdfLayout("overview"));
+    }
+    const mobilePaneBar = document.getElementById("theatreMobilePaneBar");
+    if (mobilePaneBar && els.root) {
+      const setMobileTheatrePane = (pane) => {
+        const nextPane = (pane === "report" || pane === "split") ? pane : "pdf";
+        els.root.dataset.mobilePane = nextPane;
+        mobilePaneBar.querySelectorAll(".theatre-mobile-pane-btn").forEach((btn) => {
+          const isMatch = btn.dataset.theatreMobilePane === nextPane;
+          btn.classList.toggle("active", isMatch);
+          btn.setAttribute("aria-selected", isMatch ? "true" : "false");
+        });
+        if (nextPane !== "report") {
+          requestAnimationFrame(() => refreshSpatialAwareness());
+        }
+      };
+      const defaultMobilePane = (typeof window !== "undefined" && Number(window.innerWidth || 0) > 640) ? "split" : "pdf";
+      setMobileTheatrePane(defaultMobilePane);
+      mobilePaneBar.querySelectorAll(".theatre-mobile-pane-btn").forEach((btn) => {
+        btn.addEventListener("click", () => setMobileTheatrePane(btn.dataset.theatreMobilePane || "pdf"));
+      });
     }
     if (els.agentBar) {
       els.agentBar.querySelectorAll(".theatre-agent-chip").forEach((chip) => {
