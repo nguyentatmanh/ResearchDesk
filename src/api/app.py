@@ -51,7 +51,7 @@ from pydantic import BaseModel, Field
 
 
 
-from api import auth
+from api import auth, quota
 from api.citations import citation_references, format_run_evidence, hydrate_trace_pdf_targets
 from api.figures import answer_figures
 from api.research_runs import (
@@ -72,7 +72,7 @@ from api.sessions import (
 )
 from core.citation_audit import claim_text, get_citation_audit, published_claim_id
 from core.comparison_plan import DEFAULT_COMPARISON_TIMEOUT_SECONDS
-from core.config import RunConfig, run_defaults_lock, settings
+from core.config import RunConfig, is_modal_serverless_url, run_defaults_lock, settings, use_run_config
 from core.worker_observations import WORKER_INFERENCE_ACTION
 from core.token_usage import TOKEN_BUDGET_EXHAUSTED, TOKEN_USAGE_ACTION, TOKEN_USAGE_UNAVAILABLE
 
@@ -157,16 +157,22 @@ def health_check():
 @app.middleware("http")
 async def workspace_middleware(request: Request, call_next):
     path = request.url.path
+    # Issue/verify an anonymous HMAC-signed visitor cookie in public demo mode so every browser/device
+    # automatically gets its own isolated history & uploaded PDF workspace without any login screen.
+    if auth._public_demo_access():
+        auth.ensure_visitor_identity(request)
     if path == "/api" or path.startswith("/api/"):
         rejection = auth.check_api_access(request)
         response = rejection if rejection is not None else await call_next(request)
         response.headers["Cache-Control"] = "private, no-store"
+        auth.attach_visitor_cookie(request, response)
         return response
     response = await call_next(request)
     if request.url.path in {"/", "/index.html"} or request.url.path.startswith(("/web", "/assets")) or request.url.path.endswith((".js", ".css", ".html")):
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
         response.headers["Pragma"] = "no-cache"
         response.headers["Expires"] = "0"
+    auth.attach_visitor_cookie(request, response)
     return response
 
 
@@ -459,28 +465,77 @@ async def register_kaggle_tunnel(req: RegisterTunnelRequest, request: Request):
 
 
 @app.get("/api/config/remote-url/test")
-async def test_remote_url():
+async def test_remote_url(wake: bool = Query(default=False)):
     url = settings.REMOTE_INFERENCE_URL
     if not url:
-        return {"is_online": False, "details": "Chưa cấu hình URL Kaggle Worker."}
+        return {"is_online": False, "details": "Chưa cấu hình URL GPU Worker."}
+    if is_modal_serverless_url(url) and not wake:
+        return {
+            "is_online": True,
+            "standby": True,
+            "serverless": True,
+            "active_mode": "hybrid",
+            "details": "Modal L4 Serverless (Ngủ $0 khi rảnh — tự đánh thức khi đặt câu hỏi)",
+        }
     try:
         import httpx
-        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
-            resp = await client.get(f"{url}/health", headers=_remote_tunnel_headers())
+        req_timeout = 90.0 if is_modal_serverless_url(url) else 8.0
+        async with httpx.AsyncClient(timeout=req_timeout, follow_redirects=True) as client:
+            resp = await client.get(
+                f"{url}/health",
+                headers=_remote_tunnel_headers(getattr(settings, "REMOTE_INFERENCE_TOKEN", "")),
+            )
             ok, health_data, err_msg = _parse_remote_health_json(resp)
             if ok:
-                mw = health_data.get("model_worker") or health_data.get("active_mode") or "Kaggle Dual T4 Worker"
+                mw = health_data.get("model_worker") or health_data.get("active_mode") or health_data.get("pipeline") or "GPU Worker"
                 return {
                     "is_online": True,
-                    "details": f"Online - {health_data.get('gpu_count', 2)}x GPU ({mw})",
+                    "standby": False,
+                    "serverless": is_modal_serverless_url(url),
+                    "details": f"Online - {health_data.get('gpus_available', health_data.get('gpu_count', 2))}x GPU ({mw})",
                     "raw_health": health_data,
                 }
             return {"is_online": False, "details": err_msg}
     except Exception as e:
         err_s = str(e)
         if "getaddrinfo" in err_s.lower() or "name or service not known" in err_s.lower():
-            return {"is_online": False, "details": "DNS tunnel không phân giải được (link Cloudflare có thể đã lỗi/hết hạn — nên dùng ngrok)"}
+            return {"is_online": False, "details": "DNS tunnel không phân giải được (link Cloudflare có thể đã lỗi/hết hạn — nên dùng Modal hoặc ngrok)"}
         return {"is_online": False, "details": f"Không thể kết nối: {err_s[:80]}"}
+
+
+@app.post("/api/remote/warmup")
+async def warmup_remote_gpu(request: Request):
+    """Explicitly wake a sleeping Modal L4 GPU container with shared cooldown + daily anti-spam cap."""
+    url = settings.REMOTE_INFERENCE_URL
+    if not url:
+        raise HTTPException(status_code=400, detail="Chưa cấu hình REMOTE_INFERENCE_URL.")
+    warmup_decision = quota.evaluate_warmup_guard(request)
+    if not warmup_decision.allowed:
+        headers = {"Retry-After": str(warmup_decision.retry_after_seconds)} if warmup_decision.retry_after_seconds else None
+        raise HTTPException(status_code=429, detail=warmup_decision.detail, headers=headers)
+    try:
+        import httpx
+        t0 = datetime.datetime.now(datetime.timezone.utc)
+        async with httpx.AsyncClient(timeout=95.0, follow_redirects=True) as client:
+            resp = await client.get(
+                f"{url}/health",
+                headers=_remote_tunnel_headers(getattr(settings, "REMOTE_INFERENCE_TOKEN", "")),
+            )
+            ok, health_data, err_msg = _parse_remote_health_json(resp)
+            elapsed_s = round((datetime.datetime.now(datetime.timezone.utc) - t0).total_seconds(), 2)
+            if ok:
+                return {
+                    "status": "ready",
+                    "is_online": True,
+                    "elapsed_seconds": elapsed_s,
+                    "details": f"GPU sẵn sàng sau {elapsed_s}s",
+                    "health": health_data,
+                }
+            raise HTTPException(status_code=503, detail=err_msg or f"Worker trả về HTTP {resp.status_code}")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Không đánh thức được GPU server: {exc}")
 
 
 class RemoteSwitchModeRequest(BaseModel):
@@ -801,13 +856,125 @@ def get_system_capabilities():
 def get_gemini_usage():
     return get_gemini_usage_stats()
 
+def _load_model_registry() -> dict[str, Any]:
+    candidates = [
+        Path(settings.BASE_DIR).parent / "modal_deploy" / "model_registry.json",
+        Path("/app/modal_deploy/model_registry.json"),
+        Path("modal_deploy/model_registry.json"),
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                data = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except Exception as exc:
+                logger.warning("Failed reading model_registry.json at %s: %s", cand, exc)
+    return {"registry_version": "unknown", "models": {}}
+
+
+def _feedback_queue_path() -> Path:
+    data_dir = os.getenv("DATA_DIR", "").strip() or settings.DATA_DIR or os.path.join(settings.BASE_DIR, "data")
+    return Path(data_dir) / "feedback_queue.jsonl"
+
+
+@app.get("/api/config/quota-status")
+def get_quota_status(request: Request):
+    return quota.build_quota_status_payload(request)
+
+
+class FeedbackRequest(BaseModel):
+    run_id: str
+    rating: str = ""  # "like" | "dislike" | ""
+    comment: str = ""
+
+
+@app.post("/api/feedback")
+def submit_feedback(req: FeedbackRequest):
+    clean_run_id = (req.run_id or "").strip()
+    if not clean_run_id:
+        raise HTTPException(status_code=400, detail="run_id is required.")
+    clean_rating = (req.rating or "").strip().lower()
+    if clean_rating not in {"like", "dislike", ""}:
+        raise HTTPException(status_code=400, detail="rating must be 'like', 'dislike', or empty.")
+
+    run = db.get_run(clean_run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"Research run '{clean_run_id}' not found.")
+
+    v_status = run_verification_status(run) or ""
+    question = str(run.get("question") or "")
+    saved = db.upsert_user_feedback(
+        clean_run_id,
+        clean_rating,
+        comment=req.comment or "",
+        verification_status=str(v_status),
+        question=question,
+    )
+
+    if clean_rating:
+        rejected_summary = []
+        for item in (run.get("rejected_claims") or [])[:20]:
+            if isinstance(item, dict):
+                rejected_summary.append({
+                    "claim": str(item.get("claim") or item.get("text") or "")[:300],
+                    "verdict": str(item.get("verdict") or item.get("label") or ""),
+                    "reason": str(item.get("reason") or item.get("explanation") or "")[:300],
+                })
+        queue_entry = {
+            "run_id": clean_run_id,
+            "rating": clean_rating,
+            "comment": str(req.comment or "")[:1000],
+            "question": question[:1000],
+            "verification_status": str(v_status),
+            "verified_claims_count": len(run.get("verified_claims") or []),
+            "rejected_claims_count": len(run.get("rejected_claims") or []),
+            "rejected_claims": rejected_summary,
+            "created_at": saved["created_at"],
+        }
+        try:
+            qpath = _feedback_queue_path()
+            qpath.parent.mkdir(parents=True, exist_ok=True)
+            with qpath.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(queue_entry, ensure_ascii=False) + "\n")
+            db.notify_persistent_write("feedback_queue")
+        except Exception as exc:
+            logger.warning("Could not append to feedback_queue.jsonl: %s", exc)
+
+    return {"status": "ok", "feedback": saved}
+
+
+@app.get("/api/mlops/status")
+def get_mlops_status():
+    metrics = db.get_mlops_db_metrics()
+    registry = _load_model_registry()
+    qpath = _feedback_queue_path()
+    return {
+        "status": "ok",
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "registry_version": registry.get("registry_version", "unknown"),
+        "models": registry.get("models", {}),
+        "metrics": metrics,
+        "feedback_queue": {
+            "path": str(qpath),
+            "exists": qpath.is_file(),
+            "size_bytes": qpath.stat().st_size if qpath.is_file() else 0,
+        },
+        "serverless_remote": is_modal_serverless_url(settings.REMOTE_INFERENCE_URL),
+    }
+
+
 @app.get("/api/config")
 
 def get_config():
 
-    model_name = settings.DEFAULT_LLM_MODEL if settings.EXECUTION_MODE == "local_api" else "Qwen2.5-7B (Kaggle Dual T4)"
-
-    provider_name = "Google Gemini API" if settings.EXECUTION_MODE == "local_api" else "Kaggle Dual T4 GPU"
+    is_modal_cloud = is_modal_serverless_url(settings.REMOTE_INFERENCE_URL)
+    if is_modal_cloud:
+        model_name = "Hybrid (Modal GPU L4 + Gemini)"
+        provider_name = "Modal Serverless GPU + Google Gemini API"
+    else:
+        model_name = settings.DEFAULT_LLM_MODEL if settings.EXECUTION_MODE == "local_api" else "Qwen2.5-7B (Kaggle Dual T4)"
+        provider_name = "Google Gemini API" if settings.EXECUTION_MODE == "local_api" else "Kaggle Dual T4 GPU"
 
     return {
 
@@ -817,7 +984,15 @@ def get_config():
 
         "demo": False,
 
-        "auth_required": bool(auth.AUTH_SECRET_PASSWORD) or not auth.AUTH_DEV_MODE,
+        "auth_required": bool(auth.AUTH_SECRET_PASSWORD) or (not auth.AUTH_DEV_MODE and not auth._public_demo_access()),
+
+        "public_demo_mode": auth._public_demo_access(),
+
+        "serverless_remote": is_modal_cloud,
+
+        "cloud_server_mode": bool(is_modal_cloud or auth._public_demo_access()),
+
+        "byok_supported": True,
 
         "workflow_profile": "academic",
 
@@ -835,7 +1010,7 @@ def get_config():
 
         "remote_worker": settings.REMOTE_INFERENCE_URL or "Local API",
 
-        "max_upload_mb": 50,
+        "max_upload_mb": max(1, int(getattr(settings, "FREE_MAX_UPLOAD_MB", 100) or 100)),
 
         "features": {
 
@@ -916,6 +1091,29 @@ def set_agent_modes(req: SetAgentModesRequest):
 @app.post("/api/config/agents/auto-select")
 async def auto_select_best_models():
     """Tự động phân tích và kích hoạt mô hình tối ưu nhất cho từng Agent dựa trên hạ tầng thực tế."""
+    if is_modal_serverless_url(settings.REMOTE_INFERENCE_URL):
+        strategy = "modal_hybrid_optimal"
+        modes = {
+            "retrieval": "hybrid",
+            "reader": "hybrid",
+            "summarizer": "hybrid",
+            "factchecker": "hybrid",
+            "writer": "hybrid",
+        }
+        reason = (
+            "Đã kích hoạt cấu hình tối ưu nhất (Hybrid Modal L4 + Gemini): "
+            "Qwen3-Embedding-8B, Qwen3-Reranker-4B LoRA BF16, XLM-R Fact-Checker FP16, "
+            "Qwen3-32B Cross-Family Judge & Gemini API."
+        )
+        _set_run_defaults({}, agent_modes=modes)
+        return {
+            "status": "success",
+            "strategy": strategy,
+            "reason": reason,
+            "agent_modes": settings.get_all_agent_modes(),
+            "config": get_config(),
+        }
+
     kaggle_res = await test_remote_url()
     cpu_res = await test_local_cpu()
     has_gemini = bool(settings.GEMINI_API_KEY and len(settings.GEMINI_API_KEY) > 10)
@@ -1258,9 +1456,9 @@ def _format_doc(doc: dict[str, Any]) -> dict[str, Any]:
 
 @app.get("/api/documents")
 
-def list_documents():
-
-    return {"documents": [_format_doc(d) for d in db.list_documents()]}
+def list_documents(request: Request):
+    owner_id = auth.resolve_owner_scope(request)
+    return {"documents": [_format_doc(d) for d in db.list_documents(owner_id=owner_id)]}
 
 
 
@@ -1278,14 +1476,27 @@ def _check_document_version(path: str, expected: str | None, *, return_content=F
 
 
 @app.get("/api/documents/{doc_id}/file")
-def get_document_file(doc_id: str, sha256: str | None = None):
-    doc = db.get_document(doc_id)
-    if not doc or not os.path.exists(doc.get("path", "")):
+def get_document_file(request: Request, doc_id: str, sha256: str | None = None):
+    owner_id = auth.resolve_owner_scope(request)
+    doc = db.get_document(doc_id, owner_id=owner_id)
+    file_path = ""
+    name = ""
+    doc_type = ""
+    if doc and os.path.exists(doc.get("path", "")):
+        file_path = doc.get("path", "")
+        name = doc.get("name", "")
+        doc_type = doc.get("doc_type", "")
+    else:
+        from core.demo_showcase import DEMO_DOC_ID, DEMO_PDF_FILENAME, ensure_showcase_pdf
+
+        if doc_id == DEMO_DOC_ID:
+            demo_path = ensure_showcase_pdf()
+            if demo_path.is_file():
+                file_path = str(demo_path)
+                name = DEMO_PDF_FILENAME
+                doc_type = "pdf"
+    if not file_path or not os.path.exists(file_path):
         raise HTTPException(status_code=404, detail="Document file not found")
-    
-    file_path = doc.get("path", "")
-    name = doc.get("name", "")
-    doc_type = doc.get("doc_type", "")
 
     if name.endswith(".pdf") or file_path.endswith(".pdf") or doc_type == "pdf":
         media_type = "application/pdf"
@@ -1308,10 +1519,11 @@ def get_document_file(doc_id: str, sha256: str | None = None):
 
 
 @app.get("/api/documents/{doc_id}/figures/{figure_id}")
-def get_document_figure(doc_id: str, figure_id: str, sha256: str | None = None):
+def get_document_figure(request: Request, doc_id: str, figure_id: str, sha256: str | None = None):
     from core.pdf_figures import render_pdf_figure
 
-    doc = db.get_document(doc_id)
+    owner_id = auth.resolve_owner_scope(request)
+    doc = db.get_document(doc_id, owner_id=owner_id)
     path = (doc or {}).get("path") or ""
     if not doc or doc["id"] != doc_id or not path.lower().endswith(".pdf") or not os.path.isfile(path):
         raise HTTPException(status_code=404, detail="Source PDF not found")
@@ -1325,11 +1537,12 @@ def get_document_figure(doc_id: str, figure_id: str, sha256: str | None = None):
 
 
 @app.get("/api/documents/{doc_id}/crop")
-def get_document_region_crop(doc_id: str, page: int = 1, bbox: str = "", sha256: str | None = None):
+def get_document_region_crop(request: Request, doc_id: str, page: int = 1, bbox: str = "", sha256: str | None = None):
     """Renders an arbitrary unrotated `[x0,y0,x1,y1]` PDF region (equations, table cells, spans) as PNG."""
     from core.pdf_ingest import render_pdf_region_crop
 
-    doc = db.get_document(doc_id)
+    owner_id = auth.resolve_owner_scope(request)
+    doc = db.get_document(doc_id, owner_id=owner_id)
     path = (doc or {}).get("path") or ""
     if not doc or doc["id"] != doc_id or not path.lower().endswith(".pdf") or not os.path.isfile(path):
         raise HTTPException(status_code=404, detail="Source PDF not found")
@@ -1346,95 +1559,62 @@ def get_document_region_crop(doc_id: str, page: int = 1, bbox: str = "", sha256:
 
 
 
+@app.get("/api/demo/showcase")
+def get_interactive_showcase_demo():
+    """
+    Read-only Interactive Showcase Demo ($0 GPU, 0 API calls, 0 DB writes).
+    Returns a real 3-page academic PDF reference, 18-step Multi-Agent timeline,
+    pixel-exact PDF bounding boxes, NLI verdicts, and full KaTeX Vietnamese report.
+    """
+    from core.demo_showcase import build_interactive_showcase_payload
+
+    return build_interactive_showcase_payload()
+
+
 @app.post("/api/documents/demo")
+async def seed_demo_documents(request: Request):
+    """Seeds the real 3-page academic benchmark showcase PDF into the workspace catalog ($0 GPU)."""
+    import shutil
+    from core.demo_showcase import DEMO_DOC_ID, DEMO_PDF_FILENAME, ensure_showcase_pdf
+    from core.pdf_ingest import compute_file_sha256, get_ingest_manifest
+    from core.tools import load_or_parse_selected_pdf
 
-def seed_demo_documents():
+    owner_id = auth.resolve_owner_scope(request)
+    src_pdf = ensure_showcase_pdf()
+    os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
+    dest_path = os.path.join(settings.UPLOAD_DIR, DEMO_PDF_FILENAME)
+    if not os.path.isfile(dest_path) or os.path.getsize(dest_path) != os.path.getsize(src_pdf):
+        shutil.copy2(str(src_pdf), dest_path)
 
-    """Seeds foundational scientific benchmark papers into the workspace catalog."""
+    file_sha = await asyncio.to_thread(compute_file_sha256, dest_path)
+    parsed_chunks = await asyncio.to_thread(load_or_parse_selected_pdf, dest_path)
+    ingest_manifest = get_ingest_manifest(dest_path) or {}
+    ingest_status = str(ingest_manifest.get("status") or ("completed" if parsed_chunks else "failed"))
+    page_count = int(ingest_manifest.get("page_count") or max((int(c.get("page_no", 1)) for c in parsed_chunks), default=3))
 
-    demo_docs = [
-
-        {
-
-            "id": "doc_lora_2021",
-
-            "name": "Hu_et_al_2021_LoRA_Low_Rank_Adaptation.txt",
-
-            "text": "Low-Rank Adaptation, or LoRA, freezes the pre-trained model weights and injects trainable rank decomposition matrices into each layer of the Transformer architecture, greatly reducing the number of trainable parameters for downstream tasks. LoRA reduces memory usage significantly while matching full fine-tuning performance.",
-
-            "size": 1024500,
-
+    doc_info = db.save_document(
+        doc_id=DEMO_DOC_ID,
+        name=DEMO_PDF_FILENAME,
+        path=os.path.abspath(dest_path),
+        size=os.path.getsize(dest_path),
+        doc_type="pdf",
+        metadata={
+            "title": "Vaswani et al. (2017) — Attention Is All You Need",
+            "sha256": file_sha,
+            "ingest_status": ingest_status,
+            "page_count": page_count,
+            "chunk_count": len(parsed_chunks),
+            "is_demo": True,
         },
+        owner_id="shared",
+    )
+    await asyncio.to_thread(db.notify_persistent_write, "document_upload")
 
-        {
-
-            "id": "doc_qlora_2023",
-
-            "name": "Dettmers_et_al_2023_QLoRA_Efficient_Finetuning.txt",
-
-            "text": "QLoRA is an efficient finetuning approach that reduces memory usage enough to finetune a 65B parameter model on a single 48GB GPU while preserving full 16-bit finetuning task performance. QLoRA backpropagates gradients through a frozen, 4-bit quantized pretrained language model into Low Rank Adapters (LoRA).",
-
-            "size": 1820400,
-
-        },
-
-        {
-
-            "id": "doc_transformer_2017",
-
-            "name": "Vaswani_et_al_2017_Attention_Is_All_You_Need.txt",
-
-            "text": "The dominant sequence transduction models are based on complex recurrent or convolutional neural networks that include an encoder and a decoder. The Transformer is the first transduction model relying entirely on self-attention to compute representations of its input and output without using sequence-aligned RNNs or convolution.",
-
-            "size": 2215000,
-
-        },
-
-        {
-
-            "id": "doc_qasper_2021",
-
-            "name": "Dasigi_et_al_2021_QASPER_Benchmark.txt",
-
-            "text": "QASPER consists of 5,049 questions over 1,585 NLP papers. Each question is sought by an NLP practitioner who has not read the paper. Dense retrieval with BGE-large achieves a Hit@5 of 40.97% on QASPER dev benchmark.",
-
-            "size": 1540000,
-
-        },
-
-    ]
-
-
-
-    for d in demo_docs:
-
-        file_path = os.path.join(settings.UPLOAD_DIR, d["name"])
-
-        with open(file_path, "w", encoding="utf-8") as f:
-
-            f.write(d["text"])
-
-        actual_size = os.path.getsize(file_path)
-
-        db.save_document(
-
-            doc_id=d["id"],
-
-            name=d["name"],
-
-            path=os.path.abspath(file_path),
-
-            size=actual_size,
-
-            doc_type="text",
-
-            metadata={"title": d["name"], "chunks_count": 1},
-
-        )
-
-
-
-    return {"documents": [_format_doc(d) for d in db.list_documents()], "status": "seeded"}
+    return {
+        "documents": [_format_doc(d) for d in db.list_documents(owner_id=owner_id)],
+        "document": _format_doc(doc_info),
+        "status": "seeded",
+    }
 
 
 
@@ -1491,8 +1671,14 @@ def rebuild_documents():
 
 @app.post("/api/documents/upload")
 
-async def upload_document_api(file: UploadFile = File(...)):
-    """Upload PDF document through UI with real-time progress tracking."""
+async def upload_document_api(request: Request, file: UploadFile = File(...)):
+    """Upload PDF document through UI with real-time progress tracking and daily quota guards."""
+    owner_id = auth.resolve_owner_scope(request)
+    upload_decision = quota.evaluate_request_quota(request, category="upload", consume=True, owner_id=owner_id)
+    if not upload_decision.allowed:
+        hdrs = {"Retry-After": str(upload_decision.retry_after_seconds)} if upload_decision.retry_after_seconds else None
+        raise HTTPException(status_code=429, detail=upload_decision.detail, headers=hdrs)
+
     doc_id = f"doc_{uuid.uuid4().hex[:8]}"
     upload_id = doc_id
     _UPLOAD_STATUS[upload_id] = {"upload_id": upload_id, "status": "saving", "percent": 25}
@@ -1505,7 +1691,8 @@ async def upload_document_api(file: UploadFile = File(...)):
 
         file_path = os.path.join(settings.UPLOAD_DIR, f"{doc_id}_{safe_filename}")
 
-        max_upload_bytes = 100 * 1024 * 1024  # 100MB limit guard
+        max_upload_mb = max(1, int(getattr(settings, "FREE_MAX_UPLOAD_MB", 100) or 100))
+        max_upload_bytes = max_upload_mb * 1024 * 1024
         written = 0
         with open(file_path, "wb") as buffer:
             while True:
@@ -1517,7 +1704,10 @@ async def upload_document_api(file: UploadFile = File(...)):
                     buffer.close()
                     if os.path.exists(file_path):
                         os.remove(file_path)
-                    raise HTTPException(status_code=413, detail="Tệp tin vượt quá giới hạn cho phép (tối đa 100MB).")
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Tệp tin vượt quá giới hạn cho phép (tối đa {max_upload_mb}MB).",
+                    )
                 buffer.write(chunk)
 
         _UPLOAD_STATUS[upload_id] = {"upload_id": upload_id, "status": "indexing", "percent": 60}
@@ -1550,7 +1740,9 @@ async def upload_document_api(file: UploadFile = File(...)):
                 "pages_status": pages_status,
                 "extractor_version": ingest_manifest.get("extractor_version", ""),
             },
+            owner_id=owner_id or "shared",
         )
+        await asyncio.to_thread(db.notify_persistent_write, "document_upload")
         _UPLOAD_STATUS[upload_id] = {
             "upload_id": upload_id,
             "status": ingest_status,
@@ -1570,6 +1762,8 @@ async def upload_document_api(file: UploadFile = File(...)):
             "pages": pages_status,
             "upload_id": upload_id,
         }
+    except HTTPException:
+        raise
     except Exception as exc:
         _UPLOAD_STATUS[upload_id] = {"upload_id": upload_id, "status": "failed", "percent": 0, "error": str(exc)}
         raise HTTPException(status_code=500, detail=f"Upload failed: {exc}")
@@ -1678,9 +1872,9 @@ def get_upload_status(upload_id: str):
 
 @app.get("/api/runs")
 
-def list_runs():
-
-    return {"runs": [{**run, "run_manifest": get_run_manifest(run)} for run in db.list_runs()]}
+def list_runs(request: Request):
+    owner_id = auth.resolve_owner_scope(request)
+    return {"runs": [{**run, "run_manifest": get_run_manifest(run)} for run in db.list_runs(owner_id=owner_id)]}
 
 
 
@@ -1688,9 +1882,9 @@ def list_runs():
 
 @app.get("/api/runs/{run_id}")
 
-def get_run_status(run_id: str):
-
-    run_record = db.get_run(run_id)
+def get_run_status(request: Request, run_id: str):
+    owner_id = auth.resolve_owner_scope(request)
+    run_record = db.get_run(run_id, owner_id=owner_id)
 
     if not run_record:
 
@@ -1705,7 +1899,7 @@ def get_run_status(run_id: str):
     from core.worker_observations import PROVIDER_INFERENCE_ACTION
 
     raw_traces = run_record.get("reasoning_trace") or []
-    docs_for_run = db.list_documents() if (raw_traces or run_record.get("status") in ("completed", "failed")) else []
+    docs_for_run = db.list_documents(owner_id=owner_id) if (raw_traces or run_record.get("status") in ("completed", "failed")) else []
     run_file_versions = {}
     traces = hydrate_trace_pdf_targets(raw_traces, docs_for_run, file_versions=run_file_versions) if raw_traces else []
     review_round = 0
@@ -1972,8 +2166,10 @@ def get_run_status(run_id: str):
 
 @app.post("/api/runs/{run_id}/cancel")
 
-async def cancel_run(run_id: str):
-
+async def cancel_run(request: Request, run_id: str):
+    owner_id = auth.resolve_owner_scope(request)
+    if owner_id and not db.get_run(run_id, owner_id=owner_id):
+        raise HTTPException(status_code=404, detail="Run not found.")
     status = await research_runs.cancel(run_id)
     if status is None:
         raise HTTPException(status_code=404, detail="Run not found.")
@@ -1982,9 +2178,9 @@ async def cancel_run(run_id: str):
 
 @app.delete("/api/runs/{run_id}")
 
-def delete_run_endpoint(run_id: str):
-
-    success = db.delete_run(run_id)
+def delete_run_endpoint(request: Request, run_id: str):
+    owner_id = auth.resolve_owner_scope(request)
+    success = db.delete_run(run_id, owner_id=owner_id)
 
     if not success:
 
@@ -1997,12 +2193,14 @@ def delete_run_endpoint(run_id: str):
 
 @app.get("/api/runs/{run_id}/motion-events")
 def list_run_motion_events_endpoint(
+    request: Request,
     run_id: str,
     after_sequence: int = Query(default=0, ge=0),
     limit: int = Query(default=200, ge=1, le=500),
 ):
     """PR 6: Paginated persisted motion event history for reload replay & disconnect recovery."""
-    run_record = db.get_run(run_id)
+    owner_id = auth.resolve_owner_scope(request)
+    run_record = db.get_run(run_id, owner_id=owner_id)
     if not run_record:
         raise HTTPException(status_code=404, detail="Run not found.")
     research_runs.flush_motion_events(run_id)
@@ -2023,8 +2221,9 @@ def list_run_motion_events_endpoint(
 
 
 @app.delete("/api/runs")
-def clear_all_runs_endpoint():
-    deleted = db.clear_all_runs()
+def clear_all_runs_endpoint(request: Request):
+    owner_id = auth.resolve_owner_scope(request)
+    deleted = db.clear_all_runs(owner_id=owner_id)
     return {"status": "cleared", "deleted": deleted}
 
 
@@ -2033,9 +2232,9 @@ def clear_all_runs_endpoint():
 
 @app.get("/api/runs/{run_id}/trace")
 
-def export_run_trace(run_id: str):
-
-    run_record = db.get_run(run_id)
+def export_run_trace(request: Request, run_id: str):
+    owner_id = auth.resolve_owner_scope(request)
+    run_record = db.get_run(run_id, owner_id=owner_id)
 
     if not run_record:
 
@@ -2045,9 +2244,10 @@ def export_run_trace(run_id: str):
 
 
 @app.get("/api/runs/{run_id}/checkpoints")
-def get_run_checkpoints(run_id: str):
+def get_run_checkpoints(request: Request, run_id: str):
     """Returns persisted SQLite node checkpoints, DAG state, and EvidenceStore summary for a run."""
-    run_record = db.get_run(run_id)
+    owner_id = auth.resolve_owner_scope(request)
+    run_record = db.get_run(run_id, owner_id=owner_id)
     if not run_record:
         raise HTTPException(status_code=404, detail="Run not found.")
     checkpoints = db.list_run_checkpoints(run_id)
@@ -2076,8 +2276,11 @@ def get_run_checkpoints(run_id: str):
 
 
 @app.post("/api/runs/{run_id}/resume")
-async def resume_run_endpoint(run_id: str, mode: Optional[str] = None):
+async def resume_run_endpoint(request: Request, run_id: str, mode: Optional[str] = None):
     """Resumes an interrupted/failed research run from its latest persisted SQLite checkpoint."""
+    owner_id = auth.resolve_owner_scope(request)
+    if owner_id and not db.get_run(run_id, owner_id=owner_id):
+        raise HTTPException(status_code=404, detail="Run not found.")
     try:
         effective_mode = normalize_mode(mode) if mode else None
         run = await research_runs.resume(run_id, config=RunConfig.capture(), mode=effective_mode)
@@ -2105,11 +2308,11 @@ async def resume_run_endpoint(run_id: str, mode: Optional[str] = None):
 
 @app.get("/api/runs/{run_id}/export")
 
-def export_run_report(run_id: str, format: str = "md"):
+def export_run_report(request: Request, run_id: str, format: str = "md"):
 
     """Export research report as Markdown or JSON file."""
-
-    run_record = db.get_run(run_id)
+    owner_id = auth.resolve_owner_scope(request)
+    run_record = db.get_run(run_id, owner_id=owner_id)
 
     if not run_record:
 
@@ -2259,22 +2462,41 @@ def resolve_slash_prompt(p: str) -> str:
     return p_clean
 
 @app.post("/api/runs")
-async def create_run(req: CreateRunRequest):
+async def create_run(request: Request, req: CreateRunRequest):
     prompt = resolve_slash_prompt(req.question or req.query)
     if not prompt:
         raise HTTPException(status_code=400, detail="Question cannot be empty.")
+
+    owner_id = auth.resolve_owner_scope(request)
+    decision = quota.evaluate_request_quota(
+        request,
+        category="query",
+        consume=True,
+        query_text=prompt,
+        owner_id=owner_id,
+    )
+    if not decision.allowed:
+        hdrs = {"Retry-After": str(decision.retry_after_seconds)} if decision.retry_after_seconds else None
+        raise HTTPException(status_code=429, detail=decision.detail, headers=hdrs)
 
     normalized_agent_modes = (
         {role: normalize_mode(mode) for role, mode in req.agent_modes.items() if mode}
         if req.agent_modes
         else None
     )
-    config = RunConfig.capture(agent_modes=normalized_agent_modes)
+    config = RunConfig.capture(
+        agent_modes=normalized_agent_modes,
+        gemini_api_key=decision.byok_key,
+        byok_active=decision.byok_active,
+        force_qwen_fallback=decision.force_qwen_fallback,
+    )
     requested_mode = (req.mode or req.model or "").strip().lower()
     if normalized_agent_modes or requested_mode == "custom":
         effective_mode = None
     else:
         effective_mode = normalize_mode(requested_mode or config.EXECUTION_MODE)
+        if decision.force_qwen_fallback and effective_mode in {"gemini", "api", "local_api"}:
+            effective_mode = "hybrid"
     run = await research_runs.start(ResearchRequest(
         query=prompt,
         config=config,
@@ -2292,6 +2514,7 @@ async def create_run(req: CreateRunRequest):
         answer_language=req.answer_language,
         supervisor_mode=req.supervisor_mode,
         enable_retrieval_strategy_switch=req.enable_retrieval_strategy_switch,
+        owner_id=owner_id,
     ))
     manifest = get_run_manifest(run.record)
     resolved_mode = resolve_run_execution_mode(run.record, manifest)
@@ -2303,6 +2526,9 @@ async def create_run(req: CreateRunRequest):
         "run_manifest": manifest,
         "execution_mode": resolved_mode,
         "mode": resolved_mode,
+        "quota_mode": decision.mode,
+        "quota_notice": decision.detail or None,
+        "quota_remaining": decision.remaining,
     }
 
 
@@ -2313,7 +2539,7 @@ class ScoutRequest(BaseModel):
 
 
 @app.post("/api/scout")
-async def execute_standalone_scout(req: ScoutRequest):
+async def execute_standalone_scout(request: Request, req: ScoutRequest):
     """
     Standalone Agent 0 (Literature Scout) Execution:
     Hybrid Dual-Engine: ArXiv Official SDK for STEM + Gemini Academic Explorer
@@ -2322,15 +2548,52 @@ async def execute_standalone_scout(req: ScoutRequest):
     if not req.query.strip():
         raise HTTPException(status_code=400, detail="Query cannot be empty.")
 
-    from agents.agent0_scout.query_expander import analyze_intent
-    from agents.agent0_scout.arxiv_client import search_arxiv_papers
-    from agents.agent0_scout.paper_ranker import rank_and_select_papers
-    from agents.agent0_scout.downloader import download_and_register_paper
-    from agents.agent0_scout.gemini_scout import search_gemini_academic_papers
-    from utils.logger import attach_log_capture, logger, ring_buffer_handler
+    scout_quota = quota.evaluate_request_quota(request, category="scout", consume=True)
+    if not scout_quota.allowed:
+        raise HTTPException(status_code=429, detail=scout_quota.detail)
 
-    user_query = req.query.strip()
-    
+    scout_config = RunConfig.capture(
+        gemini_api_key=scout_quota.byok_key,
+        byok_active=scout_quota.byok_active,
+        force_qwen_fallback=scout_quota.force_qwen_fallback,
+    )
+    return _run_standalone_scout_body(req, scout_config)
+
+
+def _run_standalone_scout_body(req: ScoutRequest, scout_config: RunConfig) -> dict[str, Any]:
+    with use_run_config(scout_config):
+        from agents.agent0_scout.query_expander import analyze_intent
+        from agents.agent0_scout.arxiv_client import search_arxiv_papers
+        from agents.agent0_scout.paper_ranker import rank_and_select_papers
+        from agents.agent0_scout.downloader import download_and_register_paper
+        from agents.agent0_scout.gemini_scout import search_gemini_academic_papers
+        from utils.logger import attach_log_capture, logger, ring_buffer_handler
+
+        user_query = req.query.strip()
+        return _execute_standalone_scout_impl(
+            user_query=user_query,
+            max_results=req.max_results,
+            session_id=req.session_id,
+            analyze_intent=analyze_intent,
+            search_arxiv_papers=search_arxiv_papers,
+            rank_and_select_papers=rank_and_select_papers,
+            download_and_register_paper=download_and_register_paper,
+            search_gemini_academic_papers=search_gemini_academic_papers,
+        )
+
+
+def _execute_standalone_scout_impl(
+    *,
+    user_query: str,
+    max_results: int,
+    session_id: Optional[str],
+    analyze_intent,
+    search_arxiv_papers,
+    rank_and_select_papers,
+    download_and_register_paper,
+    search_gemini_academic_papers,
+) -> dict[str, Any]:
+    req = ScoutRequest(query=user_query, max_results=max_results, session_id=session_id)
     # 1. Intent Analysis
     intent = analyze_intent(user_query)
     decision = intent.get("decision", "SEARCH").upper()
@@ -2492,11 +2755,26 @@ async def execute_standalone_scout(req: ScoutRequest):
 
 # Direct synchronous research endpoint
 
-def _legacy_research_request(req: DirectResearchRequest) -> ResearchRequest:
+def _legacy_research_request(
+    req: DirectResearchRequest,
+    decision: quota.QuotaDecision | None = None,
+) -> ResearchRequest:
     query = req.query.strip()
     if not query:
         raise HTTPException(status_code=400, detail="Query cannot be empty.")
     mode, config = _legacy_run_config()
+    if decision is not None:
+        overrides: dict[str, Any] = {
+            "BYOK_ACTIVE": bool(decision.byok_active),
+            "FORCE_QWEN_FALLBACK": bool(decision.force_qwen_fallback),
+        }
+        if decision.byok_key is not None:
+            overrides["GEMINI_API_KEY"] = decision.byok_key
+        if decision.byok_active:
+            overrides["GEMINI_API_KEYS"] = ""
+        config = config.with_overrides(**overrides)
+        if decision.force_qwen_fallback and (mode or config.EXECUTION_MODE) in {"gemini", "api", "local_api"}:
+            mode = "hybrid"
     return ResearchRequest(
         query=query, mode=mode, config=config, pdf_path=req.pdf_path,
         document_ids=tuple(req.document_ids or []), auto_scout=req.auto_scout, session_id=req.session_id,
@@ -2512,8 +2790,11 @@ def _legacy_research_request(req: DirectResearchRequest) -> ResearchRequest:
 
 
 @app.post("/api/research")
-async def execute_direct_research(req: DirectResearchRequest):
-    run = await research_runs.start(_legacy_research_request(req))
+async def execute_direct_research(request: Request, req: DirectResearchRequest):
+    decision = quota.evaluate_request_quota(request, category="query", consume=True)
+    if not decision.allowed:
+        raise HTTPException(status_code=429, detail=decision.detail)
+    run = await research_runs.start(_legacy_research_request(req, decision))
     result = await run.result()
     record, state = result.record, result.state
     trace = record.get("reasoning_trace") or []
@@ -2547,6 +2828,8 @@ async def execute_direct_research(req: DirectResearchRequest):
         "documents": record.get("documents") or [],
         "session_id": record.get("session_id"),
         "error": record.get("error"),
+        "quota_mode": decision.mode,
+        "quota_notice": decision.detail or None,
     }
     if status == "failed":
         status_code = {"TIMED_OUT": 504, TOKEN_BUDGET_EXHAUSTED: 422, TOKEN_USAGE_UNAVAILABLE: 502}
@@ -2555,8 +2838,11 @@ async def execute_direct_research(req: DirectResearchRequest):
 
 
 @app.post("/api/research/stream")
-async def execute_research_stream(req: DirectResearchRequest):
-    run = await research_runs.start(_legacy_research_request(req), stream=True)
+async def execute_research_stream(request: Request, req: DirectResearchRequest):
+    decision = quota.evaluate_request_quota(request, category="query", consume=True)
+    if not decision.allowed:
+        raise HTTPException(status_code=429, detail=decision.detail)
+    run = await research_runs.start(_legacy_research_request(req, decision), stream=True)
     run_id = run.record["id"]
     steps = run.steps
     assert steps is not None
@@ -2568,6 +2854,7 @@ async def execute_research_stream(req: DirectResearchRequest):
     async def event_generator():
         yield event({
             "event": "started", "query": req.query, "run_id": run_id, "run_manifest": manifest,
+            "quota_mode": decision.mode, "quota_notice": decision.detail or None,
         })
         try:
             while (step := await steps.get()) is not None:

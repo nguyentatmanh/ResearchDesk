@@ -159,9 +159,9 @@ def _document_snapshot(path: Path, document: dict[str, Any] | None = None) -> di
     }
 
 
-def _resolve_paths(paths: list[str]) -> list[dict[str, Any]]:
+def _resolve_paths(paths: list[str], owner_id: str | None = None) -> list[dict[str, Any]]:
     catalog = {}
-    for document in db.list_documents():
+    for document in db.list_documents(owner_id=owner_id):
         path = _source_path(document.get("path"))
         if path is not None:
             catalog.setdefault(path, document)
@@ -169,13 +169,13 @@ def _resolve_paths(paths: list[str]) -> list[dict[str, Any]]:
     return [snapshot for path in unique if (snapshot := _document_snapshot(path, catalog.get(path))) is not None]
 
 
-def _resolve_selection(ids: tuple[str, ...], path: str | None) -> list[dict[str, Any]]:
+def _resolve_selection(ids: tuple[str, ...], path: str | None, owner_id: str | None = None) -> list[dict[str, Any]]:
     if not ids:
-        return _resolve_paths([path]) if path else []
+        return _resolve_paths([path], owner_id=owner_id) if path else []
     selected = []
     seen = set()
     for document_id in dict.fromkeys(ids):
-        document = db.get_document(document_id)
+        document = db.get_document(document_id, owner_id=owner_id)
         source = _source_path(document.get("path")) if document else None
         if len(ids) == 1 and path and _source_path(path) != source:
             return []
@@ -293,6 +293,7 @@ class ResearchRequest:
     resumed_from_step: int | None = None
     resumed_from_node: str | None = None
     resume_start_at_node: str | None = None
+    owner_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1856,9 +1857,9 @@ class ResearchRunService:
             else []
         )
         if not request.document_ids and resume_paths:
-            sources = await asyncio.to_thread(_resolve_paths, resume_paths)
+            sources = await asyncio.to_thread(_resolve_paths, resume_paths, request.owner_id)
         else:
-            sources = await asyncio.to_thread(_resolve_selection, request.document_ids, request.pdf_path)
+            sources = await asyncio.to_thread(_resolve_selection, request.document_ids, request.pdf_path, request.owner_id)
         if request.resume_state is not None:
             await asyncio.to_thread(verify_checkpoint, request.resume_state, request.resume_integrity,
                                     request.config, request.mode, sources=sources)
@@ -1949,6 +1950,7 @@ class ResearchRunService:
             reasoning_trace=traces,
             session_id=request.session_id,
             documents=sources,
+            owner_id=request.owner_id,
         )
         steps = asyncio.Queue() if stream else None
         if terminal:
@@ -2494,6 +2496,10 @@ class ResearchRunService:
                 self.tasks.pop(run_id, None)
                 if steps is not None:
                     steps.put_nowait(None)
+                try:
+                    await asyncio.to_thread(db.notify_persistent_write, "run_finished")
+                except Exception:
+                    pass
 
         record = await asyncio.to_thread(db.get_run, run_id)
         record = record or {"id": run_id, "status": "cancelled"}
