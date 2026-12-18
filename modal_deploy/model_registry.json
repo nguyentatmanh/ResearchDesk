@@ -1,0 +1,76 @@
+{
+  "registry_version": "2026.12.17-v1",
+  "updated_at": "2026-12-17T00:00:00Z",
+  "fingerprint_scheme": "filename_size_sha256_40",
+  "models": {
+    "embedding": {
+      "version": "2.1.0-8b-4096d",
+      "stage": "production",
+      "base_model": "Qwen/Qwen3-Embedding-8B",
+      "weights_subpath": null,
+      "precision": "bf16-sdpa",
+      "dimension": 4096,
+      "container": "EmbeddingWorker",
+      "gpu": "L4-24GB",
+      "expected_fingerprint": null,
+      "benchmark_metrics": {
+        "mrl_dim": 4096,
+        "native_dim": 4096,
+        "bilingual_retrieval": true
+      },
+      "rollback_target": "Qwen/Qwen3-Embedding-4B"
+    },
+    "reranker": {
+      "version": "1.1.0-lora-bf16",
+      "stage": "production",
+      "base_model": "Qwen/Qwen3-Reranker-4B",
+      "weights_subpath": "final_weights/07_reranker_qwen3",
+      "required_file": "adapter_model.safetensors",
+      "precision": "bf16-sdpa",
+      "container": "SpecialistGateway",
+      "gpu": "L4-24GB",
+      "expected_fingerprint": "43cc86ea26c017328e0985d5a1de718f1c53d176",
+      "benchmark_metrics": {
+        "ndcg_at_5": 0.9292,
+        "qasper_ndcg_at_5": 0.871,
+        "viquad_ndcg_at_5": 0.9874,
+        "eval_split": "blind_holdout_bilingual"
+      },
+      "rollback_target": "Qwen/Qwen3-Reranker-4B"
+    },
+    "factcheck": {
+      "version": "1.2.0-xlmr",
+      "stage": "production",
+      "base_model": "joeddav/xlm-roberta-large-xnli",
+      "weights_subpath": "final_weights/04_agent4_fact_checker",
+      "required_file": "model.safetensors",
+      "precision": "fp16",
+      "container": "SpecialistGateway",
+      "gpu": "L4-24GB",
+      "expected_fingerprint": "e740d2f1ba2316ff4ea3fed2f2d0feb7ca266a39",
+      "benchmark_metrics": {
+        "vifact_macro_f1": 0.9058,
+        "scifact_macro_f1": 0.6594,
+        "m0_good_passed": 60,
+        "m0_bad_traps_caught": 60,
+        "contradict_to_support": 0
+      },
+      "rollback_target": "MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7"
+    },
+    "qwen_judge": {
+      "version": "2.0.0-32b-bnb4",
+      "stage": "production",
+      "base_model": "unsloth/Qwen3-32B-bnb-4bit",
+      "weights_subpath": null,
+      "precision": "nf4-4bit-sdpa-dedicated",
+      "container": "ReasoningWorker",
+      "gpu": "L4-24GB",
+      "expected_fingerprint": null,
+      "benchmark_metrics": {
+        "role": "cross_family_nli_escalation_and_gemini_quota_fallback",
+        "cross_family_guard": "strict_non_self_verification"
+      },
+      "rollback_target": "unsloth/Qwen3-14B-bnb-4bit"
+    }
+  }
+}

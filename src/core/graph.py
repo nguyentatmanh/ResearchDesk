@@ -16,7 +16,10 @@ from core.agent_decisions import decide_for_role
 from core.agent_executor import (
     AgentTaskAdapter,
     AgentTaskExecutor,
+    _doc_matches_target,
+    _resolve_doc_shard_paths,
     scope_document_inputs,
+    scope_documents_inputs,
     InvalidTaskDependencyError,
     compute_commit_id,
 )
@@ -1134,9 +1137,17 @@ def build_research_rag_graph(
         parent_tid = task.parent_task_id if task else None
         corr_id = (task.correlation_id if task else None) or (task.task_id if task else None)
         active_run_id = str(state.get("run_id") or (task.run_id if task else "") or "").strip() or None
+        raw_update_status = str(update.get("status") or "").strip().lower()
+        raw_task_status = str(task.status or "").strip().lower() if task is not None else ""
+        if raw_update_status:
+            resolved_result_status = raw_update_status
+        elif raw_task_status in {"failed", "insufficient", "blocked", "cancelled"}:
+            resolved_result_status = raw_task_status
+        else:
+            resolved_result_status = str(dec_dict.get("status") or "completed").strip().lower()
         result_obj = AgentResult(
             role=role,
-            status=str(update.get("status") or dec_dict.get("status") or "completed"),
+            status=resolved_result_status,
             decision=dec_dict,
             task_id=task.task_id if task else None,
             parent_task_id=parent_tid,
@@ -1364,7 +1375,8 @@ def build_research_rag_graph(
             if isinstance(committed_map, dict):
                 existing_commit = committed_map.get(task.task_id)
                 if (isinstance(existing_commit, dict) and existing_commit.get("commit_id")
-                        and existing_commit.get("input_fingerprint") == signature):
+                        and existing_commit.get("input_fingerprint") == signature
+                        and str(existing_commit.get("status", "COMPLETED")).upper() == "COMPLETED"):
                     cached_out = dict(existing_commit.get("output") or {})
                     cached_res = existing_commit.get("agent_result")
                     cached_out["pending_tasks"] = []
@@ -1383,9 +1395,13 @@ def build_research_rag_graph(
         request = (task.to_handoff_request() if task else None) or _handoff_for(state, role, "recipient")
         inputs = prepare_handoff_input(state, request) if request else deepcopy(state)
         if task is not None and isinstance(task.metadata, dict):
-            t_doc = str(task.metadata.get("target_doc_id") or task.metadata.get("target_pdf") or "").strip()
-            if t_doc:
-                inputs = scope_document_inputs(inputs, t_doc)
+            shard_paths = _resolve_doc_shard_paths(task.metadata, inputs)
+            if shard_paths is not None:
+                inputs = scope_documents_inputs(inputs, shard_paths, fail_closed=True)
+            else:
+                t_doc = str(task.metadata.get("target_doc_id") or task.metadata.get("target_pdf") or "").strip()
+                if t_doc:
+                    inputs = scope_document_inputs(inputs, t_doc, fail_closed=(role == "retrieval"))
             t_query = str(task.metadata.get("target_query") or "").strip()
             if t_query:
                 existing_subs = [
@@ -1432,15 +1448,72 @@ def build_research_rag_graph(
             if comparison_enabled and (role == "retrieval" or (previous and request)) else None
         )
         dag_trace: dict[str, Any] | None = None
+        retrieval_budget_blocked = False
+        _dag_budget = (
+            dag_manifest.get("budget")
+            if isinstance(dag_manifest, dict) and isinstance(dag_manifest.get("budget"), dict)
+            else {}
+        )
+        _has_explicit_budget = isinstance(dag_manifest, dict) and (
+            "budget" in dag_manifest or "max_tasks" in _dag_budget
+        )
+        _dag_nodes = dag_manifest.get("nodes") if isinstance(dag_manifest, dict) and isinstance(dag_manifest.get("nodes"), list) else []
+        _has_pending_investigate = any(
+            isinstance(n, dict)
+            and n.get("kind") in {"investigate", "gap_investigate"}
+            and str(n.get("status") or "PENDING") == "PENDING"
+            for n in _dag_nodes
+        )
+        _rem_dag_budget: int | None = (
+            max(0, int(_dag_budget.get("max_tasks", 16) or 16) - int(dag_manifest.get("total_tasks", 0) or 0))
+            if _has_explicit_budget
+            else None
+        )
+        _is_dag_budget_exhausted = bool(
+            state.get("budget_exhausted")
+            or (dag_manifest.get("budget_exhausted") if isinstance(dag_manifest, dict) else False)
+            or (_rem_dag_budget is not None and _rem_dag_budget <= 0 and not _has_pending_investigate)
+        )
+        # Single-authority branching invariant: when Supervisor Hub explicitly dispatched a single
+        # sequential retrieval task (rather than `parallel_dispatch_node`), OR when remaining DAG
+        # budget < 2 / exhausted, `retrieval_node` MUST NOT secretly fan out a second parallel batch.
+        _allow_inner_parallel = bool(
+            (effective_parallel_enabled or bool(gap_queries))
+            and not is_targeted_proposal_task
+            and not _is_dag_budget_exhausted
+            and (_rem_dag_budget is None or _rem_dag_budget >= 2)
+            and not (hub_mode and task is not None and not gap_queries)
+        )
         if visual and role == "summarizer":
             update = draft_visual_answer(inputs, mode=agent_modes["summarizer"])
         elif visual and role == "fact_checker":
             update = check_visual_answer(inputs)
         elif comparison is not None:
             update = run_comparison_step(role, inputs, comparison, previous)
+        elif role == "retrieval" and _is_dag_budget_exhausted:
+            retrieval_budget_blocked = True
+            blocked_schema = dict(existing_schema)
+            if isinstance(dag_manifest, dict):
+                blocked_schema["research_dag"] = {**dag_manifest, "budget_exhausted": True}
+            update = {
+                "retrieved_docs": [],
+                "status": "blocked",
+                "reason": "dag_task_budget_exhausted",
+                "budget_exhausted": True,
+                "no_new_evidence": True,
+                "document_schema": blocked_schema,
+                "reasoning_trace": [
+                    {
+                        "agent": "retrieval",
+                        "action": "budget_exhausted_skip",
+                        "reason": "dag_task_budget_exhausted",
+                        "remaining_budget": _rem_dag_budget,
+                    }
+                ],
+            }
         elif pilot_enabled and role == "retrieval" and _accepts_kwarg(run_agents[role], "parallel_search"):
             update = run_agents[role](inputs, parallel_search=True)
-        elif (effective_parallel_enabled or bool(gap_queries)) and role == "retrieval" and not is_targeted_proposal_task:
+        elif _allow_inner_parallel and role == "retrieval":
             sub_queries = list(dict.fromkeys(
                 q.strip() for q in (inputs.get("sub_queries") or [])
                 if isinstance(q, str) and q.strip()
@@ -1449,6 +1522,8 @@ def build_research_rag_graph(
                 p for p in (inputs.get("pdf_paths") or ([inputs["pdf_path"]] if inputs.get("pdf_path") else []))
                 if isinstance(p, str) and p.strip()
             ))
+            if _rem_dag_budget is not None:
+                sub_queries = sub_queries[:_rem_dag_budget]
             if len(sub_queries) >= 2:
                 def _run_branch(branch_query: str) -> dict[str, Any]:
                     branch_state = {
@@ -1489,7 +1564,11 @@ def build_research_rag_graph(
                     if dag_trace:
                         fallback_trace.insert(0, dag_trace)
                     update = {**fallback_update, "reasoning_trace": fallback_trace}
-            elif effective_parallel_enabled and len(selected_pdfs) >= 2:
+            elif (
+                effective_parallel_enabled
+                and len(selected_pdfs) >= 2
+                and (_rem_dag_budget is None or _rem_dag_budget >= len(selected_pdfs))
+            ):
                 def _run_doc_branch(doc_path: str) -> dict[str, Any]:
                     branch_state = {
                         **inputs,
@@ -1601,12 +1680,20 @@ def build_research_rag_graph(
             sync_event = dag_trace if (isinstance(dag_trace, dict) and dag_trace.get("action") == "research_dag_executed") else None
             if isinstance(dag_trace, dict) and dag_trace.get("action") == "document_fanout_dag_executed":
                 schema["document_fanout"] = dag_trace
-            schema["research_dag"] = sync_dag_manifest_from_retrieval(
+            synced_dag = sync_dag_manifest_from_retrieval(
                 dag_manifest,
                 sync_event,
                 retrieved_count=len(update.get("retrieved_docs") or []),
                 round_index=current_dag_round,
             )
+            if not synced_dag.get("nodes") and not retrieval_budget_blocked:
+                executed_units = (
+                    int(dag_trace.get("branch_count") or dag_trace.get("document_count") or 1)
+                    if isinstance(dag_trace, dict) and dag_trace.get("status") != "fallback"
+                    else 1
+                )
+                synced_dag["total_tasks"] = int(synced_dag.get("total_tasks") or 0) + executed_units
+            schema["research_dag"] = synced_dag
             update = {**update, "document_schema": schema}
 
         if role == "reader" and comparison is None:
@@ -1899,12 +1986,16 @@ def build_research_rag_graph(
                 for k, v in wrapped.items()
                 if k not in {"committed_task_commits", "agent_messages", "pending_tasks", "last_result", "reasoning_trace"}
             }
+            raw_commit_status = str(lr.get("status") or wrapped.get("status") or "completed").strip().lower()
+            commit_status = resolve_terminal_task_status(raw_commit_status) or (
+                "SKIPPED" if raw_commit_status in {"insufficient", "insufficient_evidence", "no_data", "blocked"} else "COMPLETED"
+            )
             commit_store[task.task_id] = {
                 "input_fingerprint": signature,
                 "commit_id": cid,
                 "task_id": task.task_id,
                 "role": role,
-                "status": "COMPLETED",
+                "status": commit_status,
                 "round_index": task.round_index,
                 "output": commit_output,
                 "agent_result": lr,
@@ -2428,6 +2519,11 @@ def build_research_rag_graph(
                 ))
 
         prev_seen_list = list(state.get("seen_chunks") or [])
+        state_selected_pdfs = list(dict.fromkeys(
+            str(p).strip()
+            for p in (state.get("pdf_paths") or ([state["pdf_path"]] if state.get("pdf_path") else []))
+            if isinstance(p, str) and str(p).strip()
+        ))
         if has_retrieval_tasks:
             effective_limit = max(top_k, len(ordered_tasks) * 2)
             merged_docs, merged_seen, no_new_ev = merge_parallel_branch_results(
@@ -2438,6 +2534,17 @@ def build_research_rag_graph(
                 round_index=round_idx,
                 doc_path_by_branch=doc_path_by_branch,
             )
+            # Defense-in-depth post-merge PDF scope filter: never allow out-of-scope documents
+            # to survive merge when the user explicitly selected a PDF list.
+            if state_selected_pdfs:
+                def _within_selected_scope(doc: dict[str, Any]) -> bool:
+                    row_path = str(doc.get("source_path") or doc.get("pdf_path") or "").strip()
+                    if not row_path:
+                        return True
+                    return any(_doc_matches_target(doc, sp, state_selected_pdfs) for sp in state_selected_pdfs)
+
+                merged_docs = [d for d in merged_docs if isinstance(d, dict) and _within_selected_scope(d)]
+                merged_seen = [d for d in merged_seen if isinstance(d, dict) and _within_selected_scope(d)]
         else:
             merged_docs = list(exec_batch.merged_state_update.get("retrieved_docs") or state.get("retrieved_docs") or [])
             merged_seen = list(exec_batch.merged_state_update.get("seen_chunks") or prev_seen_list)
@@ -2449,6 +2556,47 @@ def build_research_rag_graph(
             query_by_task=query_by_task or None,
             path_by_task=path_by_task or None,
         )
+
+        # Compute accurate queried-PDF vs shard vs evidence-bearing-PDF counts for document fan-out batches
+        queried_pdfs_all: list[str] = []
+        completed_pdfs_all: list[str] = []
+        failed_pdfs_all: list[str] = []
+        skipped_pdfs_all: list[str] = []
+        if batch_kind == "document":
+            completed_id_set = set(completed_ids)
+            failed_id_set = set(failed_ids)
+            skipped_id_set = set(skipped_ids)
+            for t in ordered_tasks:
+                t_meta = t.metadata if isinstance(t.metadata, dict) else {}
+                shard_paths: list[str] = []
+                if "doc_shard_offset" in t_meta and "doc_shard_count" in t_meta and state_selected_pdfs:
+                    try:
+                        s_off = int(t_meta["doc_shard_offset"])
+                        s_cnt = int(t_meta["doc_shard_count"])
+                        if 0 <= s_off and s_cnt > 0 and s_off + s_cnt <= len(state_selected_pdfs):
+                            shard_paths = state_selected_pdfs[s_off : s_off + s_cnt]
+                    except (TypeError, ValueError):
+                        shard_paths = []
+                if not shard_paths:
+                    t_pdf_single = str(t_meta.get("target_doc_id") or t_meta.get("target_pdf") or "").strip()
+                    if t_pdf_single:
+                        shard_paths = [t_pdf_single]
+                    elif t.source_ids:
+                        shard_paths = [str(s).strip() for s in t.source_ids if str(s).strip()]
+                for sp in shard_paths:
+                    if sp not in queried_pdfs_all:
+                        queried_pdfs_all.append(sp)
+                    if t.task_id in completed_id_set and sp not in completed_pdfs_all:
+                        completed_pdfs_all.append(sp)
+                    elif t.task_id in failed_id_set and sp not in failed_pdfs_all:
+                        failed_pdfs_all.append(sp)
+                    elif t.task_id in skipped_id_set and sp not in skipped_pdfs_all:
+                        skipped_pdfs_all.append(sp)
+        docs_with_evidence_count = len({
+            str(d.get("source_path") or d.get("doc_id") or "").strip()
+            for d in merged_docs
+            if isinstance(d, dict) and str(d.get("source_path") or d.get("doc_id") or "").strip()
+        })
 
         scoped_ctx = exec_batch.scoped_context_stats or {}
         batch_trace = {
@@ -2486,10 +2634,13 @@ def build_research_rag_graph(
                 "child_task_ids": child_task_ids,
                 "status": "completed" if completed_ids else "failed",
                 "round_index": round_idx,
-                "document_count": len(ordered_tasks),
-                "completed_documents": len(completed_ids),
-                "failed_documents": len(failed_ids),
-                "skipped_documents": len(skipped_ids),
+                "shard_count": len(ordered_tasks),
+                "completed_shards": len(completed_ids),
+                "document_count": len(queried_pdfs_all) or len(ordered_tasks),
+                "completed_documents": len(completed_pdfs_all) if queried_pdfs_all else len(completed_ids),
+                "failed_documents": len(failed_pdfs_all) if queried_pdfs_all else len(failed_ids),
+                "skipped_documents": len(skipped_pdfs_all) if queried_pdfs_all else len(skipped_ids),
+                "documents_with_evidence": docs_with_evidence_count,
                 "merged_chunks": len(merged_docs),
                 "tasks": canonical_tasks,
                 "task_outcomes": {b["task_id"]: b["status"] for b in branch_summaries},
@@ -2532,7 +2683,11 @@ def build_research_rag_graph(
             if lead_meta.get("decision_id"):
                 handoff_receipt["decision_id"] = lead_meta["decision_id"]
             if envelope_role == "retrieval":
-                h_outcome_status = "no_new_evidence" if batch_no_new else "evidence_retrieved"
+                h_outcome_status = (
+                    "failed"
+                    if (not completed_ids and (failed_ids or skipped_ids or cancelled_ids))
+                    else ("no_new_evidence" if batch_no_new else "evidence_retrieved")
+                )
             elif envelope_role == "reader":
                 h_outcome_status = (
                     "units_extracted"
@@ -2553,6 +2708,7 @@ def build_research_rag_graph(
             }
             batch_trace_entries = [handoff_receipt, *batch_trace_entries, handoff_outcome]
 
+        batch_all_failed = bool(not completed_ids and (failed_ids or skipped_ids or cancelled_ids))
         batch_update: dict[str, Any] = {
             **exec_batch.merged_state_update,
             "committed_task_commits": dict(exec_batch.committed_commits),
@@ -2564,6 +2720,8 @@ def build_research_rag_graph(
             batch_update["retrieved_docs"] = merged_docs
             batch_update["seen_chunks"] = merged_seen
             batch_update["no_new_evidence"] = batch_no_new
+        if batch_all_failed:
+            batch_update["status"] = "failed" if failed_ids else ("cancelled" if cancelled_ids else "insufficient")
 
         existing_schema = {
             **(state.get("document_schema") or {}),
@@ -2572,12 +2730,16 @@ def build_research_rag_graph(
         if batch_kind == "document":
             existing_schema["document_fanout"] = canonical_dag_trace
         if has_retrieval_tasks and isinstance(existing_schema.get("research_dag"), dict):
-            existing_schema["research_dag"] = sync_dag_manifest_from_retrieval(
+            synced_dag = sync_dag_manifest_from_retrieval(
                 existing_schema["research_dag"],
                 canonical_dag_trace if batch_kind != "document" else None,
                 retrieved_count=len(merged_docs),
                 round_index=int(state.get("dag_round_index") or 0),
             )
+            if not synced_dag.get("nodes"):
+                newly_executed = max(0, len(ordered_tasks) - len(exec_batch.skipped_committed_ids))
+                synced_dag["total_tasks"] = int(synced_dag.get("total_tasks") or 0) + newly_executed
+            existing_schema["research_dag"] = synced_dag
         existing_schema["evidence_store"] = EvidenceStore.from_state({**state, **batch_update}).to_dict()
         batch_update["document_schema"] = existing_schema
 

@@ -89,6 +89,62 @@ def is_garbled_ocr_text(text: str) -> bool:
     return False
 
 
+_NATIVE_COMMON_WORDS = frozenset({
+    "the", "and", "for", "that", "with", "this", "from", "are", "was", "were", "have", "has",
+    "can", "will", "not", "which", "their", "our", "using", "based", "data", "model", "method",
+    "table", "figure", "abstract", "introduction", "results", "section", "paper", "system",
+    "của", "và", "các", "là", "trong", "cho", "với", "được", "một", "những", "này", "khi",
+    "theo", "trên", "tại", "không", "như", "kết", "quả", "nghiên", "cứu", "phương", "pháp",
+})
+_GARBLED_NATIVE_CID_RE = re.compile(r"\(cid:\d+\)")
+_GARBLED_NATIVE_TOKEN_RE = re.compile(
+    r"^[#$%&'()*+,./:;<=>?@\[\\\]^_`{|}~0-9][A-Z]{2,}|"
+    r"[A-Z]{2,}[#$%&'()*+,;<=>?@\[\\\]^_`{|}~][A-Z]|"
+    r"[a-z][A-Z]{2,}|"
+    r"^[\\|<>~^][A-Za-z]{2,}"
+)
+
+
+def is_garbled_native_pdf_text(text: str) -> bool:
+    """
+    Detects PDF pages whose embedded text layer has a broken or shifted ToUnicode CMap
+    (e.g. legacy IEEE/conference PDFs where native extraction outputs Caesar-shifted ASCII
+    like `5HFRJQLWLRQ RI 45 &RGH` or `(cid:N)` / Private-Use glyphs). When True, ingestion
+    falls back to visual page OCR so retrieval, QA, and PDF highlighting work cleanly.
+    """
+    s = (text or "").strip()
+    if len(s) < 60:
+        return False
+    if len(_GARBLED_NATIVE_CID_RE.findall(s)) >= 5:
+        return True
+    bad_unicode = sum(1 for ch in s if ch == "\ufffd" or (0xE000 <= ord(ch) <= 0xF8FF))
+    if bad_unicode >= 8 and (bad_unicode / len(s)) >= 0.05:
+        return True
+
+    tokens = re.findall(r"\S+", s)
+    if len(tokens) < 15:
+        return False
+
+    alpha_words = [
+        re.sub(r"^[^a-zA-Zà-ỹÀ-Ỹ]+|[^a-zA-Zà-ỹÀ-Ỹ]+$", "", tok).lower()
+        for tok in tokens
+    ]
+    alpha_words = [w for w in alpha_words if len(w) >= 2]
+    if not alpha_words:
+        return False
+    common_ratio = sum(1 for w in alpha_words if w in _NATIVE_COMMON_WORDS) / len(alpha_words)
+    weird_ratio = sum(1 for tok in tokens if _GARBLED_NATIVE_TOKEN_RE.search(tok)) / len(tokens)
+    ascii_letters = re.findall(r"[A-Za-z]", s)
+    vowel_ratio = (
+        sum(1 for ch in ascii_letters if ch.lower() in "aeiouy") / len(ascii_letters)
+        if len(ascii_letters) >= 40
+        else 0.4
+    )
+    if common_ratio < 0.02 and (weird_ratio >= 0.06 or (vowel_ratio < 0.22 and len(ascii_letters) >= 60)):
+        return True
+    return False
+
+
 # =====================================================================
 # 1. Parser Error Guard (Prevents Parser Errors Entering SourceUnits)
 # =====================================================================
@@ -491,7 +547,7 @@ def ocr_pdf_page_if_needed(page: fitz.Page, *, doc_sha256: str, page_no: int) ->
         mapped_lines = _sort_ocr_lines_column_aware(mapped_lines, float(unrot_bounds.width))
 
     ordered_text = (
-        "\n".join(l["text"] for l in mapped_lines)[:4000]
+        "\n".join(l["text"] for l in mapped_lines)[:12000]
         if mapped_lines
         else str(ocr_res.get("text") or "")
     )

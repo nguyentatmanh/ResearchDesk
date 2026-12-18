@@ -56,13 +56,13 @@ kaggle/
 Bộ kiểm tra offline dùng worker giả lập, đồ thị nghiên cứu thật, một PDF tổng hợp và SQLite tạm.
 
 ```powershell
-python -m pytest -q src/tests/test_worker_provenance_smoke.py
+python -m pytest -q main/tests/test_worker_provenance_smoke.py
 ```
 
 Khi worker GPU Finetune đã chạy mã ghi phiên bản checkpoint, dùng tệp cấu hình chứa `REMOTE_INFERENCE_URL` để nghiệm thu qua endpoint thật.
 
 ```powershell
-python src/eval/smoke_worker_provenance.py --env-file .env
+python main/eval/smoke_worker_provenance.py --env-file .env
 ```
 
 Lệnh in một bản ghi JSON. Mã thoát 0 xác nhận run đã lưu phiên bản Qwen base, SHA-256 của LoRA Generator và NLI, cùng trích dẫn trang 1 gắn với mã băm PDF. Mã thoát 1 kèm trường `failed_check` chỉ ra điều kiện chưa đạt. Worker nhận câu hỏi và đoạn trích từ PDF tổng hợp.

@@ -652,7 +652,7 @@ def test_live_bug_c_table_escalation_parallel_nli_and_nei_math_upgrade(monkeypat
         {"claim_id": "c1", "claim": "Qwen3-8B achieves 14.6 samples/s with 4-bit NF4.", "evidence": table_evidence},
         {"claim_id": "c2", "claim": "Latency p50 is 68.5 ms.", "evidence": "Latency p50 is 68.5 ms on T4."},
     ]
-    nli_rows = verifier_mod.specialist_nli(pairs, FakeClient(), finetuned=True)
+    nli_rows = verifier_mod.specialist_nli(pairs, FakeClient(), finetuned=True, generator_model_family="gemini_flash")
     assert [r["claim_id"] for r in nli_rows] == ["c1", "c2"]
     assert escalated_ids == ["c1"]
     assert nli_rows[0]["status"] == "SUPPORT"

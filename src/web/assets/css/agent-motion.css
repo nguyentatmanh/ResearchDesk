@@ -216,6 +216,8 @@ body.view-theatre #sidecar {
   flex: 1;
   min-width: 0;
   height: 100vh;
+  height: 100dvh;
+  height: var(--vvh, 100dvh);
   flex-direction: column;
   background: var(--ams-bg);
   color: var(--ams-text);
@@ -729,6 +731,8 @@ body.view-theatre #agentTheatreView {
   justify-content: safe center;
   cursor: grab;
   user-select: none;
+  touch-action: none;
+  -webkit-overflow-scrolling: touch;
 }
 
 .ams-stage-scroll.is-panning {
@@ -4618,4 +4622,578 @@ body.view-theatre #agentTheatreView {
   .answer-reveal-block {
     transition-duration: 0.01ms !important;
   }
+}
+
+/* ================== 13. WAVE 63: MULTI-DEVICE & TOUCH ANIMATION ERGONOMICS ================== */
+
+/* Standalone Theatre 3-mode pane bar (hidden on desktop & hidden inside V2 workspace) */
+.theatre-mobile-pane-bar {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 6px 10px;
+  background: #ffffff;
+  border-bottom: 1px solid rgba(28, 25, 23, 0.1);
+  flex-shrink: 0;
+}
+
+.theatre-mobile-pane-btn {
+  flex: 1 1 0;
+  min-height: 34px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(28, 25, 23, 0.12);
+  background: var(--ams-surface-low, #f5f2ec);
+  color: var(--ams-muted, #44403c);
+  font-family: var(--ams-serif);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.theatre-mobile-pane-btn.active {
+  background: var(--ams-primary, #1d3b8b);
+  border-color: var(--ams-primary, #1d3b8b);
+  color: #ffffff;
+  box-shadow: 0 2px 8px rgba(29, 59, 139, 0.22);
+}
+
+#rdMotionWorkspace .theatre-mobile-pane-bar {
+  display: none !important;
+}
+
+/* Tablet & Phone: Standalone Motion Studio Inspector Drawer + Fluid S-Curve Stage */
+@media (max-width: 1024px) {
+  #agentMotionView .ams-header,
+  #agentTheatreView .ams-header {
+    padding-top: calc(6px + env(safe-area-inset-top));
+    padding-left: max(10px, env(safe-area-inset-left));
+    padding-right: max(10px, env(safe-area-inset-right));
+  }
+
+  #agentMotionView .ams-stage-meta {
+    padding: 8px 10px 6px;
+    gap: 6px;
+  }
+
+  #agentMotionView .ams-legend-row {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    max-width: 100%;
+    padding-bottom: 2px;
+  }
+
+  #agentMotionView .ams-legend-row::-webkit-scrollbar {
+    display: none;
+  }
+
+  #agentMotionView .ams-legend-chip {
+    flex-shrink: 0;
+  }
+
+  /* Overlay Inspector Drawer so the S-Curve animation canvas gets 100% viewport width */
+  #agentMotionView .ams-inspector {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(360px, 92vw);
+    max-width: 92vw;
+    z-index: 55;
+    box-shadow: -10px 0 32px rgba(15, 23, 42, 0.18);
+    transform: translate3d(0, 0, 0);
+    transition: transform 0.24s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.2s ease, visibility 0.2s ease;
+  }
+
+  #agentMotionView .ams-inspector.collapsed {
+    width: min(360px, 92vw);
+    min-width: 0;
+    transform: translate3d(105%, 0, 0);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+  }
+
+  .ams-zoom-bar {
+    right: 10px;
+    bottom: 10px;
+  }
+
+  .ams-zoom-btn,
+  .ams-zoom-readout,
+  .ams-zoom-fit-btn {
+    min-height: 32px;
+  }
+
+  .ams-zoom-btn {
+    width: 32px;
+    height: 32px;
+  }
+}
+
+/* Tablet Portrait & Phone: Standalone Live PDF & Report Theatre 3-Mode Switcher */
+@media (max-width: 980px) {
+  #agentTheatreView:has(#theatreSplitBody[style*="grid"]) .theatre-mobile-pane-bar {
+    display: flex;
+  }
+
+  #agentTheatreView[data-mobile-pane="pdf"] .theatre-body {
+    grid-template-columns: 1fr;
+    grid-template-rows: 1fr;
+  }
+
+  #agentTheatreView[data-mobile-pane="pdf"] .theatre-report-pane {
+    display: none;
+  }
+
+  #agentTheatreView[data-mobile-pane="report"] .theatre-body {
+    grid-template-columns: 1fr;
+    grid-template-rows: 1fr;
+  }
+
+  #agentTheatreView[data-mobile-pane="report"] .theatre-pdf-pane {
+    display: none;
+  }
+
+  #agentTheatreView[data-mobile-pane="split"] .theatre-body {
+    grid-template-columns: 1fr;
+    grid-template-rows: 1fr 1fr;
+  }
+
+  #agentTheatreView .theatre-pdf-pane {
+    border-right: none;
+    border-bottom: 1px solid rgba(28, 25, 23, 0.12);
+  }
+
+  .theatre-agent-bar,
+  .theatre-stage-pills {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+
+  .theatre-agent-bar::-webkit-scrollbar,
+  .theatre-stage-pills::-webkit-scrollbar {
+    display: none;
+  }
+
+  .theatre-stage-pill {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+}
+
+/* Mobile Phone Polish (<= 768px) for Studio, Theatre, and Inline Live Stage */
+@media (max-width: 768px) {
+  .ams-header {
+    padding: calc(6px + env(safe-area-inset-top)) 10px 6px;
+    gap: 6px;
+  }
+
+  .ams-header-title {
+    font-size: 13.5px;
+    max-width: 140px;
+  }
+
+  .ams-header-center {
+    order: 3;
+    flex: 1 1 100%;
+    justify-content: center;
+  }
+
+  .ams-header-center .workspace-view-switcher {
+    width: 100%;
+    justify-content: space-between;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+
+  .ams-header-center .workspace-view-switcher::-webkit-scrollbar {
+    display: none;
+  }
+
+  .ams-header-center .view-switch-btn {
+    flex: 1 0 auto;
+    justify-content: center;
+    padding: 5px 8px;
+    font-size: 12px;
+    min-height: 32px;
+  }
+
+  .ams-icon-btn {
+    height: 34px;
+    padding: 0 9px;
+    font-size: 12px;
+  }
+
+  .ams-icon-btn.icon-only {
+    width: 34px;
+  }
+
+  .ams-playback-bar {
+    flex-wrap: wrap;
+    justify-content: space-between;
+    padding: 8px 10px calc(8px + env(safe-area-inset-bottom));
+    gap: 6px 8px;
+  }
+
+  .ams-pb-slider-wrap {
+    order: -1;
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  .ams-pb-slider {
+    flex: 1 1 auto;
+    width: 100%;
+  }
+
+  .ams-pb-divider {
+    display: none;
+  }
+
+  .ams-pb-btn {
+    width: 36px;
+    height: 36px;
+  }
+
+  .ams-speed-btn,
+  .ams-live-btn {
+    min-height: 32px;
+    padding: 4px 8px;
+  }
+
+  .theatre-pane-bar {
+    height: auto;
+    min-height: 44px;
+    padding: 6px 10px;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .theatre-pdf-controls {
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .theatre-mini-btn {
+    height: 30px;
+    min-width: 30px;
+    padding: 0 9px;
+  }
+
+  .theatre-layout-btn {
+    height: 28px;
+    padding: 0 9px;
+  }
+
+  .theatre-minimap-rail {
+    display: none;
+  }
+
+  .theatre-offscreen-tray {
+    right: 12px;
+  }
+
+  .theatre-pdf-scroll {
+    padding: 14px 8px 30px;
+  }
+
+  .theatre-manuscript {
+    padding: 16px 14px 36px;
+  }
+
+  .theatre-pdf-stack.is-overview-grid {
+    grid-template-columns: 1fr;
+  }
+
+  /* Inline Live Motion Stage inside Chat Cards (keep all 7 animated agents crisp on phone!) */
+  .ils-stage-canvas {
+    padding: 8px 8px 9px;
+  }
+
+  .ils-orbit-wrap {
+    padding-top: 12px;
+  }
+
+  .ils-orbit-nodes {
+    gap: 1px;
+  }
+
+  .ils-node {
+    gap: 4px;
+    padding: 0 1px;
+  }
+
+  .ils-node-circle {
+    width: 27px;
+    height: 27px;
+  }
+
+  .ils-node-circle svg {
+    width: 13px;
+    height: 13px;
+  }
+
+  .ils-node-label {
+    font-size: 9px;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ils-spotlight {
+    margin: 7px 8px;
+    padding: 8px 10px;
+  }
+
+  .ils-spotlight-title {
+    font-size: 13px;
+  }
+
+  .ils-playback-bar {
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 7px 8px;
+  }
+
+  .ils-pb-btn {
+    width: 30px;
+    height: 30px;
+    font-size: 11px;
+  }
+
+  .ils-pb-play {
+    width: 32px;
+    height: 32px;
+  }
+
+  .ils-pb-chip {
+    height: 28px;
+    padding: 0 9px;
+    font-size: 11px;
+  }
+
+  .ils-ext-btn {
+    min-height: 28px;
+    padding: 3px 8px;
+    font-size: 11px;
+  }
+
+  .ils-ev-chip {
+    padding: 3px 8px;
+    font-size: 10.5px;
+  }
+
+  /* Sidecar PDF Live Presence Bar on narrow viewports */
+  .pdf-live-theatre-bar {
+    padding: 6px 8px;
+    gap: 6px;
+  }
+
+  .pltb-follow-btn {
+    padding: 4px 9px;
+    font-size: 11px;
+  }
+
+  .pltb-close-btn {
+    width: 28px;
+    height: 28px;
+  }
+}
+
+@media (max-width: 420px) {
+  .ils-node-circle {
+    width: 24px;
+    height: 24px;
+  }
+
+  .ils-node-label {
+    font-size: 8.5px;
+  }
+
+  .ams-zoom-fit-btn span {
+    display: none;
+  }
+
+  .ams-zoom-fit-btn {
+    padding: 0 8px;
+  }
+}
+
+/* ================== 14. WAVE 66: DARK MODE FOR AGENT MOTION STUDIO, THEATRE & INLINE STAGE ================== */
+[data-theme="dark"] #agentMotionView,
+[data-theme="dark"] #agentTheatreView,
+body.dark #agentMotionView,
+body.dark #agentTheatreView {
+  --ams-bg: #0b0f19;
+  --ams-grid: #1e293b;
+  --ams-surface: #111827;
+  --ams-surface-low: #161f32;
+  --ams-surface-med: #1e293b;
+  --ams-surface-high: #334155;
+  --ams-text: #f1f5f9;
+  --ams-muted: #cbd5e1;
+  --ams-faint: #94a3b8;
+  --ams-primary: #60a5fa;
+  --ams-primary-soft: rgba(59, 130, 246, 0.18);
+}
+
+[data-theme="dark"] .ams-header,
+[data-theme="dark"] .ams-inspector,
+[data-theme="dark"] .ams-inspector-detail,
+[data-theme="dark"] .ams-playback-bar,
+[data-theme="dark"] .ams-zoom-bar,
+[data-theme="dark"] .ams-empty-state,
+[data-theme="dark"] .theatre-pane-bar,
+[data-theme="dark"] .theatre-mobile-pane-bar,
+[data-theme="dark"] .theatre-agent-bar,
+[data-theme="dark"] .theatre-stage-ribbon,
+[data-theme="dark"] .theatre-minimap-rail,
+[data-theme="dark"] .pdf-live-theatre-bar,
+body.dark .ams-header,
+body.dark .ams-inspector,
+body.dark .ams-inspector-detail,
+body.dark .ams-playback-bar,
+body.dark .ams-zoom-bar,
+body.dark .ams-empty-state,
+body.dark .theatre-pane-bar,
+body.dark .theatre-mobile-pane-bar,
+body.dark .theatre-agent-bar,
+body.dark .theatre-stage-ribbon,
+body.dark .theatre-minimap-rail,
+body.dark .pdf-live-theatre-bar {
+  background: #111827;
+  border-color: rgba(148, 163, 184, 0.18);
+  color: #f1f5f9;
+}
+
+[data-theme="dark"] .ams-station,
+[data-theme="dark"] .ams-detail-excerpt,
+[data-theme="dark"] .ams-query-pill,
+[data-theme="dark"] .ams-legend-chip,
+[data-theme="dark"] .ams-icon-btn,
+[data-theme="dark"] .theatre-agent-chip,
+[data-theme="dark"] .theatre-manuscript,
+[data-theme="dark"] .theatre-mm-page,
+body.dark .ams-station,
+body.dark .ams-detail-excerpt,
+body.dark .ams-query-pill,
+body.dark .ams-legend-chip,
+body.dark .ams-icon-btn,
+body.dark .theatre-agent-chip,
+body.dark .theatre-manuscript,
+body.dark .theatre-mm-page {
+  background: #161f32;
+  border-color: rgba(148, 163, 184, 0.2);
+  color: #f1f5f9;
+}
+
+[data-theme="dark"] .ams-hub,
+body.dark .ams-hub {
+  background: radial-gradient(circle at 35% 30%, #1e293b 0%, #162033 75%, #0f172a 100%);
+  border-color: rgba(96, 165, 250, 0.5);
+}
+
+[data-theme="dark"] .theatre-pdf-pane,
+body.dark .theatre-pdf-pane {
+  background: #161d2e;
+}
+
+[data-theme="dark"] .inline-live-stage,
+body.dark .inline-live-stage {
+  --ils-paper: #111827;
+  --ils-grid: #1e293b;
+  --ils-ink: #f1f5f9;
+  --ils-muted: #94a3b8;
+  --ils-faint: #64748b;
+  --ils-border: rgba(148, 163, 184, 0.2);
+}
+
+[data-theme="dark"] .ils-spotlight,
+[data-theme="dark"] .ils-playback-bar,
+[data-theme="dark"] .ils-node-circle,
+[data-theme="dark"] .ils-pb-btn,
+[data-theme="dark"] .ils-pb-chip,
+[data-theme="dark"] .ils-ev-chip,
+[data-theme="dark"] .ils-ext-btn,
+body.dark .ils-spotlight,
+body.dark .ils-playback-bar,
+body.dark .ils-node-circle,
+body.dark .ils-pb-btn,
+body.dark .ils-pb-chip,
+body.dark .ils-ev-chip,
+body.dark .ils-ext-btn {
+  background: #161f32;
+  border-color: rgba(148, 163, 184, 0.22);
+  color: #e2e8f0;
+}
+
+[data-theme="dark"] .ils-node-label,
+[data-theme="dark"] .pltb-action-text,
+body.dark .ils-node-label,
+body.dark .pltb-action-text {
+  color: #cbd5e1;
+}
+
+[data-theme="dark"] .thinking-motion-btn,
+body.dark .thinking-motion-btn {
+  background: rgba(37, 99, 235, 0.22);
+  border-color: rgba(96, 165, 250, 0.42);
+  color: #bfdbfe;
+}
+
+[data-theme="dark"] .thinking-motion-btn:hover,
+body.dark .thinking-motion-btn:hover {
+  background: #2563eb;
+  border-color: #3b82f6;
+  color: #ffffff;
+}
+
+[data-theme="dark"] .live-stage-pill,
+body.dark .live-stage-pill {
+  background: #161f32;
+  color: #94a3b8;
+}
+
+[data-theme="dark"] .live-stage-pill.is-active,
+body.dark .live-stage-pill.is-active {
+  background: #2563eb;
+  color: #ffffff;
+}
+
+[data-theme="dark"] .live-stage-pill.is-done,
+body.dark .live-stage-pill.is-done {
+  background: rgba(16, 185, 129, 0.2);
+  color: #6ee7b7;
+}
+
+[data-theme="dark"] .view-switch-step-badge,
+[data-theme="dark"] .canvas-top-bar .workspace-view-switcher .view-switch-step-badge,
+body.dark .view-switch-step-badge,
+body.dark .canvas-top-bar .workspace-view-switcher .view-switch-step-badge {
+  background: rgba(37, 99, 235, 0.28);
+  color: #bfdbfe;
+  border: 1px solid rgba(96, 165, 250, 0.36);
+}
+
+[data-theme="dark"] .pdf-agent-overlay-btn,
+body.dark .pdf-agent-overlay-btn {
+  background: #161f32;
+  border-color: rgba(148, 163, 184, 0.24);
+  color: #cbd5e1;
+}
+
+[data-theme="dark"] .pdf-agent-overlay-btn.active,
+body.dark .pdf-agent-overlay-btn.active {
+  background: rgba(37, 99, 235, 0.25);
+  border-color: rgba(96, 165, 250, 0.48);
+  color: #bfdbfe;
 }

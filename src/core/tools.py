@@ -35,6 +35,7 @@ from core.pdf_ingest import (
     extract_page_diagrams_graph,
     extract_page_equations_2d,
     extract_page_tables_sharded,
+    is_garbled_native_pdf_text,
     ocr_pdf_page_if_needed,
     record_ingest_manifest,
     stitch_cross_page_tables,
@@ -622,70 +623,78 @@ def _parse_and_cache_selected_pdf_locked(
 
                     layout_text, is_two_col = _extract_page_text_layout_aware_with_meta(page)
                     raw_text = _reconstruct_broken_pdf_equations(layout_text)
-                    current_section = _detect_section_heading(raw_text, current_section)
                     clean_text = re.sub(r"[ \t]+", " ", raw_text).strip()
+                    native_text_garbled = bool(clean_text) and is_garbled_native_pdf_text(clean_text)
+                    if not native_text_garbled:
+                        current_section = _detect_section_heading(raw_text, current_section)
                     native_text_method = "native_text_2col" if is_two_col else "native_text"
                     native_text_conf = 0.96 if is_two_col else 0.98
 
-                    page_tables = extract_page_tables_sharded(
-                        page,
-                        doc_title=doc_title,
-                        doc_sha256=doc_sha256,
-                        page_no=page_no,
-                        resolved=resolved,
-                        section_title=current_section,
-                    )
-                    table_bboxes_on_page = [
-                        list((tc.get("table_metadata") or {}).get("table_bbox_on_page") or tc.get("bbox") or [])
-                        for tc in page_tables
-                        if tc.get("bbox")
-                    ]
-                    page_diagrams = extract_page_diagrams_graph(
-                        page,
-                        doc_title=doc_title,
-                        doc_sha256=doc_sha256,
-                        page_no=page_no,
-                        resolved=resolved,
-                        section_title=current_section,
-                        excluded_table_bboxes=table_bboxes_on_page,
-                    )
-                    diagram_bboxes_on_page = [
-                        list(dc.get("bbox") or [])
-                        for dc in page_diagrams
-                        if dc.get("bbox")
-                    ]
-                    page_charts = extract_page_charts_structured(
-                        page,
-                        doc_title=doc_title,
-                        doc_sha256=doc_sha256,
-                        page_no=page_no,
-                        resolved=resolved,
-                        section_title=current_section,
-                        excluded_bboxes=[*table_bboxes_on_page, *diagram_bboxes_on_page],
-                    )
-                    page_equations = extract_page_equations_2d(
-                        page,
-                        doc_title=doc_title,
-                        doc_sha256=doc_sha256,
-                        page_no=page_no,
-                        resolved=resolved,
-                        section_title=current_section,
-                    )
-                    if not page_equations and clean_text:
-                        page_equations = _extract_page_equation_chunks(
-                            raw_text,
+                    if native_text_garbled:
+                        page_tables = []
+                        page_diagrams = []
+                        page_charts = []
+                        page_equations = []
+                    else:
+                        page_tables = extract_page_tables_sharded(
+                            page,
                             doc_title=doc_title,
+                            doc_sha256=doc_sha256,
                             page_no=page_no,
                             resolved=resolved,
                             section_title=current_section,
                         )
-                        for eq_c in page_equations:
-                            eq_c.setdefault("bbox", default_page_bbox)
-                            eq_c.setdefault("page_rotation", rotation)
-                            eq_c.setdefault("document_sha256", doc_sha256)
-                            eq_c.setdefault("extractor_version", EXTRACTOR_VERSION)
-                            eq_c.setdefault("extraction_method", "equation_text_regex")
-                            eq_c.setdefault("confidence", 0.80)
+                        table_bboxes_on_page = [
+                            list((tc.get("table_metadata") or {}).get("table_bbox_on_page") or tc.get("bbox") or [])
+                            for tc in page_tables
+                            if tc.get("bbox")
+                        ]
+                        page_diagrams = extract_page_diagrams_graph(
+                            page,
+                            doc_title=doc_title,
+                            doc_sha256=doc_sha256,
+                            page_no=page_no,
+                            resolved=resolved,
+                            section_title=current_section,
+                            excluded_table_bboxes=table_bboxes_on_page,
+                        )
+                        diagram_bboxes_on_page = [
+                            list(dc.get("bbox") or [])
+                            for dc in page_diagrams
+                            if dc.get("bbox")
+                        ]
+                        page_charts = extract_page_charts_structured(
+                            page,
+                            doc_title=doc_title,
+                            doc_sha256=doc_sha256,
+                            page_no=page_no,
+                            resolved=resolved,
+                            section_title=current_section,
+                            excluded_bboxes=[*table_bboxes_on_page, *diagram_bboxes_on_page],
+                        )
+                        page_equations = extract_page_equations_2d(
+                            page,
+                            doc_title=doc_title,
+                            doc_sha256=doc_sha256,
+                            page_no=page_no,
+                            resolved=resolved,
+                            section_title=current_section,
+                        )
+                        if not page_equations and clean_text:
+                            page_equations = _extract_page_equation_chunks(
+                                raw_text,
+                                doc_title=doc_title,
+                                page_no=page_no,
+                                resolved=resolved,
+                                section_title=current_section,
+                            )
+                            for eq_c in page_equations:
+                                eq_c.setdefault("bbox", default_page_bbox)
+                                eq_c.setdefault("page_rotation", rotation)
+                                eq_c.setdefault("document_sha256", doc_sha256)
+                                eq_c.setdefault("extractor_version", EXTRACTOR_VERSION)
+                                eq_c.setdefault("extraction_method", "equation_text_regex")
+                                eq_c.setdefault("confidence", 0.80)
 
                     page_chunk_start = len(chunks)
                     tier_used = "tier1_native"
@@ -715,10 +724,18 @@ def _parse_and_cache_selected_pdf_locked(
                             round(max(b[3] for b in matched_boxes), 2),
                         ]
 
-                    # Tier-1 Scan OCR: pure scan (<15 chars) OR hybrid scan (watermark/header <85 chars + >=55% raster image area)
+                    # Tier-1 Scan OCR: pure scan (<15 chars), hybrid scan (watermark/header <85 chars + >=55% raster),
+                    # OR broken/shifted ToUnicode CMap native text layer (e.g. Caesar-shifted legacy IEEE PDFs).
                     ocr_info: dict[str, Any] | None = None
                     needs_scan_ocr = False
-                    if len(clean_text) < 15:
+                    if native_text_garbled:
+                        needs_scan_ocr = True
+                        logger.info(
+                            "[ToolRegistry] Detected corrupted ToUnicode native text on %s p.%d; switching to visual OCR.",
+                            doc_title,
+                            page_no,
+                        )
+                    elif len(clean_text) < 15:
                         needs_scan_ocr = bool(page.get_image_info()) or bool(page.get_drawings())
                     elif len(clean_text) < 85:
                         try:
@@ -738,35 +755,96 @@ def _parse_and_cache_selected_pdf_locked(
                         ocr_txt = (ocr_info.get("text") or "").strip()
                         if ocr_txt:
                             tier_used = "tier1_ocr"
+                            current_section = _detect_section_heading(ocr_txt, current_section)
                             ocr_method = str(ocr_info.get("extraction_method") or "ocr_fallback")
                             ocr_conf = float(ocr_info.get("confidence", 0.80))
-                            cid = f"{doc_title}_p{page_no}_ocr1"
-                            chunks.append({
-                                "id": cid,
-                                "chunk_id": cid,
-                                "doc_id": doc_title,
-                                "document_sha256": doc_sha256,
-                                "title": doc_title,
-                                "page_no": page_no,
-                                "page": page_no,
-                                "page_rotation": rotation,
-                                "coordinate_space": "pdf_points_top_left",
-                                "extractor_version": EXTRACTOR_VERSION,
-                                "bbox": ocr_info.get("bbox") or default_page_bbox,
-                                "text": ocr_txt,
-                                "raw_text": ocr_txt,
-                                "normalized_text": ocr_txt,
-                                "content": ocr_txt,
-                                "sentences": [l["text"] for l in (ocr_info.get("lines") or []) if l.get("text")],
-                                "source_path": resolved,
-                                "is_selected_pdf": True,
-                                "unit_type": "ocr_scan",
-                                "extraction_method": ocr_method,
-                                "confidence": ocr_conf,
-                                "ocr_engine": ocr_info.get("engine", ""),
-                                "ocr_confidence": ocr_conf,
-                                "section_title": current_section,
-                            })
+                            ocr_lines = [l for l in (ocr_info.get("lines") or []) if isinstance(l, dict) and str(l.get("text") or "").strip()]
+                            if ocr_lines and len(ocr_txt.split()) > chunk_size_words:
+                                # Split dense OCR pages into localized ~chunk_size_words chunks with exact line-union bboxes
+                                ocr_groups: list[list[dict[str, Any]]] = []
+                                cur_grp: list[dict[str, Any]] = []
+                                cur_w = 0
+                                for ln in ocr_lines:
+                                    lw = len(str(ln.get("text") or "").split())
+                                    if cur_w + lw > chunk_size_words and cur_grp:
+                                        ocr_groups.append(cur_grp)
+                                        cur_grp = cur_grp[-2:]
+                                        cur_w = sum(len(str(x.get("text") or "").split()) for x in cur_grp)
+                                    cur_grp.append(ln)
+                                    cur_w += lw
+                                if cur_grp:
+                                    ocr_groups.append(cur_grp)
+                                for o_idx, grp in enumerate(ocr_groups, 1):
+                                    g_txt = "\n".join(str(x["text"]) for x in grp).strip()
+                                    if not g_txt:
+                                        continue
+                                    g_boxes = [x["bbox"] for x in grp if isinstance(x.get("bbox"), (list, tuple)) and len(x["bbox"]) == 4]
+                                    g_bbox = (
+                                        [
+                                            round(min(float(b[0]) for b in g_boxes), 2),
+                                            round(min(float(b[1]) for b in g_boxes), 2),
+                                            round(max(float(b[2]) for b in g_boxes), 2),
+                                            round(max(float(b[3]) for b in g_boxes), 2),
+                                        ]
+                                        if g_boxes
+                                        else (ocr_info.get("bbox") or default_page_bbox)
+                                    )
+                                    current_section = _detect_section_heading(g_txt, current_section)
+                                    cid = f"{doc_title}_p{page_no}_ocr{o_idx}"
+                                    chunks.append({
+                                        "id": cid,
+                                        "chunk_id": cid,
+                                        "doc_id": doc_title,
+                                        "document_sha256": doc_sha256,
+                                        "title": doc_title,
+                                        "page_no": page_no,
+                                        "page": page_no,
+                                        "page_rotation": rotation,
+                                        "coordinate_space": "pdf_points_top_left",
+                                        "extractor_version": EXTRACTOR_VERSION,
+                                        "bbox": g_bbox,
+                                        "text": g_txt,
+                                        "raw_text": g_txt,
+                                        "normalized_text": g_txt,
+                                        "content": g_txt,
+                                        "sentences": [str(x["text"]) for x in grp],
+                                        "source_path": resolved,
+                                        "is_selected_pdf": True,
+                                        "unit_type": "ocr_scan",
+                                        "extraction_method": ocr_method,
+                                        "confidence": ocr_conf,
+                                        "ocr_engine": ocr_info.get("engine", ""),
+                                        "ocr_confidence": ocr_conf,
+                                        "section_title": current_section,
+                                    })
+                            else:
+                                cid = f"{doc_title}_p{page_no}_ocr1"
+                                chunks.append({
+                                    "id": cid,
+                                    "chunk_id": cid,
+                                    "doc_id": doc_title,
+                                    "document_sha256": doc_sha256,
+                                    "title": doc_title,
+                                    "page_no": page_no,
+                                    "page": page_no,
+                                    "page_rotation": rotation,
+                                    "coordinate_space": "pdf_points_top_left",
+                                    "extractor_version": EXTRACTOR_VERSION,
+                                    "bbox": ocr_info.get("bbox") or default_page_bbox,
+                                    "text": ocr_txt,
+                                    "raw_text": ocr_txt,
+                                    "normalized_text": ocr_txt,
+                                    "content": ocr_txt,
+                                    "sentences": [l["text"] for l in ocr_lines],
+                                    "source_path": resolved,
+                                    "is_selected_pdf": True,
+                                    "unit_type": "ocr_scan",
+                                    "extraction_method": ocr_method,
+                                    "confidence": ocr_conf,
+                                    "ocr_engine": ocr_info.get("engine", ""),
+                                    "ocr_confidence": ocr_conf,
+                                    "section_title": current_section,
+                                })
                             # Also extract any math equations present in scanned OCR lines
                             if not page_equations:
                                 ocr_eqs = _extract_page_equation_chunks(
@@ -785,7 +863,7 @@ def _parse_and_cache_selected_pdf_locked(
                                     eq_c["confidence"] = round(min(ocr_conf, 0.76), 4)
                                 page_equations = ocr_eqs
 
-                    if clean_text:
+                    if clean_text and not (native_text_garbled and tier_used == "tier1_ocr"):
                         # Split into sentences first so chunks never cut mid-sentence; keep short math equations intact
                         sentences = [
                             s.strip()

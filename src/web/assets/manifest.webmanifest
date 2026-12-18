@@ -1,0 +1,20 @@
+{
+  "name": "ResearchDesk — Trợ Lý Nghiên Cứu Đa Tác Tử",
+  "short_name": "ResearchDesk",
+  "description": "Trợ lý nghiên cứu khoa học đa tác tử với đối soát NLI, diễn hoạt Agent trực tiếp và trích dẫn PDF gốc.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#f8fafc",
+  "theme_color": "#ffffff",
+  "lang": "vi",
+  "icons": [
+    {
+      "src": "icons/researchdesk-logo.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -239,6 +239,7 @@ def check_math_and_domain_consistency(claim_text: str, evidence_text: str) -> tu
 _MASK_NON_NEGATION_RE = re.compile(
     r"\b(?:"
     r"không\s+(?:khí|gian|hàng|lực|phận|độ|chỉ|những)|chân\s+không|"
+    r"không\s+(?:cân\s+(?:đối|bằng)|đồng\s+(?:đều|nhất|bộ)|hợp\s+lệ|tuyến\s+tính|đối\s+xứng|(?:có\s+)?giám\s+sát|liên\s+tục|tập\s+trung)|"
     r"(?:tổng\s+)?bằng\s+không|"
     r"(?:tiến\s+(?:về|tới)|hội\s+tụ\s+về|về(?:\s+phía)?|gần|tại|lớn\s+hơn|nhỏ\s+hơn)\s+không|"
     r"(?:vector|vectơ|véc-?tơ|ma\s+trận|số|mốc|gốc|tọa\s+độ)\s+không"
@@ -824,6 +825,66 @@ def _tags(text: str, patterns: Mapping[str, str]) -> set[str]:
     return {key for key, pattern in patterns.items() if re.search(r"\b(?:" + pattern + r")\b", text, re.I)}
 
 
+def _prepare_source_for_split_validation(source: str) -> str:
+    """
+    Preserve split-to-metric association in flattened PDF tables (e.g. `Valid` followed by
+    `Loss/Accuracy/Precision/Recall/F1-score` lines) and unwrap soft PDF prose line breaks so
+    a single sentence wrapped across 2-column PDF lines is never shattered into orphan fragments.
+    """
+    # PyMuPDF often merges a trailing table split label onto the end of the previous row
+    # (e.g. "99,68% Valid\nLoss: 127,69%"). Detach trailing split labels onto their own line.
+    pre_lines: list[str] = []
+    for raw_ln in source.splitlines():
+        m_tail = re.match(r"^(.+?\S)\s+(Train|Valid|Validation|Dev|Test)\s*$", raw_ln.strip())
+        if m_tail and re.search(r"[\d%]", m_tail.group(1)):
+            pre_lines.append(m_tail.group(1))
+            pre_lines.append(m_tail.group(2))
+        else:
+            pre_lines.append(raw_ln)
+    lines = pre_lines
+    out_lines: list[str] = []
+    active_split = ""
+    metric_line_re = re.compile(
+        r"^(?:loss|accuracy|precision|recall|f1(?:[ -]score)?|macro\s+avg|micro\s+avg|weighted\s+avg|"
+        r"auc|bleu|rouge|mrr|ndcg|\d+(?:[.,]\d+)?\s*%?)\b",
+        re.I,
+    )
+    for raw_ln in lines:
+        ln = raw_ln.strip()
+        if not ln:
+            active_split = ""
+            out_lines.append("")
+            continue
+        if _SPLIT_TAG_RE.fullmatch(ln):
+            active_split = ln
+            continue
+        if active_split:
+            if metric_line_re.match(ln):
+                out_lines.append(f"{active_split} set {ln}")
+                continue
+            # Also attach standalone numeric cells right after metric name under same active split
+            if re.fullmatch(r"[\d.,%\s/+-]+", ln):
+                if out_lines:
+                    out_lines[-1] = f"{out_lines[-1]} {ln}"
+                else:
+                    out_lines.append(f"{active_split} set {ln}")
+                continue
+            # New method or prose paragraph resets active table split header
+            active_split = ""
+        # Unwrap soft mid-sentence PDF line breaks in prose (keep hard breaks after sentence punctuation or bullets)
+        if (
+            out_lines
+            and out_lines[-1]
+            and not re.search(r"[.!?;:]$", out_lines[-1])
+            and not re.match(r"^(?:[•●▪\-–—*]|\d+[.)]|(?:train|test|valid|validation|dev)\s+set\b)", ln, re.I)
+            and not re.match(r"^(?:train|test|valid|validation|dev)\s+set\b", out_lines[-1], re.I)
+        ):
+            out_lines[-1] = f"{out_lines[-1]} {ln}"
+        else:
+            out_lines.append(ln)
+    return "\n".join(out_lines)
+
+
 def validate_support(claim: str, source: str) -> tuple[bool, str, str]:
     """Necessary conditions for support. Word overlap alone cannot establish these relations."""
     if not claim.strip() or not source.strip():
@@ -834,8 +895,8 @@ def validate_support(claim: str, source: str) -> tuple[bool, str, str]:
     causal = _CAUSE.search(claim) and not has_clause_negation(claim)
     if not (splits or metrics or changes or causal):
         return True, "SUPPORT", "ok"
-    # Associate a standalone row label with its measurement line in PDF text tables.
-    source = re.sub(r"(?im)^(train|test|valid|validation|dev)[ \t]*\n(?=\S)", r"\1 set ", source)
+    # Associate standalone split row labels with their metric lines and unwrap soft PDF prose line breaks.
+    source = _prepare_source_for_split_validation(source)
     clauses = re.split(r"(?<=[.!?;])\s+|\n+|,\s*(?:whereas|while|but|còn|nhưng|trong khi)\s+", source, flags=re.I)
     if causal and not any(_CAUSE.search(s) and not has_clause_negation(s) for s in clauses):
         return False, "NOT_ENOUGH_INFO", "causality_not_established"
@@ -845,8 +906,22 @@ def validate_support(claim: str, source: str) -> tuple[bool, str, str]:
     if "|" in source and source.count("|") >= 2:
         return True, "SUPPORT", "structured_table"
     candidates = [s for s in clauses if re.search(r"\d", s)]
-    if len(splits) == 1:
-        candidates = [s for s in candidates if splits <= dataset_splits(s)]
+    effective_splits = set(splits)
+    if len(effective_splits) == 1:
+        matched_cands = [s for s in candidates if effective_splits <= dataset_splits(s)]
+        # In Vietnamese 2-split (Train / Valid) papers with NO separate Test split, authors routinely
+        # refer to the Valid evaluation split as "tập kiểm thử". Allow that mapping ONLY when the
+        # source unambiguously has Train + Validation and NO separate Test split.
+        if (
+            not matched_cands
+            and effective_splits == {"test"}
+            and re.search(r"\b(?:tập|bộ|dữ liệu)\s+(?:dữ liệu\s+)?kiểm\s+thử\b", claim, re.I)
+        ):
+            src_all_splits = dataset_splits(source)
+            if "validation" in src_all_splits and "test" not in src_all_splits and "train" in src_all_splits:
+                effective_splits = {"validation"}
+                matched_cands = [s for s in candidates if effective_splits <= dataset_splits(s)]
+        candidates = matched_cands
         if not candidates:
             return False, "NOT_ENOUGH_INFO", "missing_dataset_split"
     if len(metrics) == 1 and _tags(source, _METRIC):
@@ -858,7 +933,7 @@ def validate_support(claim: str, source: str) -> tuple[bool, str, str]:
         if dirs and not changes <= dirs:
             return False, "CONTRADICT", "change_direction_reversed"
     quantities = {(v, u) for v, u, _ in extract_structured_quantities(claim) if u}
-    if len(quantities) == 1 and len(splits) == 1 and not re.search(
+    if len(quantities) == 1 and len(effective_splits) == 1 and not re.search(
             r"\b(?:difference|delta|higher|lower|chênh lệch|percentage points?|điểm phần trăm)\b", claim, re.I):
         value, unit = next(iter(quantities))
         subject = re.search(r"\b(?:model|mô hình|method|phương pháp)\s+([A-Z][\w-]*)\b", claim, re.I)
@@ -1049,6 +1124,30 @@ def check_sentence_entailment_guards(
                                 break
                         except ValueError:
                             pass
+
+    # Double-negative quality preservation (e.g. "không ảnh hưởng tiêu cực" / "không làm suy giảm"
+    # / "without degrading quality") is semantically POSITIVE and aligns with "on-par or better" / "preserves"
+    # even when the source sentence has multiple comma-separated clauses.
+    if (
+        not has_aligned_polarity_sent
+        and claim_neg
+        and not (matching_sents and _BINARY_VERDICT_INLINE_RE.search(matching_sents[0]))
+        and re.search(
+            r"(?:(?:mà\s+)?không\s+(?:ảnh\s+hưởng\s+tiêu\s+cực|làm\s+(?:suy\s+)?giảm|làm\s+mất|gây\s+hại|gây\s+thêm\s+độ\s+trễ)|"
+            r"\b(?:without\s+(?:adversely\s+affecting|degrading|hurting|harming|losing|sacrificing|adding\s+latency)|"
+            r"does\s+not\s+(?:degrade|hurt|harm|adversely\s+affect))\b)",
+            effective_claim,
+            re.I,
+        )
+        and re.search(
+            r"\b(?:on-?par(?:\s+or\s+better)?|matches|comparable|preserves?|maintains?|"
+            r"without\s+(?:adversely\s+affecting|degrading|losing|hurting|harming|sacrificing)|no\s+additional\s+(?:inference\s+)?latency)\b|"
+            r"tương\s+đương|không\s+(?:làm\s+giảm|ảnh\s+hưởng\s+tiêu\s+cực|gây\s+thêm\s+độ\s+trễ)",
+            source_text,
+            re.I,
+        )
+    ):
+        has_aligned_polarity_sent = True
 
     for sent in matching_sents:
         sent_neg, matched_clause = _resolve_sentence_polarity_for_claim(sent, c_exp, c_nums, _pol_stop)

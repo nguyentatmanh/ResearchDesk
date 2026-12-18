@@ -13,11 +13,12 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 from typing import Any, Optional
 import httpx
 
-from core.config import get_role_max_tokens, get_run_settings
+from core.config import get_role_max_tokens, get_run_settings, is_modal_serverless_url
 from core.db import get_cached_llm, log_api_usage, set_cached_llm
 from core.schemas import canonical_adapter_name
 from core.task_scheduler import (
@@ -44,6 +45,35 @@ class UnifiedLLMClient:
         self.http_client_config = http_client_config or HttpClientConfig(timeout=120.0)
         self.http_client = build_http_client(self.http_client_config)
         self._circuit_breaker_until: dict[str, float] = {}
+        self._quota_lock = threading.RLock()
+
+    @staticmethod
+    def _key_fingerprint(api_key: str) -> str:
+        return hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()[:12]
+
+    @staticmethod
+    def _resolve_gemini_keys(config: Any) -> list[str]:
+        """
+        Resolve ordered Gemini API keys for the current RunConfig:
+          - FORCE_QWEN_FALLBACK=True -> [] (strictly skip Gemini).
+          - BYOK_ACTIVE=True -> [config.GEMINI_API_KEY] only (never leak into server pool).
+          - Default -> deduplicated list from GEMINI_API_KEY + comma-separated GEMINI_API_KEYS.
+        """
+        if bool(getattr(config, "FORCE_QWEN_FALLBACK", False)):
+            return []
+        primary = (getattr(config, "GEMINI_API_KEY", "") or "").strip()
+        if bool(getattr(config, "BYOK_ACTIVE", False)):
+            return [primary] if primary else []
+        keys: list[str] = []
+        if primary:
+            keys.append(primary)
+        raw_pool = (getattr(config, "GEMINI_API_KEYS", "") or "").strip()
+        if raw_pool:
+            for item in raw_pool.split(","):
+                k = item.strip()
+                if k and k not in keys:
+                    keys.append(k)
+        return keys
 
     @property
     def settings(self):
@@ -82,9 +112,9 @@ class UnifiedLLMClient:
             key_parts.extend([
                 config.DEFAULT_LLM_MODEL,
                 config.FALLBACK_LLM_MODEL,
-                config.GEMINI_API_KEY,
-                config.DEEPSEEK_API_KEY,
-                config.OPENAI_API_KEY,
+                bool(self._resolve_gemini_keys(config)),
+                bool(config.DEEPSEEK_API_KEY),
+                bool(config.OPENAI_API_KEY),
             ])
         cache_key_str = json.dumps(key_parts, ensure_ascii=False)
         return hashlib.sha256(cache_key_str.encode("utf-8")).hexdigest()
@@ -259,8 +289,35 @@ class UnifiedLLMClient:
         # 2. Cloud Foundation Model (Enforced by centralized Provider Policy Gate)
         from core.provider_router import is_gemini_permitted
 
+        force_qwen_fallback = bool(getattr(config, "FORCE_QWEN_FALLBACK", False))
+        if force_qwen_fallback and self.settings.REMOTE_INFERENCE_URL:
+            try:
+                canon_adapter = canonical_adapter_name(agent)
+                response_text = self._call_remote_kaggle(
+                    task="generate",
+                    payload={
+                        "prompt": prompt,
+                        "system_instruction": system_instruction,
+                        "temperature": temperature,
+                        "max_tokens": max_tokens,
+                        "json_mode": json_mode,
+                        "adapter": canon_adapter,
+                        "mode": "gpu_finetune",
+                    },
+                )
+            except (TokenBudgetStop, TaskCancelledError):
+                raise
+            except Exception as e:
+                logger.warning(f"Forced Qwen fallback for agent '{agent}' failed ({e}).")
+                response_text = ""
+            if response_text and cache_enabled:
+                set_cached_llm(cache_key, prompt, response_text)
+            if response_text:
+                return response_text
+
         cloud_failure_reason = ""
-        if self.settings.GEMINI_API_KEY and is_gemini_permitted(target_mode, role=agent or ""):
+        has_gemini_keys = bool(self._resolve_gemini_keys(self.settings))
+        if has_gemini_keys and is_gemini_permitted(target_mode, role=agent or ""):
             try:
                 response_text = self._call_gemini(
                     prompt, system_instruction, temperature, max_tokens, json_mode
@@ -270,16 +327,43 @@ class UnifiedLLMClient:
             except Exception as e:
                 cloud_failure_reason = f"gemini_error:{type(e).__name__}"
                 logger.warning(f"Gemini API call failed: {e}. Trying fallback provider...")
-        elif self.settings.GEMINI_API_KEY and not is_gemini_permitted(target_mode, role=agent or ""):
-            cloud_failure_reason = "provider_policy_blocked"
+        elif (self.settings.GEMINI_API_KEY or getattr(self.settings, "GEMINI_API_KEYS", "")) and not is_gemini_permitted(target_mode, role=agent or ""):
+            cloud_failure_reason = "quota_qwen_fallback" if force_qwen_fallback else "provider_policy_blocked"
             logger.info(
-                "[ProviderGate] Blocked Gemini API call under mode='%s' (profile='%s', agent='%s').",
+                "[ProviderGate] Blocked Gemini API call under mode='%s' (profile='%s', agent='%s', force_qwen=%s).",
                 target_mode,
                 getattr(self.settings, "HYBRID_PROVIDER_PROFILE", "auto"),
                 agent or "",
+                force_qwen_fallback,
             )
         else:
             cloud_failure_reason = "missing_gemini_api_key"
+
+        # 2b. Hybrid Qwen3-14B Modal GPU fallback when Gemini hits 429/unavailable in hybrid mode
+        if (
+            not response_text
+            and target_mode in {"hybrid", "auto", "optimal"}
+            and self.settings.REMOTE_INFERENCE_URL
+        ):
+            try:
+                canon_adapter = canonical_adapter_name(agent)
+                response_text = self._call_remote_kaggle(
+                    task="generate",
+                    payload={
+                        "prompt": prompt,
+                        "system_instruction": system_instruction,
+                        "temperature": temperature,
+                        "max_tokens": max_tokens,
+                        "json_mode": json_mode,
+                        "adapter": canon_adapter,
+                        "mode": "gpu_finetune",
+                    },
+                )
+            except (TokenBudgetStop, TaskCancelledError):
+                raise
+            except Exception as e:
+                cloud_failure_reason = f"{cloud_failure_reason};qwen_fallback_error:{type(e).__name__}".lstrip(";")
+                logger.warning(f"Hybrid Qwen GPU fallback failed ({e}).")
 
         # 3. Fallback to DeepSeek / OpenAI-compatible API if Gemini fails
         if not response_text and (self.settings.DEEPSEEK_API_KEY or self.settings.OPENAI_API_KEY):
@@ -337,8 +421,14 @@ class UnifiedLLMClient:
         return self._clean_and_parse_json(response)
 
     def _worker_headers(self) -> dict[str, str]:
+        headers: dict[str, str] = {}
         token = (getattr(self.settings, "REMOTE_INFERENCE_TOKEN", "") or "").strip()
-        return {"Authorization": f"Bearer {token}"} if token else {}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        remote_url = (getattr(self.settings, "REMOTE_INFERENCE_URL", "") or "").lower()
+        if "ngrok" in remote_url:
+            headers["ngrok-skip-browser-warning"] = "true"
+        return headers
 
     def _post_with_deadline(
         self,
@@ -411,6 +501,11 @@ class UnifiedLLMClient:
             return float(explicit_timeout)
         configured = float(self.settings.REMOTE_TIMEOUT_SECONDS or 90.0)
         default_ep = self.ENDPOINT_DEFAULT_TIMEOUTS.get(clean_ep, configured)
+        if is_modal_serverless_url(getattr(self.settings, "REMOTE_INFERENCE_URL", "")):
+            cold_cap = max(90.0, float(getattr(self.settings, "MODAL_COLD_START_TIMEOUT_S", 120) or 120))
+            if clean_ep in {"generate", "api/generate", "api/summarize/generator", "api/summarize/critic", "api/writer"}:
+                return max(configured, cold_cap, 150.0)
+            return max(configured, cold_cap)
         return min(configured, default_ep)
 
     def call_kaggle_specialist(
@@ -561,39 +656,68 @@ class UnifiedLLMClient:
         max_tokens: int = 2048,
         json_mode: bool = False,
     ) -> str:
-        """Call Gemini REST API directly with config-driven model selection and bounded 429 retry."""
+        """Call Gemini REST API with multi-key rotation, per-key 429 cooldown isolation, and model cascade."""
+        config = self.settings
+        if bool(getattr(config, "FORCE_QWEN_FALLBACK", False)):
+            raise RuntimeError("Gemini API disabled for this run (FORCE_QWEN_FALLBACK active).")
+        api_keys = self._resolve_gemini_keys(config)
+        is_byok = bool(getattr(config, "BYOK_ACTIVE", False))
+        if not api_keys:
+            if is_byok:
+                raise RuntimeError("BYOK Gemini API key is empty.")
+            # Preserve direct unit-test compatibility when `_call_gemini` is invoked with mocked transport
+            # and PYTHON_DOTENV_DISABLED=1 (callers in `generate()` still gate on `_resolve_gemini_keys`).
+            api_keys = [""]
+        single_server_key = (not is_byok) and len(api_keys) == 1
+
         raw_candidates = [
-            self.settings.DEFAULT_LLM_MODEL,
-            self.settings.FALLBACK_LLM_MODEL,
-            "gemini-3.5-flash",
-            "gemini-3.5-flash-lite",
+            config.DEFAULT_LLM_MODEL,
+            config.FALLBACK_LLM_MODEL,
             "gemini-3-flash-preview",
+            "gemini-3.5-flash-lite",
+            "gemini-3.5-flash",
         ]
-        candidate_models = []
+        candidate_models: list[str] = []
         for m in raw_candidates:
             if m and m not in candidate_models:
                 candidate_models.append(m)
-        cooldowns = getattr(self, "_quota_cooldown_until", None)
-        if cooldowns is None:
-            cooldowns = {}
-            self._quota_cooldown_until = cooldowns
-        strikes = getattr(self, "_quota_429_strikes", None)
-        if strikes is None:
-            strikes = {}
-            self._quota_429_strikes = strikes
-        now_mono = time.monotonic()
-        active_models = [m for m in candidate_models if cooldowns.get(m, 0.0) <= now_mono]
-        if active_models:
-            candidate_models = active_models
-        elif candidate_models:
-            soonest = min(candidate_models, key=lambda m: cooldowns.get(m, 0.0))
-            remaining = cooldowns.get(soonest, 0.0) - now_mono
-            if remaining > 30.0:
-                raise RuntimeError(
-                    f"All Gemini models in quota cooldown (soonest={soonest} in {remaining:.0f}s)"
-                )
-            candidate_models = [soonest]
-        requested_model = candidate_models[0] if candidate_models else (self.settings.DEFAULT_LLM_MODEL or "")
+
+        with self._quota_lock:
+            cooldowns = getattr(self, "_quota_cooldown_until", None)
+            if cooldowns is None:
+                cooldowns = {}
+                self._quota_cooldown_until = cooldowns
+            strikes = getattr(self, "_quota_429_strikes", None)
+            if strikes is None:
+                strikes = {}
+                self._quota_429_strikes = strikes
+
+            def _slot(key_fp: str, mdl: str) -> str:
+                return f"byok:{key_fp}:{mdl}" if is_byok else f"key:{key_fp}:{mdl}"
+
+            def _key_cooldown(key_fp: str, mdl: str) -> float:
+                val = cooldowns.get(_slot(key_fp, mdl), 0.0)
+                if single_server_key:
+                    val = max(val, cooldowns.get(mdl, 0.0))
+                return val
+
+            def _model_min_cooldown(mdl: str) -> float:
+                return min(_key_cooldown(self._key_fingerprint(k), mdl) for k in api_keys)
+
+            now_mono = time.monotonic()
+            active_models = [m for m in candidate_models if _model_min_cooldown(m) <= now_mono]
+            if active_models:
+                candidate_models = active_models
+            elif candidate_models:
+                soonest = min(candidate_models, key=_model_min_cooldown)
+                remaining = _model_min_cooldown(soonest) - now_mono
+                if remaining > 30.0:
+                    raise RuntimeError(
+                        f"All Gemini models in quota cooldown (soonest={soonest} in {remaining:.0f}s)"
+                    )
+                candidate_models = [soonest]
+
+        requested_model = candidate_models[0] if candidate_models else (config.DEFAULT_LLM_MODEL or "")
         attempted_models: list[str] = []
         cascade_reasons: list[str] = []
         last_error: Optional[Exception] = None
@@ -603,7 +727,6 @@ class UnifiedLLMClient:
                 continue
             attempted_models.append(model)
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-
             contents = [{"role": "user", "parts": [{"text": prompt}]}]
 
             effective_max_tokens = max(16, int(max_tokens or 1024))
@@ -619,165 +742,233 @@ class UnifiedLLMClient:
                 self._no_seed_models = no_seed_models
             use_seed = (temperature == 0 or temperature == 0.0) and (model not in no_seed_models)
 
-            headers = {
-                "Content-Type": "application/json",
-                "x-goog-api-key": self.settings.GEMINI_API_KEY or "",
-            }
-            # Bounded retries for transient 429/503, unsupported thinkingConfig/seed (400), or MAX_TOKENS truncation
-            max_tokens_retried = False
-            for attempt in range(4):
-                generation_config: dict[str, Any] = {
-                    "temperature": temperature,
-                    "maxOutputTokens": effective_max_tokens,
-                }
-                if use_seed:
-                    generation_config["seed"] = 42
-                if json_mode:
-                    generation_config["responseMimeType"] = "application/json"
-                    if use_thinking_budget:
-                        generation_config["thinkingConfig"] = {"thinkingBudget": 0}
-
-                payload: dict[str, Any] = {
-                    "contents": contents,
-                    "generationConfig": generation_config,
-                }
-                if system_instruction:
-                    payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
-
-                try:
-                    resp = self._post_with_deadline(
-                        url,
-                        provider="gemini",
-                        operation="generateContent",
-                        protocol="gemini",
-                        timeout=35.0,
-                        json=payload,
-                        headers=headers,
-                    )
-                    if resp.status_code == 200:
-                        log_api_usage("gemini", model, "generateContent")
-                        data = resp.json()
-                        raw_version = data.get("modelVersion") if isinstance(data, dict) else None
-                        actual_version = raw_version.strip() if isinstance(raw_version, str) and raw_version.strip() else model
-                        cands = data.get("candidates", []) if isinstance(data, dict) else []
-                        if cands:
-                            cand0 = cands[0] if isinstance(cands[0], dict) else {}
-                            finish_reason = str(cand0.get("finishReason") or "").upper()
-                            content = cand0.get("content", {})
-                            parts = content.get("parts", [])
-                            non_thought = [
-                                p["text"]
-                                for p in parts
-                                if isinstance(p, dict) and isinstance(p.get("text"), str) and not p.get("thought")
-                            ]
-                            text_out = non_thought[-1] if non_thought else (parts[0]["text"] if parts and "text" in parts[0] else None)
-
-                            if finish_reason == "MAX_TOKENS":
-                                if not max_tokens_retried and effective_max_tokens < 8192:
-                                    max_tokens_retried = True
-                                    effective_max_tokens = min(8192, max(effective_max_tokens * 2, effective_max_tokens + 1024))
-                                    logger.warning(
-                                        "Gemini model %s hit finishReason=MAX_TOKENS; retrying with maxOutputTokens=%d",
-                                        model,
-                                        effective_max_tokens,
-                                    )
-                                    continue
-                                if json_mode and text_out is not None:
-                                    try:
-                                        json.loads(text_out)
-                                    except (TypeError, ValueError):
-                                        cascade_reasons.append(f"{model}:max_tokens_truncated_json")
-                                        last_error = RuntimeError(
-                                            f"Gemini model '{model}' truncated JSON response (finishReason=MAX_TOKENS)"
-                                        )
-                                        logger.warning(
-                                            "Gemini model %s returned truncated JSON with finishReason=MAX_TOKENS; cascading.",
-                                            model,
-                                        )
-                                        break
-                                cascade_reasons.append(f"{model}:max_tokens")
-                                logger.warning("Gemini model %s stopped at finishReason=MAX_TOKENS.", model)
-
-                            if text_out is not None:
-                                strikes.pop(model, None)
-                                cooldowns.pop(model, None)
-                                cascaded = model != requested_model or bool(cascade_reasons)
-                                record_provider_observation(
-                                    provider="gemini",
-                                    operation="generateContent",
-                                    status="fallback" if cascaded else "reported",
-                                    requested_model=requested_model,
-                                    attempted_models=attempted_models,
-                                    served_model=model,
-                                    model_version=actual_version,
-                                    fallback_reason="; ".join(cascade_reasons) if cascade_reasons else None,
-                                )
-                                return text_out
-                        cascade_reasons.append(f"{model}:empty_candidates")
-                        logger.warning(f"Gemini response has no text parts: {data}")
-                        break
-                    elif resp.status_code == 400 and (use_thinking_budget or use_seed):
-                        body_low_400 = (resp.text or "").lower()
-                        if use_seed and ("seed" in body_low_400 or not use_thinking_budget):
-                            use_seed = False
-                            no_seed_models.add(model)
-                            logger.info(
-                                "Gemini model %s returned HTTP 400 with seed; caching model and retrying without seed.",
-                                model,
-                            )
-                            continue
-                        if use_thinking_budget:
-                            use_thinking_budget = False
-                            no_thinking_models.add(model)
-                            logger.info(
-                                "Gemini model %s returned HTTP 400 with thinkingConfig; caching model and retrying without thinkingConfig.",
-                                model,
-                            )
-                            continue
-                    elif resp.status_code == 404:
-                        # Cache 404 retired model IDs (e.g. gemini-2.5-flash) for 1 hour so they are skipped immediately
-                        cooldowns[model] = time.monotonic() + 3600.0
-                        cascade_reasons.append(f"{model}:http_404")
-                        last_error = RuntimeError(f"Gemini HTTP 404 (model '{model}' not found)")
-                        logger.info(f"Gemini model '{model}' returned 404; caching skip and cascading to next model...")
-                        break
-                    elif resp.status_code in (429, 503):
-                        last_error = RuntimeError(f"Gemini HTTP {resp.status_code} on {model}")
-                        if resp.status_code == 429:
-                            strike = strikes.get(model, 0) + 1
-                            strikes[model] = strike
-                            body_low = (resp.text or "").lower()
-                            is_daily = "exceeded your current quota" in body_low or "daily" in body_low
-                            cooldown_s = (
-                                min(600.0, 180.0 * strike)
-                                if is_daily
-                                else min(600.0, 60.0 * (2 ** min(strike - 1, 3)))
-                            )
-                            cooldowns[model] = time.monotonic() + cooldown_s
-                        elif resp.status_code == 503:
-                            cooldowns[model] = time.monotonic() + 60.0
-                        retry_after = 0.0
-                        try:
-                            retry_after = min(2.0, max(0.0, float(resp.headers.get("Retry-After", "0"))))
-                        except (TypeError, ValueError):
-                            retry_after = 0.0
-                        if attempt == 0 and retry_after > 0:
-                            time.sleep(retry_after)
-                            continue
-                        cascade_reasons.append(f"{model}:http_{resp.status_code}")
-                        logger.warning(f"Gemini model {model} hit HTTP {resp.status_code}. Trying next model...")
-                        break
+            with self._quota_lock:
+                now_m = time.monotonic()
+                ready_keys = [k for k in api_keys if _key_cooldown(self._key_fingerprint(k), model) <= now_m]
+                if not ready_keys:
+                    soonest_k = min(api_keys, key=lambda k: _key_cooldown(self._key_fingerprint(k), model))
+                    if _key_cooldown(self._key_fingerprint(soonest_k), model) - now_m <= 30.0:
+                        ready_keys = [soonest_k]
                     else:
-                        cascade_reasons.append(f"{model}:http_{resp.status_code}")
-                        resp.raise_for_status()
-                except (TokenBudgetStop, TaskCancelledError):
-                    raise
-                except Exception as e:
-                    last_error = e
-                    if not cascade_reasons or not cascade_reasons[-1].startswith(f"{model}:"):
-                        cascade_reasons.append(f"{model}:{type(e).__name__}")
-                    logger.warning(f"Gemini call to {model} failed: {e}. Trying fallback...")
+                        cascade_reasons.append(f"{model}:cooldown")
+                        continue
+
+            model_retired_404 = False
+            for key_idx, active_key in enumerate(ready_keys):
+                if model_retired_404:
                     break
+                key_fp = self._key_fingerprint(active_key)
+                headers = {
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": active_key,
+                }
+                # Bounded retries for transient 429/503, unsupported thinkingConfig/seed (400), or MAX_TOKENS truncation
+                max_tokens_retried = False
+                for attempt in range(4):
+                    generation_config: dict[str, Any] = {
+                        "temperature": temperature,
+                        "maxOutputTokens": effective_max_tokens,
+                    }
+                    if use_seed:
+                        generation_config["seed"] = 42
+                    if json_mode:
+                        generation_config["responseMimeType"] = "application/json"
+                        if use_thinking_budget:
+                            generation_config["thinkingConfig"] = {"thinkingBudget": 0}
+
+                    payload: dict[str, Any] = {
+                        "contents": contents,
+                        "generationConfig": generation_config,
+                    }
+                    if system_instruction:
+                        payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
+
+                    try:
+                        resp = self._post_with_deadline(
+                            url,
+                            provider="gemini",
+                            operation="generateContent",
+                            protocol="gemini",
+                            timeout=35.0,
+                            json=payload,
+                            headers=headers,
+                        )
+                        if resp.status_code == 200:
+                            log_api_usage("gemini_byok" if is_byok else "gemini", model, "generateContent")
+                            data = resp.json()
+                            raw_version = data.get("modelVersion") if isinstance(data, dict) else None
+                            actual_version = raw_version.strip() if isinstance(raw_version, str) and raw_version.strip() else model
+                            cands = data.get("candidates", []) if isinstance(data, dict) else []
+                            if cands:
+                                cand0 = cands[0] if isinstance(cands[0], dict) else {}
+                                finish_reason = str(cand0.get("finishReason") or "").upper()
+                                content = cand0.get("content", {})
+                                parts = content.get("parts", [])
+                                non_thought = [
+                                    p["text"]
+                                    for p in parts
+                                    if isinstance(p, dict) and isinstance(p.get("text"), str) and not p.get("thought")
+                                ]
+                                text_out = non_thought[-1] if non_thought else (parts[0]["text"] if parts and "text" in parts[0] else None)
+
+                                if finish_reason == "MAX_TOKENS":
+                                    if not max_tokens_retried and effective_max_tokens < 8192:
+                                        max_tokens_retried = True
+                                        effective_max_tokens = min(8192, max(effective_max_tokens * 2, effective_max_tokens + 1024))
+                                        logger.warning(
+                                            "Gemini model %s hit finishReason=MAX_TOKENS; retrying with maxOutputTokens=%d",
+                                            model,
+                                            effective_max_tokens,
+                                        )
+                                        continue
+                                    if json_mode and text_out is not None:
+                                        try:
+                                            json.loads(text_out)
+                                        except (TypeError, ValueError):
+                                            cascade_reasons.append(f"{model}:max_tokens_truncated_json")
+                                            last_error = RuntimeError(
+                                                f"Gemini model '{model}' truncated JSON response (finishReason=MAX_TOKENS)"
+                                            )
+                                            logger.warning(
+                                                "Gemini model %s returned truncated JSON with finishReason=MAX_TOKENS; cascading.",
+                                                model,
+                                            )
+                                            model_retired_404 = True
+                                            break
+                                    cascade_reasons.append(f"{model}:max_tokens")
+                                    logger.warning("Gemini model %s stopped at finishReason=MAX_TOKENS.", model)
+
+                                if text_out is not None:
+                                    with self._quota_lock:
+                                        slot = _slot(key_fp, model)
+                                        strikes.pop(slot, None)
+                                        cooldowns.pop(slot, None)
+                                        if not is_byok:
+                                            strikes.pop(model, None)
+                                            cooldowns.pop(model, None)
+                                    cascaded = model != requested_model or bool(cascade_reasons)
+                                    record_provider_observation(
+                                        provider="gemini",
+                                        operation="generateContent",
+                                        status="fallback" if cascaded else "reported",
+                                        requested_model=requested_model,
+                                        attempted_models=attempted_models,
+                                        served_model=model,
+                                        model_version=actual_version,
+                                        fallback_reason="; ".join(cascade_reasons) if cascade_reasons else None,
+                                    )
+                                    return text_out
+                            cascade_reasons.append(f"{model}:empty_candidates")
+                            logger.warning(f"Gemini response has no text parts: {data}")
+                            model_retired_404 = True
+                            break
+                        elif resp.status_code == 400 and (use_thinking_budget or use_seed):
+                            body_low_400 = (resp.text or "").lower()
+                            if use_seed and ("seed" in body_low_400 or not use_thinking_budget):
+                                use_seed = False
+                                no_seed_models.add(model)
+                                logger.info(
+                                    "Gemini model %s returned HTTP 400 with seed; caching model and retrying without seed.",
+                                    model,
+                                )
+                                continue
+                            if use_thinking_budget:
+                                use_thinking_budget = False
+                                no_thinking_models.add(model)
+                                logger.info(
+                                    "Gemini model %s returned HTTP 400 with thinkingConfig; caching model and retrying without thinkingConfig.",
+                                    model,
+                                )
+                                continue
+                        elif resp.status_code == 404:
+                            # Cache 404 retired model IDs for 1 hour so they are skipped immediately
+                            with self._quota_lock:
+                                until_404 = time.monotonic() + 3600.0
+                                for k in api_keys:
+                                    cooldowns[_slot(self._key_fingerprint(k), model)] = until_404
+                                if not is_byok:
+                                    cooldowns[model] = until_404
+                            cascade_reasons.append(f"{model}:http_404")
+                            last_error = RuntimeError(f"Gemini HTTP 404 (model '{model}' not found)")
+                            logger.info(f"Gemini model '{model}' returned 404; caching skip and cascading to next model...")
+                            model_retired_404 = True
+                            break
+                        elif resp.status_code in (429, 503):
+                            last_error = RuntimeError(f"Gemini HTTP {resp.status_code} on {model}")
+                            with self._quota_lock:
+                                slot = _slot(key_fp, model)
+                                if resp.status_code == 429:
+                                    strike = strikes.get(slot, 0) + 1
+                                    strikes[slot] = strike
+                                    body_low = (resp.text or "").lower()
+                                    is_daily = "exceeded your current quota" in body_low or "daily" in body_low
+                                    cooldown_s = (
+                                        min(600.0, 180.0 * strike)
+                                        if is_daily
+                                        else min(600.0, 60.0 * (2 ** min(strike - 1, 3)))
+                                    )
+                                    until = time.monotonic() + cooldown_s
+                                    cooldowns[slot] = until
+                                    if not is_byok:
+                                        if single_server_key:
+                                            strikes[model] = strike
+                                            cooldowns[model] = until
+                                        else:
+                                            now_chk = time.monotonic()
+                                            all_cd = [cooldowns.get(_slot(self._key_fingerprint(k), model), 0.0) for k in api_keys]
+                                            if all(ts > now_chk for ts in all_cd):
+                                                strikes[model] = strike
+                                                cooldowns[model] = min(all_cd)
+                                elif resp.status_code == 503:
+                                    until = time.monotonic() + 15.0
+                                    cooldowns[slot] = until
+                                    if single_server_key:
+                                        cooldowns[model] = until
+                            has_next_key = (key_idx + 1) < len(ready_keys)
+                            if has_next_key:
+                                cascade_reasons.append(f"{model}:key_rotate_http_{resp.status_code}")
+                                logger.warning(
+                                    f"Gemini model {model} hit HTTP {resp.status_code} on key #{key_idx + 1}; rotating to next server key..."
+                                )
+                                break
+                            retry_after = 0.0
+                            try:
+                                retry_after = min(2.0, max(0.0, float(resp.headers.get("Retry-After", "0"))))
+                            except (TypeError, ValueError):
+                                retry_after = 0.0
+                            if attempt == 0 and retry_after > 0:
+                                time.sleep(retry_after)
+                                continue
+                            cascade_reasons.append(f"{model}:http_{resp.status_code}")
+                            logger.warning(f"Gemini model {model} hit HTTP {resp.status_code}. Trying next model...")
+                            break
+                        elif resp.status_code in (401, 403):
+                            last_error = RuntimeError(f"Gemini HTTP {resp.status_code} (invalid/unauthorized key)")
+                            with self._quota_lock:
+                                cooldowns[_slot(key_fp, model)] = time.monotonic() + 300.0
+                            if (key_idx + 1) < len(ready_keys):
+                                cascade_reasons.append(f"{model}:key_rotate_http_{resp.status_code}")
+                                logger.warning(f"Gemini key #{key_idx + 1} returned HTTP {resp.status_code}; rotating key...")
+                                break
+                            cascade_reasons.append(f"{model}:http_{resp.status_code}")
+                            resp.raise_for_status()
+                        else:
+                            cascade_reasons.append(f"{model}:http_{resp.status_code}")
+                            resp.raise_for_status()
+                    except (TokenBudgetStop, TaskCancelledError):
+                        raise
+                    except Exception as e:
+                        last_error = e
+                        if isinstance(e, (httpx.TimeoutException, TimeoutError)) or "timed out" in str(e).lower():
+                            with self._quota_lock:
+                                until_to = time.monotonic() + 180.0
+                                cooldowns[_slot(key_fp, model)] = until_to
+                                if single_server_key:
+                                    cooldowns[model] = until_to
+                        if not cascade_reasons or not cascade_reasons[-1].startswith(f"{model}:"):
+                            cascade_reasons.append(f"{model}:{type(e).__name__}")
+                        logger.warning(f"Gemini call to {model} failed: {e}. Trying fallback...")
+                        break
 
         record_provider_observation(
             provider="gemini",

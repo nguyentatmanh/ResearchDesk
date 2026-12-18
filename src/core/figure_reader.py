@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 from typing import Any
@@ -377,6 +378,22 @@ def _parse_structured_vision(raw_output: str) -> tuple[str, dict[str, object]]:
     return text, structured
 
 
+def _active_gemini_vision_key(run_cfg) -> str:
+    """Resolve the active Gemini API key for Vision strictly honoring RunConfig BYOK & FORCE_QWEN_FALLBACK."""
+    if bool(getattr(run_cfg, "FORCE_QWEN_FALLBACK", False)):
+        return ""
+    primary = (getattr(run_cfg, "GEMINI_API_KEY", "") or "").strip()
+    if bool(getattr(run_cfg, "BYOK_ACTIVE", False)):
+        return primary
+    if primary:
+        return primary
+    raw_pool = (getattr(run_cfg, "GEMINI_API_KEYS", "") or "").strip()
+    for part in raw_pool.split(","):
+        if part.strip():
+            return part.strip()
+    return ""
+
+
 def _vision(png: bytes, question: str, provider: str) -> tuple[str, str] | tuple[str, str, dict[str, object]]:
     prompt = (
         "Inspect the pixels of this scientific figure and answer the question directly, naturally, and accurately in the user's language.\n"
@@ -413,7 +430,8 @@ def _vision(png: bytes, question: str, provider: str) -> tuple[str, str] | tuple
         text, structured = _parse_structured_vision(output)
         return f"{provider}/{model}", text, structured
 
-    if not settings.GEMINI_API_KEY:
+    active_key = _active_gemini_vision_key(settings)
+    if not active_key:
         return "", ""
     candidate_models = list(dict.fromkeys(
         m.strip()
@@ -459,7 +477,7 @@ def _vision(png: bytes, question: str, provider: str) -> tuple[str, str] | tuple
                 httpx.post,
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                 provider="gemini", operation="figure_vision", protocol="gemini",
-                headers={"x-goog-api-key": settings.GEMINI_API_KEY}, timeout=40,
+                headers={"x-goog-api-key": active_key}, timeout=40,
                 json={
                     "contents": [{"parts": [
                         {"inlineData": {"mimeType": "image/png", "data": image_data}}, {"text": prompt},
@@ -473,7 +491,7 @@ def _vision(png: bytes, question: str, provider: str) -> tuple[str, str] | tuple
                     httpx.post,
                     f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                     provider="gemini", operation="figure_vision", protocol="gemini",
-                    headers={"x-goog-api-key": settings.GEMINI_API_KEY}, timeout=40,
+                    headers={"x-goog-api-key": active_key}, timeout=40,
                     json={
                         "contents": [{"parts": [
                             {"inlineData": {"mimeType": "image/png", "data": image_data}}, {"text": prompt},
@@ -522,7 +540,7 @@ def _resolve_vision_provider(configured: str, mode: str) -> str:
     from core.provider_router import is_gemini_permitted
 
     if configured == "auto":
-        if is_gemini_permitted(mode, role="reader") and settings.GEMINI_API_KEY:
+        if is_gemini_permitted(mode, role="reader") and _active_gemini_vision_key(settings):
             return "gemini"
         if mode in {"cpu_max", "hybrid"} and settings.FIGURE_VISION_MODEL:
             return "ollama"
@@ -580,7 +598,8 @@ def read_page_equations_latex(png: bytes, question: str, mode: str = "cpu_min") 
     if not png or not png.startswith(b"\x89PNG\r\n\x1a\n") or len(png) < 24 or len(png) > 16_000_000:
         return []
     settings = get_run_settings()
-    if _resolve_vision_provider(settings.FIGURE_VISION_PROVIDER, mode) != "gemini" or not settings.GEMINI_API_KEY:
+    active_key = _active_gemini_vision_key(settings)
+    if _resolve_vision_provider(settings.FIGURE_VISION_PROVIDER, mode) != "gemini" or not active_key:
         return []
 
     from core.task_scheduler import effective_http_timeout, make_cancellable_post, raise_if_task_cancelled
@@ -645,7 +664,7 @@ def read_page_equations_latex(png: bytes, question: str, mode: str = "cpu_min") 
                 provider="gemini",
                 operation="equation_vision",
                 protocol="gemini",
-                headers={"x-goog-api-key": settings.GEMINI_API_KEY},
+                headers={"x-goog-api-key": active_key},
                 timeout=req_timeout,
                 json={
                     "contents": [{"parts": [
@@ -663,7 +682,7 @@ def read_page_equations_latex(png: bytes, question: str, mode: str = "cpu_min") 
                     provider="gemini",
                     operation="equation_vision",
                     protocol="gemini",
-                    headers={"x-goog-api-key": settings.GEMINI_API_KEY},
+                    headers={"x-goog-api-key": active_key},
                     timeout=req_timeout,
                     json={
                         "contents": [{"parts": [
@@ -726,7 +745,8 @@ def read_scanned_page_vision(png: bytes, question: str, mode: str = "cpu_min") -
     if not png or not png.startswith(b"\x89PNG\r\n\x1a\n") or len(png) < 24 or len(png) > 16_000_000:
         return {}
     settings = get_run_settings()
-    if _resolve_vision_provider(settings.FIGURE_VISION_PROVIDER, mode) != "gemini" or not settings.GEMINI_API_KEY:
+    active_key = _active_gemini_vision_key(settings)
+    if _resolve_vision_provider(settings.FIGURE_VISION_PROVIDER, mode) != "gemini" or not active_key:
         return {}
 
     from core.task_scheduler import effective_http_timeout, raise_if_task_cancelled
@@ -789,7 +809,7 @@ def read_scanned_page_vision(png: bytes, question: str, mode: str = "cpu_min") -
                 provider="gemini",
                 operation="scan_page_vision",
                 protocol="gemini",
-                headers={"x-goog-api-key": settings.GEMINI_API_KEY},
+                headers={"x-goog-api-key": active_key},
                 timeout=req_timeout,
                 json={
                     "contents": [{"parts": [
@@ -807,7 +827,7 @@ def read_scanned_page_vision(png: bytes, question: str, mode: str = "cpu_min") -
                     provider="gemini",
                     operation="scan_page_vision",
                     protocol="gemini",
-                    headers={"x-goog-api-key": settings.GEMINI_API_KEY},
+                    headers={"x-goog-api-key": active_key},
                     timeout=req_timeout,
                     json={
                         "contents": [{"parts": [

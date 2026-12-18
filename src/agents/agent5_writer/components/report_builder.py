@@ -1058,11 +1058,102 @@ def build_academic_report(
     substantive_gaps = [g for g in raw_gaps if not g.get("is_boilerplate") and g.get("hypothesis_id") != "OBSERVATION-01"]
     gaps_md = format_gap_radar_markdown(substantive_gaps, lang=lang) if substantive_gaps else ""
 
+    def _extract_claim_nli_conf(claim_obj: Any) -> Optional[float]:
+        if not isinstance(claim_obj, dict):
+            return None
+        val = claim_obj.get("confidence")
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and 0.0 < float(val) <= 1.0:
+            return float(val)
+        rsn_txt = str(claim_obj.get("reason") or claim_obj.get("rationale") or claim_obj.get("reasoning") or "")
+        m_p = re.search(r"\bp\s*=\s*(0\.\d+|1(?:\.0+)?)\b", rsn_txt)
+        if m_p:
+            try:
+                p_val = float(m_p.group(1))
+                if 0.0 < p_val <= 1.0:
+                    return p_val
+            except ValueError:
+                return None
+        return None
+
+    def _format_supplementary_conf_tag(claim_obj: Any, rsn_str: str, lang_code: str) -> str:
+        if not isinstance(claim_obj, dict):
+            return "Needs manual source verification" if lang_code == "en" else "Cần đối chiếu thêm trong tài liệu gốc"
+        sp = claim_obj.get("support_prob")
+        c_val = _extract_claim_nli_conf(claim_obj)
+        semantic_downgrade = "cổng ngữ nghĩa" in rsn_str.lower() or "semantic" in rsn_str.lower()
+        if semantic_downgrade and c_val is not None:
+            pct = int(round(c_val * 100))
+            return (
+                f"NLI support {pct}%, semantic guard advises verifying in source"
+                if lang_code == "en"
+                else f"NLI đồng thuận {pct}%, cổng ngữ nghĩa khuyên đối chiếu đoạn gốc"
+            )
+        if isinstance(sp, (int, float)) and not isinstance(sp, bool) and 0.0 <= float(sp) <= 1.0:
+            pct = int(round(float(sp) * 100))
+            return (
+                f"NLI support probability {pct}% — verify in source"
+                if lang_code == "en"
+                else f"Xác suất đồng thuận NLI: {pct}% — nên đối chiếu đoạn gốc"
+            )
+        if c_val is not None:
+            return (
+                f"NLI uncertain (p={c_val:.2f}) — verify in source"
+                if lang_code == "en"
+                else f"NLI chưa đủ chắc chắn (p={c_val:.2f}) — nên đối chiếu đoạn gốc"
+            )
+        return "Needs manual source verification" if lang_code == "en" else "Cần đối chiếu thêm trong tài liệu gốc"
+
+    verified_confs = [c for vc in verified_claims if (c := _extract_claim_nli_conf(vc)) is not None]
+    nli_confidence_mean = round(sum(verified_confs) / len(verified_confs), 3) if verified_confs else None
+
+    # Tier 2 (Supplementary Moderate-Confidence Notes): surface non-contradicted NLI-uncertain claims
+    # that passed all deterministic numeric/entity/polarity guards so valid paraphrases are never silently lost,
+    # while strictly withholding all CONTRADICT / unlinked / fabricated-number / OOD claims.
+    supplementary_notes_md = ""
+    if (
+        insufficient_claims
+        and not is_ood
+        and not is_ambiguous
+        and (bool(verified_claims) or bool(spans_by_id))
+    ):
+        corpus_check_txt = "\n".join(
+            [evidence_quote(sp) for sp in spans_by_id.values()]
+            + [str(d.get("text") or d.get("content") or "") for d in (retrieved_docs or []) if isinstance(d, dict)]
+        )
+        verified_norm_set = {
+            " ".join(get_claim_text(vc).lower().split()) for vc in verified_claims if get_claim_text(vc)
+        }
+        supp_bullets: list[str] = []
+        for ic in insufficient_claims:
+            if not isinstance(ic, dict) or ic.get("answerability_mismatch"):
+                continue
+            c_txt_raw = get_claim_text(ic)
+            if not c_txt_raw or " ".join(c_txt_raw.lower().split()) in verified_norm_set:
+                continue
+            rsn_str = str(ic.get("reason") or ic.get("rationale") or ic.get("reasoning") or "").strip()
+            if not re.search(r"\b(?:nli|bge\s*nli|local\s*nli|specialist_nli)\b", rsn_str, re.IGNORECASE):
+                continue
+            # Never admit any claim whose numbers do not appear in the retrieved document evidence
+            c_nums_supp = re.findall(r"(?<![A-Za-z0-9])\d+(?:[.,]\d+)?%?", c_txt_raw)
+            if c_nums_supp and corpus_check_txt:
+                if any(
+                    (num.rstrip("%") not in corpus_check_txt and num.rstrip("%").replace(".", ",") not in corpus_check_txt and num.rstrip("%").replace(",", ".") not in corpus_check_txt)
+                    for num in c_nums_supp
+                ):
+                    continue
+            c_esc = _escape_raw_citations(c_txt_raw)
+            conf_tag = _format_supplementary_conf_tag(ic, rsn_str, lang)
+            supp_bullets.append(f"- {c_esc} *({conf_tag})*")
+        if supp_bullets:
+            supplementary_notes_md = "\n".join(supp_bullets[:6])
+
     display_summary = re.sub(r"\n{3,}", "\n\n", _polish_display_math(summary_narrative)).strip()
 
     if lang == "en":
         sec_idx = 1
         header_notes = f"> **Verification Status:** {status_tag}"
+        if nli_confidence_mean is not None and verified_claims:
+            header_notes += f"\n> **NLI Verification Confidence:** `{int(round(nli_confidence_mean * 100))}%` *(mean across {len(verified_confs)} verified finding(s))*"
         if resolved_v_status == VerificationStatus.PARTIAL_EVIDENCE.value and partial_missing_md:
             missing_cnt = len(unlinked) + len(insufficient_claims) + len(truly_unverified)
             header_notes += (
@@ -1085,6 +1176,10 @@ def build_academic_report(
             f"# {_escape_raw_citations(title)}\n\n{header_notes}\n\n---",
             f"{sec1_heading}\n{display_summary}",
         ]
+        if supplementary_notes_md:
+            report_sections.append(
+                f"### Supplementary Document Notes (Moderate Confidence — Verify in Source)\n{supplementary_notes_md}"
+            )
         if gaps_md:
             sec_idx += 1
             report_sections.append(f"## {sec_idx}. Research Limitations & Frontier Gaps\n{_escape_raw_citations(gaps_md)}")
@@ -1108,6 +1203,8 @@ def build_academic_report(
     else:
         sec_idx = 1
         header_notes = f"> **Trạng thái Thẩm định:** {status_tag}"
+        if nli_confidence_mean is not None and verified_claims:
+            header_notes += f"\n> **Độ tin cậy đối soát (NLI):** `{int(round(nli_confidence_mean * 100))}%` *(trung bình trên {len(verified_confs)} luận điểm đã xác minh)*"
         if resolved_v_status == VerificationStatus.PARTIAL_EVIDENCE.value and partial_missing_md:
             missing_cnt = len(unlinked) + len(insufficient_claims) + len(truly_unverified)
             header_notes += (
@@ -1130,6 +1227,10 @@ def build_academic_report(
             f"# {_escape_raw_citations(title)}\n\n{header_notes}\n\n---",
             f"{sec1_heading}\n{display_summary}",
         ]
+        if supplementary_notes_md:
+            report_sections.append(
+                f"### Thông tin bổ sung cần đối chiếu thêm (Độ tin cậy trung bình)\n{supplementary_notes_md}"
+            )
         if gaps_md:
             sec_idx += 1
             report_sections.append(f"## {sec_idx}. Hạn chế & Khoảng trống Nghiên cứu\n{_escape_raw_citations(gaps_md)}")
@@ -1169,6 +1270,7 @@ def build_academic_report(
         ),
         "verification_summary": resolved_v_summary,
         "confidence": legacy_confidence_from_status(resolved_v_status),
+        "nli_confidence_mean": nli_confidence_mean,
         "answer_language": lang,
         "verified_claims": verified_claims,
         "rejected_claims": rejected_claims,

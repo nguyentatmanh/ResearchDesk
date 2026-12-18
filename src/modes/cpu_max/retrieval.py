@@ -198,9 +198,7 @@ class CPUMaxRetrievalAgent(BaseAgent):
                     alpha=alpha,
                     top_k=top_k,
                     enable_kaggle_dense=bool(opt_in_dense and self.settings.REMOTE_INFERENCE_URL),
-                    enable_gemini_dense=bool(
-                        opt_in_dense and self.settings.GEMINI_DENSE_ENABLED and self.settings.GEMINI_API_KEY
-                    ),
+                    enable_gemini_dense=False,
                     enable_rerank=False,
                     page_diverse=True,
                     enable_anchor_rescue=True,

@@ -17,6 +17,7 @@ from typing import Any
 from agents.agent2_reader.tools.pdf_parser import parse_pdf_document
 from agents.agent2_reader.tools.reader_pipeline import (
     build_coverage_report,
+    build_pages_by_pdf,
     build_source_units_from_docs,
     collect_unique_pdf_paths,
     evaluate_reader_table_completeness,
@@ -24,6 +25,7 @@ from agents.agent2_reader.tools.reader_pipeline import (
     ingest_pdf_fallbacks,
     merge_or_append_unit,
     merge_reader_document_schema,
+    resolve_canonical_doc_id,
 )
 from core.base_agent import BaseAgent
 from core.pdf_ingest import is_parser_error_text
@@ -81,19 +83,39 @@ class GPUFinetuneReaderAgent(BaseAgent):
             )
             merged_dups += extra_merged
 
-        # 2. LayoutLMv3 / 2D Document Layout Analysis (sends real page/crop PNGs and never injects parser errors!)
-        extracted_tables: list[tuple[int, str, list[float] | None]] = []
-        extracted_table_methods: list[tuple[str, float]] = []
-        primary_pdf = pdf_path or (pdf_paths[0] if pdf_paths else None)
-        if primary_pdf and os.path.exists(primary_pdf):
+        # 2. LayoutLMv3 / 2D Document Layout Analysis scoped strictly per-PDF (never mix pages or doc_id across PDFs)
+        extracted_tables: list[tuple[str, str, int, str, list[float] | None, str, float]] = []
+        pages_by_pdf = build_pages_by_pdf(
+            ordered_units,
+            pdf_paths,
+            document_scope=state.get("document_scope"),
+        )
+        remaining_page_budget = 6
+        for target_pdf in pdf_paths:
+            if remaining_page_budget <= 0:
+                break
+            if not target_pdf or not os.path.exists(target_pdf):
+                continue
+            doc_pages = pages_by_pdf.get(target_pdf, [])[: min(3, remaining_page_budget)]
+            if not doc_pages:
+                continue
+            remaining_page_budget -= len(doc_pages)
+            target_doc_id = resolve_canonical_doc_id(
+                target_pdf,
+                ordered_units,
+                pdf_paths=pdf_paths,
+                document_scope=state.get("document_scope"),
+            )
+            doc_extracted_count = 0
+
             if self.settings.REMOTE_INFERENCE_URL:
                 try:
                     import fitz
 
                     images_payload: list[dict[str, Any]] = []
                     try:
-                        with fitz.open(primary_pdf) as doc:
-                            for p_no in sorted(pages_covered)[:3]:
+                        with fitz.open(target_pdf) as doc:
+                            for p_no in doc_pages:
                                 if 1 <= p_no <= len(doc):
                                     pg = doc[p_no - 1]
                                     scale = min(1.5, 1200.0 / max(pg.rect.width, pg.rect.height, 1.0))
@@ -108,8 +130,8 @@ class GPUFinetuneReaderAgent(BaseAgent):
 
                     req_kwargs: dict[str, Any] = {
                         "json": {
-                            "pdf_path": os.path.basename(primary_pdf),
-                            "pages": list(pages_covered)[:3],
+                            "pdf_path": os.path.basename(target_pdf),
+                            "pages": list(doc_pages),
                             "images": images_payload,
                             "include_full_page_context": True,
                         },
@@ -124,6 +146,7 @@ class GPUFinetuneReaderAgent(BaseAgent):
                     )
                     if layout_resp.status_code == 200:
                         layout_data = layout_resp.json()
+                        allowed_page_set = set(doc_pages)
                         for entry in layout_data.get("extracted_tables", []):
                             if not isinstance(entry, dict):
                                 continue
@@ -132,56 +155,65 @@ class GPUFinetuneReaderAgent(BaseAgent):
                             tbbox = entry.get("bbox") if isinstance(entry.get("bbox"), list) else None
                             if (
                                 type(page) is int
-                                and page in pages_covered
+                                and page in allowed_page_set
                                 and isinstance(table, str)
                                 and table.strip()
                                 and not is_parser_error_text(table)
                             ):
-                                extracted_tables.append((page, table.strip(), tbbox))
-                                extracted_table_methods.append(("table_layoutlmv3", float(entry.get("confidence", 0.92))))
-                        document_schema = layout_data.get("document_schema", {})
+                                extracted_tables.append((
+                                    target_pdf,
+                                    target_doc_id,
+                                    page,
+                                    table.strip(),
+                                    tbbox,
+                                    "table_layoutlmv3",
+                                    float(entry.get("confidence", 0.92)),
+                                ))
+                                doc_extracted_count += 1
+                        if isinstance(layout_data.get("document_schema"), dict):
+                            document_schema.update(layout_data["document_schema"])
                         if isinstance(layout_data.get("regions"), list):
-                            document_schema["layout_regions"] = layout_data["regions"]
-                        self.logger.info(f"[GPU Finetune Reader] Layout worker parsed {len(extracted_tables)} tables/structures.")
+                            existing_regions = list(document_schema.get("layout_regions") or [])
+                            existing_regions.extend(layout_data["regions"])
+                            document_schema["layout_regions"] = existing_regions
+                        self.logger.info(
+                            f"[GPU Finetune Reader] Layout worker parsed {doc_extracted_count} tables/structures for '{target_doc_id}'."
+                        )
                 except Exception as e:
                     self.logger.debug(f"[GPU Finetune Reader] Remote layout worker skipped ({e}), falling back to local extractor.")
 
-            if not extracted_tables:
-                for p in sorted(pages_covered)[:2]:
-                    tbl = extract_table_or_equations_tool(primary_pdf, p)
+            if doc_extracted_count == 0:
+                for p in doc_pages[:2]:
+                    tbl = extract_table_or_equations_tool(target_pdf, p)
                     if tbl and not is_parser_error_text(tbl):
-                        extracted_tables.append((p, tbl.strip(), None))
-                        extracted_table_methods.append(("table_tool_fallback", 0.84))
+                        extracted_tables.append((
+                            target_pdf,
+                            target_doc_id,
+                            p,
+                            tbl.strip(),
+                            None,
+                            "table_tool_fallback",
+                            0.84,
+                        ))
+                        doc_extracted_count += 1
 
-        # 3. Augment source units with extracted tables (strictly excluding parser failure messages)
-        canonical_primary_doc_id = ""
-        if primary_pdf:
-            primary_stem = re.sub(r"^[0-9a-f]{8}_", "", os.path.splitext(os.path.basename(primary_pdf))[0])
-            for u in ordered_units:
-                if u.doc_id:
-                    canonical_primary_doc_id = str(u.doc_id)
-                    break
-            if not canonical_primary_doc_id:
-                canonical_primary_doc_id = primary_stem or "extracted_tables"
-        else:
-            canonical_primary_doc_id = "extracted_tables"
-        for t_idx, (page, tbl_str, tbbox) in enumerate(extracted_tables[:2]):
+        # 3. Augment source units with per-PDF extracted tables (strictly matching doc_id <-> source_path)
+        per_pdf_added: dict[str, int] = {}
+        for t_idx, (t_pdf, t_doc_id, page, tbl_str, tbbox, t_method, t_conf) in enumerate(extracted_tables):
             if is_parser_error_text(tbl_str):
                 continue
-            t_method, t_conf = (
-                extracted_table_methods[t_idx]
-                if t_idx < len(extracted_table_methods)
-                else ("table_layoutlmv3", 0.92)
-            )
+            if per_pdf_added.get(t_pdf, 0) >= 2:
+                continue
+            per_pdf_added[t_pdf] = per_pdf_added.get(t_pdf, 0) + 1
             t_unit = SourceUnit(
-                id=f"table_layoutlmv3_{t_idx + 1}",
+                id=f"table_layoutlmv3_{t_doc_id}_p{page}_{t_idx + 1}",
                 text=tbl_str,
-                doc_id=canonical_primary_doc_id,
+                doc_id=t_doc_id,
                 page_no=page,
                 bbox=tbbox,
                 character_offset=curr_offset,
                 unit_type="table",
-                source_path=primary_pdf,
+                source_path=t_pdf,
                 extraction_method=t_method,
                 confidence=t_conf,
             )

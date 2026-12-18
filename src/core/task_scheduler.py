@@ -962,8 +962,12 @@ def cancellable_get(
 
     control = _CURRENT_ATTEMPT_CONTROL.get()
     req_kwargs: dict[str, Any] = dict(kwargs)
-    if headers is not None:
-        req_kwargs["headers"] = headers
+    merged_headers: dict[str, str] = dict(headers) if headers else {}
+    if "ngrok" in str(url or "").lower():
+        merged_headers.setdefault("ngrok-skip-browser-warning", "true")
+        merged_headers.setdefault("Accept", "application/json")
+    if merged_headers:
+        req_kwargs["headers"] = merged_headers
 
     if control is None:
         if client is not None:

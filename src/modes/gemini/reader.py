@@ -12,6 +12,7 @@ from typing import Any
 from agents.agent2_reader.tools.pdf_parser import parse_pdf_document
 from agents.agent2_reader.tools.reader_pipeline import (
     build_coverage_report,
+    build_pages_by_pdf,
     build_source_units_from_docs,
     collect_unique_pdf_paths,
     evaluate_reader_table_completeness,
@@ -19,6 +20,7 @@ from agents.agent2_reader.tools.reader_pipeline import (
     ingest_pdf_fallbacks,
     merge_or_append_unit,
     merge_reader_document_schema,
+    resolve_canonical_doc_id,
 )
 from core.base_agent import BaseAgent
 from core.pdf_ingest import is_parser_error_text
@@ -55,11 +57,24 @@ class GeminiReaderAgent(BaseAgent):
             if isinstance(item, dict)
         ]
 
-        # 2. Extract Markdown tables from top hit pages across all selected PDFs
+        # 2. Extract Markdown tables strictly from each PDF's own hit pages
+        pages_by_pdf = build_pages_by_pdf(
+            ordered_units,
+            pdf_paths,
+            document_scope=state.get("document_scope"),
+        )
         for p_path in pdf_paths:
             if p_path and os.path.exists(str(p_path)):
-                doc_id = os.path.splitext(os.path.basename(str(p_path)))[0]
-                for p_no in sorted(list(pages_covered))[:3]:
+                doc_pages = pages_by_pdf.get(str(p_path), [])[:3]
+                if not doc_pages:
+                    continue
+                doc_id = resolve_canonical_doc_id(
+                    str(p_path),
+                    ordered_units,
+                    pdf_paths=pdf_paths,
+                    document_scope=state.get("document_scope"),
+                )
+                for p_no in doc_pages:
                     try:
                         table_md = extract_table_or_equations_tool(p_path, p_no)
                     except Exception:

@@ -172,7 +172,8 @@ def test_bilingual_paraphrase_containment_supports_vi_claims_on_en_table_and_blo
         res = _local_check({"id": "c", "text": cl, "evidence_ids": ["ctu_p7_c1"]}, [p7_unit])
         assert res["status"] == "SUPPORT", f"Expected SUPPORT for {cl}, got {res}"
 
-        wrong_split = cl.replace("tập xác thực", "tập kiểm thử")
+        # Explicit non-existent `test` split must remain rejected (Vietnamese 2-split `tập kiểm thử` -> Valid is tested separately)
+        wrong_split = cl.replace("tập xác thực", "tập test")
         assert _local_check({"id": "c", "text": wrong_split, "evidence_ids": ["ctu_p7_c1"]},
                             [p7_unit])["status"] == "NOT_ENOUGH_INFO"
 

@@ -31,6 +31,7 @@ from core.agent_protocol import (
 from core.comparison_plan import comparison_schedule
 from core.config import agent_inference_mode, get_run_settings
 from core.coordination import (
+    ALLOWED_HANDOFF_TARGETS,
     AgentDecision,
     fact_check_accepted,
     next_handoff_budgets,
@@ -97,6 +98,7 @@ def _deduplicate_subqueries_semantic(
     """
     kept: list[str] = []
     kept_tokens: list[set[str]] = []
+    kept_entities: list[set[str]] = []
     seen_norm: set[str] = set()
     for raw in sub_queries:
         sq = " ".join(str(raw or "").split()).strip()
@@ -110,10 +112,23 @@ def _deduplicate_subqueries_semantic(
             for tok in _HUB_SUBQUERY_TOKEN_RE.findall(sq)
             if len(tok) >= 2 and tok.lower() not in _HUB_SUBQUERY_STOPWORDS
         }
+        # Preserve single-character entity qualifiers (e.g. "Model A" vs "Model B", "Method X" vs "Method Y")
+        # so distinct per-entity comparison sub-queries are never collapsed into the combined query.
+        ent_qualifiers: set[str] = set()
+        for ent_head, ent_id in re.findall(
+            r"\b(model|method|system|group|variant|version|paper|task|dataset|option|table|figure|step|case|algorithm|baseline)\s+([A-Za-z0-9])\b",
+            sq,
+            flags=re.IGNORECASE,
+        ):
+            tag = f"{ent_head.lower()}_{ent_id.lower()}"
+            toks.add(tag)
+            ent_qualifiers.add(tag)
         duplicate = False
         if toks:
-            for prev in kept_tokens:
+            for prev, prev_ents in zip(kept_tokens, kept_entities):
                 if not prev:
+                    continue
+                if ent_qualifiers and prev_ents and ent_qualifiers != prev_ents:
                     continue
                 union = toks | prev
                 if union and (len(toks & prev) / float(len(union))) >= threshold:
@@ -124,6 +139,7 @@ def _deduplicate_subqueries_semantic(
         seen_norm.add(norm)
         kept.append(sq)
         kept_tokens.append(toks)
+        kept_entities.append(ent_qualifiers)
     return kept
 
 
@@ -483,14 +499,23 @@ def evaluate_task_proposal(
     parent_task_id: str | None = None,
     correlation_id: str | None = None,
     budget_category: str | None = None,
+    allow_scout_handoff: bool | None = None,
 ) -> tuple[TaskProposalValidationResult, list[AgentTask], dict[str, Any]]:
     """
     Supervisor Gatekeeper evaluator for specialist `TaskProposal`s.
-    Validates role permissions, document_scope isolation, cycle-free dependencies,
-    deduplication, and remaining task budget -> returns `(verdict, approved_agent_tasks, audit_trace)`.
+    Validates role permissions (including `allow_scout_handoff` scope policy), document_scope isolation,
+    cycle-free dependencies, deduplication, and remaining task budget -> returns
+    `(verdict, approved_agent_tasks, audit_trace)`.
     """
     prop = proposal if isinstance(proposal, TaskProposal) else TaskProposal.from_dict(proposal)
     scope_ids = _collect_document_scope_ids(state)
+
+    effective_allow_scout = bool(
+        allow_scout_handoff if allow_scout_handoff is not None else state.get("allow_scout_handoff", False)
+    )
+    permitted_roles = set(ALLOWED_HANDOFF_TARGETS.get(prop.agent, set()))
+    if not effective_allow_scout:
+        permitted_roles.discard("scout")
 
     existing_ids: set[str] = set()
     for tid in (state.get("committed_task_commits") or {}).keys():
@@ -512,6 +537,7 @@ def evaluate_task_proposal(
 
     verdict = validate_task_proposal(
         prop,
+        allowed_roles=permitted_roles,
         document_scope_ids=scope_ids,
         existing_task_ids=existing_ids,
         remaining_budget=remaining_budget,
@@ -844,7 +870,10 @@ def supervisor_hub_step(
                 parent_task_id=parent_task_id,
                 correlation_id=correlation_id,
                 budget_category=budget_cat,
+                allow_scout_handoff=allow_scout_handoff,
             )
+            if not allow_scout_handoff:
+                prop_tasks = [pt for pt in prop_tasks if pt.role != "scout"]
             trace.append(prop_audit)
             messages.append(make_agent_message(
                 sender="supervisor",
@@ -1188,6 +1217,55 @@ def supervisor_hub_step(
             }
             handoff_budget_cat = "revise"
 
+    # Hard task-slot budget gate when dispatching retrieval: if the DAG manifest explicitly declares
+    # a max_tasks budget with 0 remaining slots (and no pre-planned pending investigation nodes),
+    # escalate/finalize instead of scheduling additional retrieval work beyond budget.
+    if next_role == "retrieval":
+        _dag_info = (
+            (state.get("document_schema") or {}).get("research_dag")
+            if isinstance(state.get("document_schema"), Mapping)
+            else {}
+        )
+        _dag_budget = (
+            _dag_info.get("budget")
+            if isinstance(_dag_info, Mapping) and isinstance(_dag_info.get("budget"), Mapping)
+            else {}
+        )
+        _has_explicit_budget = isinstance(_dag_info, Mapping) and (
+            "budget" in _dag_info or "max_tasks" in _dag_budget
+        )
+        _dag_nodes = (
+            _dag_info.get("nodes")
+            if isinstance(_dag_info, Mapping) and isinstance(_dag_info.get("nodes"), list)
+            else []
+        )
+        _has_pending_investigate = any(
+            isinstance(n, Mapping)
+            and n.get("kind") in {"investigate", "gap_investigate"}
+            and str(n.get("status") or "PENDING") == "PENDING"
+            for n in _dag_nodes
+        )
+        _rem_slots = (
+            max(0, int(_dag_budget.get("max_tasks", 16) or 16) - int(_dag_info.get("total_tasks", 0) or 0))
+            if _has_explicit_budget
+            else None
+        )
+        _dag_exhausted = bool(
+            state.get("budget_exhausted")
+            or (_dag_info.get("budget_exhausted") if isinstance(_dag_info, Mapping) else False)
+            or (_rem_slots is not None and _rem_slots <= 0 and not _has_pending_investigate)
+        )
+        if _dag_exhausted:
+            updates["budget_exhausted"] = True
+            if isinstance(_dag_info, Mapping) and _dag_info:
+                updates["document_schema"] = {
+                    **(state.get("document_schema") or {}),
+                    "research_dag": {**_dag_info, "budget_exhausted": True},
+                }
+            next_role = "escalation"
+            handoff_reason = "dag_task_budget_exhausted"
+            policy_source = "budget_exhausted_gate"
+
     # Controlled parallel multi-task dispatch from Supervisor Hub under tri-state `ParallelPolicy`
     # (`AUTO` / `ENABLED` / `DISABLED`) when >=2 independent documents or >=2 independent sub-queries exist
     # and budget has not been exhausted.
@@ -1215,11 +1293,14 @@ def supervisor_hub_step(
         # 100% document coverage without running N overlapping sub-queries across all PDFs.
         prefer_doc_fanout = len(selected_pdfs) >= 2
         indep_count = len(selected_pdfs) if prefer_doc_fanout else len(sub_queries)
-        can_parallel = should_enable_parallel_dispatch(
-            resolved_par_policy,
-            independent_task_count=indep_count,
-            budget_remaining=rem_budget,
-            budget_exhausted=bool(state.get("budget_exhausted") or (dag_info.get("budget_exhausted") if isinstance(dag_info, Mapping) else False)),
+        can_parallel = (
+            should_enable_parallel_dispatch(
+                resolved_par_policy,
+                independent_task_count=indep_count,
+                budget_remaining=rem_budget,
+                budget_exhausted=bool(state.get("budget_exhausted") or (dag_info.get("budget_exhausted") if isinstance(dag_info, Mapping) else False)),
+            )
+            and int(rem_budget) >= 2
         )
         parallel_tasks: list[AgentTask] = []
         batch_kind = ""
@@ -1228,30 +1309,60 @@ def supervisor_hub_step(
             pass
         elif prefer_doc_fanout:
             batch_kind = "document"
-            selected_docs = selected_pdfs[:6]
+            # Cover 100% of selected PDFs while strictly respecting remaining task budget:
+            # - When rem_budget >= len(selected_pdfs): 1 scoped task per PDF (no hardcoded [:6] drop!)
+            # - When 2 <= rem_budget < len(selected_pdfs): partition all PDFs evenly into `rem_budget` shards
+            n_shards = min(len(selected_pdfs), max(1, int(rem_budget)))
+            base_sz, rem_sz = divmod(len(selected_pdfs), n_shards)
+            doc_shards: list[list[str]] = []
+            cursor = 0
+            for shard_i in range(n_shards):
+                sz = base_sz + (1 if shard_i < rem_sz else 0)
+                doc_shards.append(selected_pdfs[cursor : cursor + sz])
+                cursor += sz
+
             batch_hash = hashlib.sha256(
-                json.dumps([batch_kind, round_idx, parent_task_id, selected_docs], ensure_ascii=False).encode("utf-8")
+                json.dumps([batch_kind, round_idx, parent_task_id, doc_shards], ensure_ascii=False).encode("utf-8")
             ).hexdigest()[:8]
+            scope_sha1 = hashlib.sha1(
+                json.dumps(selected_pdfs, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()[:16]
             batch_id = f"batch_{batch_kind}_r{round_idx}_{batch_hash}"
             batch_corr = correlation_id or batch_id
             doc_focus_query = str(state.get("resolved_query") or state.get("query") or "")
-            for idx_d, pdf_p in enumerate(selected_docs, start=1):
+            shard_offset = 0
+            for idx_d, shard_pdfs in enumerate(doc_shards, start=1):
+                is_single_doc = len(shard_pdfs) == 1
+                obj_label = (
+                    shard_pdfs[0][-80:]
+                    if is_single_doc
+                    else f"{len(shard_pdfs)} docs ({shard_pdfs[0][-35:]} .. {shard_pdfs[-1][-35:]})"
+                )
+                # Store lossless scalar shard coordinates (never truncated by _compact_metadata's
+                # 8-item / 160-char display caps) so execution always resolves exact PDFs.
+                task_meta_doc: dict[str, Any] = {
+                    "parallel_batch": True,
+                    "batch_id": batch_id,
+                    "batch_kind": "document",
+                    "branch_index": idx_d,
+                    "doc_shard_offset": shard_offset,
+                    "doc_shard_count": len(shard_pdfs),
+                    "doc_shard_total": len(selected_pdfs),
+                    "doc_shard_scope_sha1": scope_sha1,
+                }
+                if is_single_doc and len(shard_pdfs[0]) <= 240:
+                    task_meta_doc["target_pdf"] = shard_pdfs[0]
+                shard_offset += len(shard_pdfs)
                 parallel_tasks.append(AgentTask(
                     role="retrieval",
-                    objective=f"Parallel document retrieval #{idx_d}: {pdf_p[-80:]}",
+                    objective=f"Parallel document retrieval #{idx_d}: {obj_label}",
                     sender="supervisor",
                     reason="parallel_document_batch",
                     focus=(doc_focus_query,),
-                    source_ids=(pdf_p,),
+                    source_ids=tuple(shard_pdfs),
                     round_index=round_idx,
                     task_id=f"doc_fanout_{idx_d}",
-                    metadata={
-                        "parallel_batch": True,
-                        "batch_id": batch_id,
-                        "batch_kind": "document",
-                        "branch_index": idx_d,
-                        "target_pdf": pdf_p,
-                    },
+                    metadata=task_meta_doc,
                     parent_task_id=parent_task_id,
                     correlation_id=batch_corr,
                     run_id=run_id,
@@ -1259,7 +1370,7 @@ def supervisor_hub_step(
                 ))
         elif len(sub_queries) >= 2:
             batch_kind = "sub_query"
-            selected_subs = sub_queries[:3]
+            selected_subs = sub_queries[: min(3, max(0, int(rem_budget)))]
             batch_hash = hashlib.sha256(
                 json.dumps([batch_kind, round_idx, parent_task_id, selected_subs], ensure_ascii=False).encode("utf-8")
             ).hexdigest()[:8]

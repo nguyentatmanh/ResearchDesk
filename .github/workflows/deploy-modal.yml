@@ -1,0 +1,104 @@
+name: Deploy Research-Assist to Modal Cloud
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Modal deployment target"
+        required: true
+        default: "both"
+        type: choice
+        options:
+          - both
+          - gpu_only
+          - web_only
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  quality-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: "1"
+      PYTHON_DOTENV_DISABLED: "1"
+      PYTHONPATH: "src:."
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-baseline.txt
+
+      - name: Install system OCR & Python dependencies
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-eng tesseract-ocr-vie
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt -c requirements-baseline.txt
+
+      - name: Verify Python & JS syntax
+        run: |
+          python -m compileall -q src kaggle modal_deploy
+          node --check src/web/assets/js/app.js
+
+      - name: Run core regression & MLOps/BYOK test suites
+        run: |
+          python -m pytest -q \
+            src/tests/test_mlops_byok_quota_and_feedback.py \
+            src/tests/test_api_auth.py \
+            src/tests/test_run_config.py \
+            src/tests/test_m0_cache_and_observations.py \
+            src/tests/test_pr03_provider_router.py \
+            src/tests/test_wave31_inline_live_motion_and_pdf_sync.py \
+            src/tests/test_factcheck_contract.py \
+            src/tests/test_verification_status_5state.py \
+            src/tests/test_writer_citations.py
+
+      - name: Run M0 60/60 mechanism gate
+        run: |
+          python src/eval/m0_regression_gate.py --skip-cpu-slice --output-dir /tmp/m0-deploy-gate
+          python -c "
+          import json
+          with open('/tmp/m0-deploy-gate/m0_gate_report.json', encoding='utf-8') as f:
+              rep = json.load(f)
+          assert rep['passed'] is True
+          assert rep['good_passed'] == 60 and rep['bad_traps_caught'] == 60
+          print('Deploy Quality Gate M0 60/60 PASSED')
+          "
+
+  deploy-modal:
+    needs: quality-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Modal CLI
+        run: python -m pip install --upgrade pip modal
+
+      - name: Deploy GPU Server (Container 1 & 2)
+        if: ${{ github.event_name == 'push' || inputs.target == 'both' || inputs.target == 'gpu_only' }}
+        run: python -m modal deploy modal_deploy/modal_server.py
+
+      - name: Deploy Web App (Container 3)
+        if: ${{ github.event_name == 'push' || inputs.target == 'both' || inputs.target == 'web_only' }}
+        run: python -m modal deploy modal_deploy/modal_web.py

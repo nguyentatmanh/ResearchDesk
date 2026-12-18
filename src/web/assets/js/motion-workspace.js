@@ -1254,6 +1254,28 @@
       }
     }
 
+    function makeIdleFrame() {
+      return {
+        runId: null,
+        status: "idle",
+        question: "Phiên nghiên cứu",
+        roles: {},
+        events: [],
+        evidence: [],
+        handoffs: [],
+        runningTasks: [],
+        queuedTasks: [],
+        allEventCount: 0,
+        stepCount: 0,
+        playhead: 0,
+        liveHead: 0,
+        stepIndex: 0,
+        isLive: false,
+        isTerminal: false,
+        selection: {},
+      };
+    }
+
     function setCenterPane(pane) {
       const next = pane === "map" ? "map" : (pane === "report" ? "report" : "pdf");
       state.centerPane = next;
@@ -1281,8 +1303,8 @@
       } else {
         stopDockTypewriter(false);
       }
-      if (next === "map" && els.mapV2 && state.lastFrame) {
-        renderOrchestrationMapV2(els.mapV2, state.lastFrame, buildRenderHandlers());
+      if (next === "map" && els.mapV2) {
+        renderOrchestrationMapV2(els.mapV2, state.lastFrame || makeIdleFrame(), buildRenderHandlers());
       }
       if (next === "report" && state.lastFrame) {
         renderReport(state.lastFrame);
@@ -2340,7 +2362,7 @@
       // The research view stays active until a pane is explicitly requested.
       setInspectorTab(state.inspectorTab);
       const curFrame = session && typeof session.getFrame === "function" ? session.getFrame() : null;
-      if (curFrame) renderFrame(curFrame);
+      renderFrame(curFrame || makeIdleFrame());
       return true;
     }
 

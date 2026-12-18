@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-MAIN_DIR = REPO_ROOT / "src"
+MAIN_DIR = REPO_ROOT / "main"
 AGENT3_LAB_DIR = REPO_ROOT / "training_lab" / "agent3_summarizer"
 if str(MAIN_DIR) not in sys.path:
     sys.path.insert(0, str(MAIN_DIR))

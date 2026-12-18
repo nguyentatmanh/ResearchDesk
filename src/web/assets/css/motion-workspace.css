@@ -18,7 +18,7 @@
   --rail-gap:6px;
   --rdm-av-size:clamp(52px,3.8vw,58px);
   --rdm-card-pad-l:10px;
-  flex:1 1 auto; position:relative; z-index:15; min-width:0; min-height:0; height:100dvh;
+  flex:1 1 auto; position:relative; z-index:15; min-width:0; min-height:0; height:100vh; height:100dvh; height:var(--vvh, 100dvh);
   background:var(--desk); color:var(--ink); display:none; flex-direction:column;
   font-family:var(--font-latex,'STIX Two Text','Latin Modern Roman','CMU Serif','Times New Roman',Cambria,Georgia,serif);
   font-size:15.5px; line-height:1.52; letter-spacing:0;
@@ -43,7 +43,7 @@ body.motion-ui-v2:is(.view-motion,.view-theatre) #rdMotionWorkspace { display:fl
 #rdMotionWorkspace #agentMotionView .ams-stage-column { width:100%; height:100%; min-height:0; flex:1; position:relative }
 #rdMotionWorkspace #agentMotionView .ams-stage-scroll {
   padding:12px 14px 52px; overflow:auto; display:flex; align-items:safe center; justify-content:safe center;
-  cursor:grab; user-select:none;
+  cursor:grab; user-select:none; touch-action:none;
 }
 #rdMotionWorkspace #agentMotionView .ams-stage-scroll.is-panning { cursor:grabbing }
 #rdMotionWorkspace #agentMotionView .ams-stage-zoom-host {
@@ -1139,8 +1139,8 @@ body.sidebar-collapsed #rdMotionWorkspace .rdm-brand { display:inline-flex }
   #rdMotionWorkspace .rdm-agent-card { padding:3px 9px 3px var(--rdm-card-pad-l) }
 }
 @media (max-width:1199px) {
-  body.motion-ui-v2:is(.view-motion,.view-theatre) :is(#sidebar,#sidebarResizer) { display:none !important }
-  #rdMotionWorkspace .rdm-sidebar-toggle { display:none }
+  body.motion-ui-v2:is(.view-motion,.view-theatre) #sidebarResizer { display:none !important }
+  #rdMotionWorkspace .rdm-sidebar-toggle { display:inline-flex }
   #rdMotionWorkspace .rdm-brand { display:inline-flex }
   #rdMotionWorkspace { --gutter:12px; --gap:8px }
   #rdMotionWorkspace .rdm-center-tabs { gap:2px }
@@ -1151,8 +1151,22 @@ body.sidebar-collapsed #rdMotionWorkspace .rdm-brand { display:inline-flex }
   #rdMotionWorkspace .rdm-topbar-right { gap:8px }
   #rdMotionWorkspace .theatre-pane-bar { padding:0 8px }
 }
+@media (max-width:1024px) {
+  #rdMotionWorkspace .rdm-topbar {
+    padding-top:env(safe-area-inset-top);
+    height:calc(54px + env(safe-area-inset-top));
+    padding-left:max(10px, env(safe-area-inset-left));
+    padding-right:max(10px, env(safe-area-inset-right));
+  }
+  #rdMotionWorkspace .rdm-sidebar-toggle {
+    width:34px; height:34px;
+  }
+  #rdMotionWorkspace .rdm-player {
+    margin-bottom:calc(8px + env(safe-area-inset-bottom));
+  }
+}
 @media (max-width:1000px) {
-  .rdm-columns { grid-template-columns:82px minmax(0,1fr) 270px }
+  .rdm-columns { grid-template-columns:76px minmax(0,1fr) 260px }
   #rdMotionWorkspace { --rdm-av-size:44px; --rdm-card-pad-l:0px }
   #rdMotionWorkspace .rdm-rail :is(.rdm-count,.rdm-panel-title,.rdm-agent-meta,.rdm-rail-footer), #rdMotionWorkspace .rdm-topbar-right .rdm-rule { display:none }
   #rdMotionWorkspace .rdm-tab-btn { padding:5px 9px; font-size:12px }
@@ -1162,49 +1176,95 @@ body.sidebar-collapsed #rdMotionWorkspace .rdm-brand { display:inline-flex }
   .rdm-agent-state { position:absolute; top:2px; right:2px; transform:scale(.72) }
   #rdMotionWorkspace .rdm-topbar { grid-template-columns:auto 1fr auto }
   #rdMotionWorkspace .rdm-center-tabs { justify-self:center }
-  #rdMotionWorkspace .rdm-player { gap:10px; padding:0 10px }
+  #rdMotionWorkspace .rdm-player { gap:10px; padding:0 12px }
   #rdMotionWorkspace .rdm-inspector-tabs { padding:0 6px }
   #rdMotionWorkspace .rdm-status-chip { max-width:128px; font-size:11px; line-height:1.15; text-align:center }
 }
 @media (max-width:759px) {
-  #rdMotionWorkspace { --gutter:8px; --panel-head:42px; --rdm-av-size:48px; --rdm-card-pad-l:10px }
-  #rdMotionWorkspace .rdm-topbar { grid-template-columns:1fr auto; height:86px; grid-template-rows:42px 42px; padding:0 8px }
-  #rdMotionWorkspace .rdm-brand { font-size:14.5px; gap:5px }
-  #rdMotionWorkspace .rdm-center-tabs { grid-row:2; grid-column:1/-1; justify-self:stretch; justify-content:space-around; gap:2px }
-  #rdMotionWorkspace .rdm-tab-btn { padding:4px 7px; font-size:11.5px; gap:4px }
-  #rdMotionWorkspace .rdm-tab-btn svg { width:13px; height:13px }
+  #rdMotionWorkspace {
+    --gutter:8px; --panel-head:42px; --rdm-av-size:46px; --rdm-card-pad-l:10px;
+    height:100%;
+    font-family:-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif;
+  }
+  #rdMotionWorkspace .rdm-topbar {
+    grid-template-columns:1fr auto;
+    height:auto;
+    min-height:0;
+    grid-template-rows:auto auto;
+    padding:calc(8px + env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) 8px max(12px, env(safe-area-inset-left));
+    row-gap:8px;
+  }
+  #rdMotionWorkspace .rdm-brand { font-size:16px; gap:7px; font-weight:700 }
+  #rdMotionWorkspace .rdm-center-tabs {
+    grid-row:2; grid-column:1/-1; justify-self:stretch; justify-content:space-between;
+    gap:2px; overflow-x:auto; -webkit-overflow-scrolling:touch; scrollbar-width:none;
+    padding:3px; border-radius:12px; background:#f1f5f9; border:none; box-shadow:none;
+  }
+  #rdMotionWorkspace .rdm-center-tabs::-webkit-scrollbar { display:none }
+  #rdMotionWorkspace .rdm-tab-btn {
+    flex:1 0 auto; padding:6px 8px; font-size:12px; font-weight:600; gap:4px; min-height:32px;
+    font-family:-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif;
+    border-radius:9px;
+  }
+  #rdMotionWorkspace .rdm-tab-btn svg { display:none }
   #rdMotionWorkspace .rdm-tool-btn { display:none }
   #rdMotionWorkspace .rdm-map-head-title { display:none }
-  #rdMotionWorkspace .rdm-map-mode-btn { padding:3px 8px; font-size:11px }
-  .rdm-question { height:46px; gap:6px }
-  #rdMotionWorkspace .rdm-run-select { max-width:120px }
-  #rdMotionWorkspace #rdmDisplay summary { font-size:12px; padding:0 7px; height:30px; gap:4px }
-  #rdMotionWorkspace .rdm-mobile-switcher { display:flex; padding:0 8px 7px; justify-content:space-around; font-size:12px; color:var(--muted) }
-  #rdMotionWorkspace .rdm-mobile-col-btn { padding:5px 12px; border-radius:7px }
-  #rdMotionWorkspace .rdm-mobile-col-btn.active { color:var(--blue-deep); background:#e0e7ff; font-weight:600 }
+  #rdMotionWorkspace .rdm-map-mode-btn { padding:5px 10px; font-size:12px; min-height:30px }
+  .rdm-question { height:auto; min-height:44px; padding-top:5px; padding-bottom:5px; gap:6px; flex-wrap:nowrap }
+  #rdMotionWorkspace .rdm-run-select { max-width:126px; font-size:14px }
+  #rdMotionWorkspace #rdmDisplay summary { font-size:12px; padding:0 8px; height:32px; gap:4px }
+  #rdMotionWorkspace .rdm-mobile-switcher {
+    display:flex; padding:4px 8px 6px; justify-content:space-between; gap:6px; font-size:12.5px; color:var(--muted);
+  }
+  #rdMotionWorkspace .rdm-mobile-col-btn {
+    flex:1 1 0; min-height:34px; padding:5px 10px; border-radius:9px;
+    background:#ffffff; border:1px solid var(--line);
+  }
+  #rdMotionWorkspace .rdm-mobile-col-btn.active {
+    color:var(--blue-deep); background:#e0e7ff; border-color:#bfdbfe; font-weight:600;
+  }
   .rdm-columns { grid-template-columns:1fr }
   #rdMotionWorkspace:not([data-mobile-col=rail]) .rdm-rail, #rdMotionWorkspace:not([data-mobile-col=center]) .rdm-center, #rdMotionWorkspace:not([data-mobile-col=inspector]) .rdm-inspector { display:none }
   #rdMotionWorkspace .rdm-rail :is(.rdm-count,.rdm-panel-title,.rdm-agent-meta) { display:block }
   #rdMotionWorkspace .rdm-rail .rdm-rail-footer { display:flex }
   #rdMotionWorkspace .rdm-agent-card:not(:last-child)::before { left:calc(var(--rdm-card-pad-l) + var(--rdm-av-size) / 2) }
-  #rdMotionWorkspace .rdm-agent-card { justify-content:start; gap:12px; padding:5px 12px 5px var(--rdm-card-pad-l) }
+  #rdMotionWorkspace .rdm-agent-card { justify-content:start; gap:12px; padding:6px 12px 6px var(--rdm-card-pad-l); min-height:54px }
   .rdm-agent-state { position:static; transform:none }
   #rdMotionWorkspace .rdm-rail .rdm-info { margin:0 0 0 auto }
-  #rdMotionWorkspace .theatre-pane-bar { height:auto; min-height:65px; gap:4px; flex-direction:column; padding:5px }
+  /* Orbital Map crisp sizing on portrait phones */
+  #rdMotionWorkspace .rdm-map-node { font-size:clamp(11px, 2.7cqh, 13.5px); gap:2px }
+  .rdm-map-node > span { width:min(64px, 14.5cqh, 18.5cqw) }
+  .rdm-map-sub { font-size:10.5px; max-width:96px; overflow:hidden; text-overflow:ellipsis }
+  .rdm-handoff-overlay { bottom:10px; max-width:calc(100% - 16px) }
+  .rdm-handoff-card-float { padding:8px 11px; gap:8px; border-radius:12px }
+  .rdm-handoff-title { font-size:12.5px; white-space:normal }
+  .rdm-handoff-pill { font-size:11px; padding:2px 6px }
+  /* Theatre PDF inside V2 */
+  #rdMotionWorkspace .theatre-pane-bar { height:auto; min-height:58px; gap:5px; flex-direction:column; padding:6px 8px }
   #rdMotionWorkspace .theatre-pane-title { max-width:98%; font-size:13px }
   #rdMotionWorkspace .theatre-pdf-controls { gap:4px; flex-wrap:wrap; justify-content:center }
   #rdMotionWorkspace .theatre-minimap-rail { display:none }
-  #rdMotionWorkspace .rdm-player { height:83px; flex-wrap:wrap; justify-content:space-between; padding:4px 8px; gap:0 5px; margin-bottom:6px }
+  #rdMotionWorkspace .theatre-pdf-stack.is-overview-grid { grid-template-columns:1fr }
+  /* Touch-friendly playback bar + safe-area-bottom */
+  #rdMotionWorkspace .rdm-player {
+    height:auto; min-height:86px; flex-wrap:wrap; justify-content:space-between;
+    padding:6px 10px calc(8px + env(safe-area-inset-bottom));
+    gap:4px 6px; margin-bottom:max(6px, env(safe-area-inset-bottom));
+  }
   #rdMotionWorkspace .rdm-player .rdm-rule { display:none }
-  #rdMotionWorkspace .rdm-player button { width:24px }
-  #rdMotionWorkspace #rdmPlayBtn { width:34px; height:34px }
-  #rdMotionWorkspace #rdmSpeed { font-size:12px; padding:0 3px; height:29px; width:53px }
-  .rdm-clock { font-size:11px }
-  .rdm-timeline { order:-1; flex-basis:100% }
-  #rdmReportBody { padding:6% }
+  #rdMotionWorkspace .rdm-player button { min-width:34px; min-height:36px }
+  #rdMotionWorkspace #rdmPlayBtn { width:40px; height:40px }
+  #rdMotionWorkspace #rdmSpeed { font-size:13px; padding:0 6px; height:34px; width:58px }
+  .rdm-scrubber::-webkit-slider-thumb { width:20px; height:20px; margin-top:4px }
+  .rdm-clock { font-size:12px }
+  .rdm-timeline { order:-1; flex-basis:100%; margin:0 2px }
+  #rdmReportBody { padding:16px 14px 36px; font-size:15.5px }
   #rdmReportBody h2 { font-size:19px }
+  .rdm-writer-live-figs-grid { grid-template-columns:1fr }
 }
 @media (max-width:420px) {
+  #rdMotionWorkspace .rdm-tab-btn svg { display:none }
+  #rdMotionWorkspace .rdm-tab-btn { padding:6px 6px; font-size:11.5px }
   #rdMotionWorkspace #rdmFullScreen { display:none }
   #rdMotionWorkspace .rdm-player:has(#rdmLiveBtn:not([hidden])) #rdmResetBtn { display:none }
 }
@@ -1238,3 +1298,125 @@ body.sidebar-collapsed #rdMotionWorkspace .rdm-brand { display:inline-flex }
 
 #rdMotionWorkspace #rdmPdfNotice { position:absolute; top:34%; inset-inline:8%; text-align:center; z-index:2; color:var(--muted) }
 #rdMotionWorkspace #rdmPdfNotice:empty { display:none !important }
+
+/* ================== WAVE 66: DARK MODE FOR V2 MOTION WORKSPACE ================== */
+@media (max-width:759px) {
+  #rdMotionWorkspace .rdm-tool-btn.rdm-theme-toggle { display:inline-flex }
+}
+[data-theme="dark"] #rdMotionWorkspace,
+body.dark #rdMotionWorkspace {
+  --blue:#60a5fa;
+  --blue-deep:#93c5fd;
+  --muted:#94a3b8;
+  --ink:#f1f5f9;
+  --line:rgba(148,163,184,0.16);
+  --desk:#0b0f19;
+  background:#0b0f19;
+  color:#f1f5f9;
+}
+[data-theme="dark"] #rdMotionWorkspace .rdm-topbar,
+[data-theme="dark"] #rdMotionWorkspace .rdm-question,
+[data-theme="dark"] #rdMotionWorkspace .rdm-rail,
+[data-theme="dark"] #rdMotionWorkspace .rdm-center,
+[data-theme="dark"] #rdMotionWorkspace .rdm-inspector,
+[data-theme="dark"] #rdMotionWorkspace .rdm-player,
+[data-theme="dark"] #rdMotionWorkspace #rdmReport,
+[data-theme="dark"] #rdMotionWorkspace .rdm-activity-writer-card,
+body.dark #rdMotionWorkspace .rdm-topbar,
+body.dark #rdMotionWorkspace .rdm-question,
+body.dark #rdMotionWorkspace .rdm-rail,
+body.dark #rdMotionWorkspace .rdm-center,
+body.dark #rdMotionWorkspace .rdm-inspector,
+body.dark #rdMotionWorkspace .rdm-player,
+body.dark #rdMotionWorkspace #rdmReport,
+body.dark #rdMotionWorkspace .rdm-activity-writer-card {
+  background:#111827;
+  border-color:rgba(148,163,184,0.16);
+  color:#f1f5f9;
+}
+[data-theme="dark"] #rdMotionWorkspace .rdm-center-tabs,
+[data-theme="dark"] #rdMotionWorkspace .rdm-map-mode-switch,
+body.dark #rdMotionWorkspace .rdm-center-tabs,
+body.dark #rdMotionWorkspace .rdm-map-mode-switch {
+  background:#161f32;
+  border-color:rgba(148,163,184,0.16);
+}
+[data-theme="dark"] #rdMotionWorkspace .rdm-tab-btn.active,
+[data-theme="dark"] #rdMotionWorkspace .rdm-map-mode-btn.active,
+body.dark #rdMotionWorkspace .rdm-tab-btn.active,
+body.dark #rdMotionWorkspace .rdm-map-mode-btn.active {
+  background:#1e293b;
+  color:#93c5fd;
+}
+[data-theme="dark"] #rdMotionWorkspace .rdm-sidebar-toggle,
+[data-theme="dark"] #rdMotionWorkspace .rdm-tool-btn,
+[data-theme="dark"] #rdMotionWorkspace .rdm-mobile-col-btn,
+[data-theme="dark"] #rdMotionWorkspace .rdm-run-select,
+[data-theme="dark"] #rdMotionWorkspace #rdmSpeed,
+[data-theme="dark"] #rdMotionWorkspace #rdmDisplay summary,
+body.dark #rdMotionWorkspace .rdm-sidebar-toggle,
+body.dark #rdMotionWorkspace .rdm-tool-btn,
+body.dark #rdMotionWorkspace .rdm-mobile-col-btn,
+body.dark #rdMotionWorkspace .rdm-run-select,
+body.dark #rdMotionWorkspace #rdmSpeed,
+body.dark #rdMotionWorkspace #rdmDisplay summary {
+  background:#161f32;
+  border-color:rgba(148,163,184,0.22);
+  color:#e2e8f0;
+}
+[data-theme="dark"] #rdMotionWorkspace .rdm-mobile-col-btn.active,
+body.dark #rdMotionWorkspace .rdm-mobile-col-btn.active {
+  background:rgba(59,130,246,0.22);
+  border-color:#60a5fa;
+  color:#93c5fd;
+}
+[data-theme="dark"] #rdMotionWorkspace .rdm-options,
+[data-theme="dark"] #rdMotionWorkspace .rdm-handoff-card-float,
+body.dark #rdMotionWorkspace .rdm-options,
+body.dark #rdMotionWorkspace .rdm-handoff-card-float {
+  background:#161f32;
+  border-color:rgba(148,163,184,0.24);
+  color:#f1f5f9;
+}
+[data-theme="dark"] #rdMotionWorkspace .rdm-agent-card,
+body.dark #rdMotionWorkspace .rdm-agent-card {
+  background:#161f32;
+  border-color:rgba(148,163,184,0.14);
+  color:#e2e8f0;
+}
+[data-theme="dark"] #rdMotionWorkspace .rdm-agent-card:hover,
+[data-theme="dark"] #rdMotionWorkspace .rdm-agent-card.is-selected,
+body.dark #rdMotionWorkspace .rdm-agent-card:hover,
+body.dark #rdMotionWorkspace .rdm-agent-card.is-selected {
+  background:#1e293b;
+}
+[data-theme="dark"] #rdMotionWorkspace .rdm-map-v2,
+[data-theme="dark"] #rdMotionWorkspace .rdm-center-host,
+body.dark #rdMotionWorkspace .rdm-map-v2,
+body.dark #rdMotionWorkspace .rdm-center-host {
+  background:radial-gradient(circle, #1e293b 1px, transparent 1px) 0 0/18px 18px, #0b0f19;
+}
+[data-theme="dark"] #rdMotionWorkspace .rdm-map-node > span,
+body.dark #rdMotionWorkspace .rdm-map-node > span {
+  background:#161f32;
+  border-color:#334155;
+}
+[data-theme="dark"] #rdMotionWorkspace .rdm-map-node strong,
+[data-theme="dark"] #rdMotionWorkspace .rdm-map-sub,
+body.dark #rdMotionWorkspace .rdm-map-node strong,
+body.dark #rdMotionWorkspace .rdm-map-sub {
+  background:rgba(15,23,42,0.92);
+}
+[data-theme="dark"] #rdMotionWorkspace .rdm-report-head,
+body.dark #rdMotionWorkspace .rdm-report-head {
+  background:linear-gradient(180deg, #1e1b11 0%, #111827 100%);
+  border-bottom-color:rgba(250,204,21,0.28);
+}
+[data-theme="dark"] #rdMotionWorkspace .rdm-report-head-titles strong,
+body.dark #rdMotionWorkspace .rdm-report-head-titles strong {
+  color:#fde047;
+}
+[data-theme="dark"] #rdMotionWorkspace .rdm-clock,
+body.dark #rdMotionWorkspace .rdm-clock {
+  color:#cbd5e1;
+}

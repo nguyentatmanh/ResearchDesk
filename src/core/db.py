@@ -40,7 +40,55 @@ from utils.logger import logger
 
 
 
-DB_PATH = os.path.join(settings.BASE_DIR, "data", "workspace.db")
+_data_dir = os.getenv("DATA_DIR", "").strip() or settings.DATA_DIR or os.path.join(settings.BASE_DIR, "data")
+DB_PATH = os.getenv("WORKSPACE_DB_PATH", "").strip() or os.path.join(_data_dir, "workspace.db")
+
+_persistence_hooks: list[Any] = []
+_persistence_hook_lock = threading.Lock()
+
+
+def register_persistence_hook(callback) -> None:
+    """Register a callback invoked after durable SQLite/file writes (e.g., Modal Volume commit)."""
+    if not callable(callback):
+        return
+    with _persistence_hook_lock:
+        if callback not in _persistence_hooks:
+            _persistence_hooks.append(callback)
+
+
+def notify_persistent_write(reason: str = "") -> None:
+    """Trigger registered persistence hooks safely without failing the caller."""
+    with _persistence_hook_lock:
+        hooks = list(_persistence_hooks)
+    for hook in hooks:
+        try:
+            hook(reason)
+        except Exception as exc:
+            logger.debug("Persistence hook note (%s): %s", reason, exc)
+
+
+def _resolved_journal_mode() -> str:
+    raw = (os.getenv("SQLITE_JOURNAL_MODE") or getattr(settings, "SQLITE_JOURNAL_MODE", "WAL") or "WAL").strip().upper()
+    return raw if raw in {"WAL", "DELETE", "TRUNCATE", "MEMORY"} else "WAL"
+
+
+def checkpoint_and_flush() -> None:
+    """Flush SQLite WAL pages back to the main DB file prior to Volume commit or container shutdown."""
+    try:
+        db_dir = os.path.dirname(os.path.abspath(DB_PATH))
+        if not os.path.exists(DB_PATH) or not os.path.isdir(db_dir):
+            return
+        conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
+        try:
+            mode_row = conn.execute("PRAGMA journal_mode;").fetchone()
+            mode = str(mode_row[0]).upper() if mode_row else ""
+            if mode == "WAL":
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.warning("SQLite checkpoint_and_flush note: %s", exc)
 
 
 def _migrate_orphan_runs(cursor: sqlite3.Cursor):
@@ -101,11 +149,18 @@ def _create_tables(conn: sqlite3.Connection):
 
             uploaded_at TEXT NOT NULL,
 
-            metadata TEXT DEFAULT '{}'
+            metadata TEXT DEFAULT '{}',
+
+            owner_id TEXT DEFAULT 'shared'
 
         );
 
     """)
+    try:
+        cursor.execute("ALTER TABLE documents ADD COLUMN owner_id TEXT DEFAULT 'shared'")
+    except Exception:
+        pass
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_docs_owner ON documents(owner_id);")
 
 
 
@@ -137,7 +192,9 @@ def _create_tables(conn: sqlite3.Connection):
 
             document_id TEXT,
 
-            session_id TEXT
+            session_id TEXT,
+
+            owner_id TEXT DEFAULT 'legacy'
 
         );
     """)
@@ -149,6 +206,10 @@ def _create_tables(conn: sqlite3.Connection):
         cursor.execute("ALTER TABLE research_runs ADD COLUMN session_id TEXT")
     except Exception:
         pass
+    try:
+        cursor.execute("ALTER TABLE research_runs ADD COLUMN owner_id TEXT DEFAULT 'legacy'")
+    except Exception:
+        pass
 
     # 2b. Chat Sessions Table (Conversations / Đoạn chat)
     cursor.execute("""
@@ -157,12 +218,19 @@ def _create_tables(conn: sqlite3.Connection):
             title TEXT NOT NULL,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
-            document_id TEXT
+            document_id TEXT,
+            owner_id TEXT DEFAULT 'legacy'
         );
     """)
+    try:
+        cursor.execute("ALTER TABLE chat_sessions ADD COLUMN owner_id TEXT DEFAULT 'legacy'")
+    except Exception:
+        pass
 
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_runs_session ON research_runs(session_id);")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_runs_doc ON research_runs(document_id);")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_runs_owner ON research_runs(owner_id);")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_sessions_owner ON chat_sessions(owner_id);")
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS run_documents (
             run_id TEXT NOT NULL REFERENCES research_runs(id) ON DELETE CASCADE,
@@ -237,6 +305,32 @@ def _create_tables(conn: sqlite3.Connection):
         );
     """)
 
+    # 8. User Feedback Table (MLOps Data Flywheel: Like / Dislike + audit metadata)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS user_feedback (
+            id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            rating TEXT NOT NULL,
+            comment TEXT DEFAULT '',
+            verification_status TEXT DEFAULT '',
+            question TEXT DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_feedback_run ON user_feedback(run_id);")
+
+    # 9. Daily Quota Usage Table (Proxy-aware per-client daily limits for query / upload / scout)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS daily_quota_usage (
+            client_key TEXT NOT NULL,
+            day_utc TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT 'query',
+            count INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (client_key, day_utc, category)
+        );
+    """)
+
     conn.commit()
 
 
@@ -248,14 +342,16 @@ _db_init_lock = threading.Lock()
 
 
 def get_db_connection() -> sqlite3.Connection:
-    """Creates a thread-safe connection with dictionary-like row factory and WAL concurrency mode."""
+    """Creates a thread-safe connection with dictionary-like row factory and configured journal mode."""
     global _db_initialized
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON;")
     try:
-        conn.execute("PRAGMA journal_mode=WAL;")
+        jmode = _resolved_journal_mode()
+        conn.execute(f"PRAGMA journal_mode={jmode};")
+        conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA busy_timeout=30000;")
     except Exception:
         pass
@@ -283,12 +379,14 @@ def db_session():
 def init_db():
     """Initializes tables for documents, research runs, and system settings once at startup."""
     global _db_initialized
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON;")
     try:
-        conn.execute("PRAGMA journal_mode=WAL;")
+        jmode = _resolved_journal_mode()
+        conn.execute(f"PRAGMA journal_mode={jmode};")
+        conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA busy_timeout=30000;")
     except Exception:
         pass
@@ -306,7 +404,15 @@ def init_db():
 
 
 
-def save_document(doc_id: str, name: str, path: str, size: int, doc_type: str = "pdf", metadata: dict = None) -> dict[str, Any]:
+def save_document(
+    doc_id: str,
+    name: str,
+    path: str,
+    size: int,
+    doc_type: str = "pdf",
+    metadata: dict = None,
+    owner_id: str = "shared",
+) -> dict[str, Any]:
 
     conn = get_db_connection()
 
@@ -315,24 +421,19 @@ def save_document(doc_id: str, name: str, path: str, size: int, doc_type: str = 
     now = datetime.datetime.now().isoformat()
 
     meta_json = json.dumps(metadata or {}, ensure_ascii=False)
-
-
+    eff_owner = (owner_id or "shared").strip() or "shared"
 
     cursor.execute("""
 
-        INSERT OR REPLACE INTO documents (id, name, path, size, doc_type, uploaded_at, metadata)
+        INSERT OR REPLACE INTO documents (id, name, path, size, doc_type, uploaded_at, metadata, owner_id)
 
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 
-    """, (doc_id, name, path, size, doc_type, now, meta_json))
-
-
+    """, (doc_id, name, path, size, doc_type, now, meta_json, eff_owner))
 
     conn.commit()
 
     conn.close()
-
-
 
     return {
 
@@ -348,33 +449,44 @@ def save_document(doc_id: str, name: str, path: str, size: int, doc_type: str = 
 
         "uploaded_at": now,
 
+        "owner_id": eff_owner,
+
     }
 
 
 
 
 
-def get_document(doc_id: str) -> Optional[dict[str, Any]]:
+def get_document(doc_id: str, owner_id: Optional[str] = None) -> Optional[dict[str, Any]]:
 
     conn = get_db_connection()
 
     cursor = conn.cursor()
 
-    cursor.execute("SELECT * FROM documents WHERE id = ?", (doc_id,))
+    if owner_id:
+        cursor.execute(
+            "SELECT * FROM documents WHERE id = ? AND (owner_id = ? OR owner_id = 'shared' OR owner_id IS NULL)",
+            (doc_id, owner_id),
+        )
+    else:
+        cursor.execute("SELECT * FROM documents WHERE id = ?", (doc_id,))
 
     row = cursor.fetchone()
 
     if not row:
 
         # Resilient fallback: support prefix, name match, or path match
-
-        cursor.execute(
-
-            "SELECT * FROM documents WHERE ? LIKE id || '%' OR id LIKE ? || '%' OR name LIKE ? OR path LIKE ? LIMIT 1",
-
-            (doc_id, doc_id, f"%{doc_id}%", f"%{doc_id}%")
-
-        )
+        if owner_id:
+            cursor.execute(
+                "SELECT * FROM documents WHERE (owner_id = ? OR owner_id = 'shared' OR owner_id IS NULL) "
+                "AND (? LIKE id || '%' OR id LIKE ? || '%' OR name LIKE ? OR path LIKE ?) LIMIT 1",
+                (owner_id, doc_id, doc_id, f"%{doc_id}%", f"%{doc_id}%"),
+            )
+        else:
+            cursor.execute(
+                "SELECT * FROM documents WHERE ? LIKE id || '%' OR id LIKE ? || '%' OR name LIKE ? OR path LIKE ? LIMIT 1",
+                (doc_id, doc_id, f"%{doc_id}%", f"%{doc_id}%"),
+            )
 
         row = cursor.fetchone()
 
@@ -390,13 +502,19 @@ def get_document(doc_id: str) -> Optional[dict[str, Any]]:
 
 
 
-def list_documents() -> list[dict[str, Any]]:
+def list_documents(owner_id: Optional[str] = None) -> list[dict[str, Any]]:
 
     conn = get_db_connection()
 
     cursor = conn.cursor()
 
-    cursor.execute("SELECT * FROM documents ORDER BY uploaded_at DESC")
+    if owner_id:
+        cursor.execute(
+            "SELECT * FROM documents WHERE owner_id = ? OR owner_id = 'shared' OR owner_id IS NULL ORDER BY uploaded_at DESC",
+            (owner_id,),
+        )
+    else:
+        cursor.execute("SELECT * FROM documents ORDER BY uploaded_at DESC")
 
     rows = cursor.fetchall()
 
@@ -408,13 +526,16 @@ def list_documents() -> list[dict[str, Any]]:
 
 
 
-def delete_document(doc_id: str) -> bool:
+def delete_document(doc_id: str, owner_id: Optional[str] = None) -> bool:
 
     conn = get_db_connection()
 
     cursor = conn.cursor()
 
-    cursor.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+    if owner_id:
+        cursor.execute("DELETE FROM documents WHERE id = ? AND owner_id = ?", (doc_id, owner_id))
+    else:
+        cursor.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
 
     deleted = cursor.rowcount > 0
 
@@ -519,8 +640,10 @@ def save_run(
     document_id: Optional[str] = None,
     session_id: Optional[str] = None,
     documents: list[dict[str, Any]] | None = None,
+    owner_id: Optional[str] = None,
 ) -> dict[str, Any]:
     now = datetime.datetime.now().isoformat()
+    eff_owner = (owner_id or "legacy").strip() or "legacy"
     session_id = session_id or f"session_{uuid.uuid4().hex[:10]}"
     if documents is not None:
         document_id = documents[0]["id"] if documents else None
@@ -532,25 +655,34 @@ def save_run(
         title = title[:57] + "..."
 
     with db_session() as conn, conn:
+        # Prevent cross-visitor session hijacking if a visitor supplies another visitor's session_id
+        if owner_id:
+            existing_sess = conn.execute(
+                "SELECT owner_id FROM chat_sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+            if existing_sess is not None and (existing_sess["owner_id"] or "legacy") != eff_owner:
+                session_id = f"session_{uuid.uuid4().hex[:10]}"
+
         conn.execute("""
-            INSERT INTO chat_sessions (id, title, created_at, updated_at, document_id)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO chat_sessions (id, title, created_at, updated_at, document_id, owner_id)
+            VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 updated_at = excluded.updated_at,
                 document_id = COALESCE(excluded.document_id, chat_sessions.document_id)
-        """, (session_id, title or "Đoạn nghiên cứu", now, now, document_id))
+        """, (session_id, title or "Đoạn nghiên cứu", now, now, document_id, eff_owner))
         conn.execute("""
             INSERT OR REPLACE INTO research_runs (
                 id, question, status, created_at, final_report,
-                verified_claims, rejected_claims, evidence_spans, reasoning_trace, error, document_id, session_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                verified_claims, rejected_claims, evidence_spans, reasoning_trace, error, document_id, session_id, owner_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             run_id, question, status, now, final_report,
             json.dumps(verified_claims or [], ensure_ascii=False),
             json.dumps(rejected_claims or [], ensure_ascii=False),
             json.dumps(evidence_spans or [], ensure_ascii=False),
             json.dumps(reasoning_trace or [], ensure_ascii=False),
-            error, document_id, session_id,
+            error, document_id, session_id, eff_owner,
         ))
         if documents is not None:
             _write_run_documents(conn, run_id, documents)
@@ -642,24 +774,49 @@ def _read_runs(conn: sqlite3.Connection, clause: str, args: tuple = ()) -> list[
     return runs
 
 
-def get_run(run_id: str) -> Optional[dict[str, Any]]:
+def get_run(run_id: str, owner_id: Optional[str] = None) -> Optional[dict[str, Any]]:
     with db_session() as conn:
-        runs = _read_runs(conn, "WHERE r.id = ?", (run_id,))
+        if owner_id:
+            runs = _read_runs(conn, "WHERE r.id = ? AND r.owner_id = ?", (run_id, owner_id))
+        else:
+            runs = _read_runs(conn, "WHERE r.id = ?", (run_id,))
     return runs[0] if runs else None
 
 
-def list_runs() -> list[dict[str, Any]]:
+def list_runs(owner_id: Optional[str] = None) -> list[dict[str, Any]]:
     with db_session() as conn:
+        if owner_id:
+            return _read_runs(conn, "WHERE r.owner_id = ? ORDER BY r.created_at DESC, r.rowid DESC", (owner_id,))
         return _read_runs(conn, "ORDER BY r.created_at DESC, r.rowid DESC")
 
 
-def delete_run(run_id: str) -> bool:
+def count_active_processing_runs(owner_id: Optional[str] = None, max_age_minutes: int = 15) -> int:
+    """Count currently processing runs (ignoring stale crashed runs older than max_age_minutes)."""
+    cutoff = (datetime.datetime.now() - datetime.timedelta(minutes=max_age_minutes)).isoformat()
+    with db_session() as conn:
+        if owner_id:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM research_runs WHERE status = 'processing' AND owner_id = ? AND created_at >= ?",
+                (owner_id, cutoff),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM research_runs WHERE status = 'processing' AND created_at >= ?",
+                (cutoff,),
+            ).fetchone()
+    return int(row["cnt"]) if row else 0
+
+
+def delete_run(run_id: str, owner_id: Optional[str] = None) -> bool:
 
     conn = get_db_connection()
 
     cursor = conn.cursor()
 
-    cursor.execute("DELETE FROM research_runs WHERE id = ?", (run_id,))
+    if owner_id:
+        cursor.execute("DELETE FROM research_runs WHERE id = ? AND owner_id = ?", (run_id, owner_id))
+    else:
+        cursor.execute("DELETE FROM research_runs WHERE id = ?", (run_id,))
 
     deleted = cursor.rowcount > 0
 
@@ -670,10 +827,13 @@ def delete_run(run_id: str) -> bool:
     return deleted
 
 
-def clear_all_runs() -> int:
+def clear_all_runs(owner_id: Optional[str] = None) -> int:
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute("DELETE FROM research_runs")
+    if owner_id:
+        cursor.execute("DELETE FROM research_runs WHERE owner_id = ?", (owner_id,))
+    else:
+        cursor.execute("DELETE FROM research_runs")
     deleted = cursor.rowcount
     conn.commit()
     conn.close()
@@ -706,23 +866,27 @@ def cleanup_old_runs(retention_days: int = 30, keep_minimum: int = 200) -> int:
 
 # ==================== CHAT SESSION OPERATIONS ====================
 
-def create_session(session_id: str, title: str, document_id: Optional[str] = None) -> dict[str, Any]:
+def create_session(session_id: str, title: str, document_id: Optional[str] = None, owner_id: Optional[str] = None) -> dict[str, Any]:
     conn = get_db_connection()
     cursor = conn.cursor()
     now = datetime.datetime.now().isoformat()
+    eff_owner = (owner_id or "legacy").strip() or "legacy"
     cursor.execute("""
-        INSERT OR REPLACE INTO chat_sessions (id, title, created_at, updated_at, document_id)
-        VALUES (?, ?, ?, ?, ?)
-    """, (session_id, title, now, now, document_id))
+        INSERT OR REPLACE INTO chat_sessions (id, title, created_at, updated_at, document_id, owner_id)
+        VALUES (?, ?, ?, ?, ?, ?)
+    """, (session_id, title, now, now, document_id, eff_owner))
     conn.commit()
     conn.close()
-    return get_session(session_id)
+    return get_session(session_id, owner_id=owner_id)
 
 
-def get_session(session_id: str) -> Optional[dict[str, Any]]:
+def get_session(session_id: str, owner_id: Optional[str] = None) -> Optional[dict[str, Any]]:
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute("SELECT * FROM chat_sessions WHERE id = ?", (session_id,))
+    if owner_id:
+        cursor.execute("SELECT * FROM chat_sessions WHERE id = ? AND owner_id = ?", (session_id, owner_id))
+    else:
+        cursor.execute("SELECT * FROM chat_sessions WHERE id = ?", (session_id,))
     row = cursor.fetchone()
     conn.close()
     if not row:
@@ -730,59 +894,89 @@ def get_session(session_id: str) -> Optional[dict[str, Any]]:
     return dict(row)
 
 
-def list_sessions() -> list[dict[str, Any]]:
+def list_sessions(owner_id: Optional[str] = None) -> list[dict[str, Any]]:
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute("""
-        SELECT s.id, s.title, s.created_at, s.updated_at, s.document_id,
-               COUNT(r.id) as message_count
-        FROM chat_sessions s
-        LEFT JOIN research_runs r ON s.id = r.session_id
-        GROUP BY s.id
-        ORDER BY s.updated_at DESC, s.created_at DESC
-    """)
+    if owner_id:
+        cursor.execute("""
+            SELECT s.id, s.title, s.created_at, s.updated_at, s.document_id,
+                   COUNT(r.id) as message_count
+            FROM chat_sessions s
+            LEFT JOIN research_runs r ON s.id = r.session_id AND r.owner_id = s.owner_id
+            WHERE s.owner_id = ?
+            GROUP BY s.id
+            ORDER BY s.updated_at DESC, s.created_at DESC
+        """, (owner_id,))
+    else:
+        cursor.execute("""
+            SELECT s.id, s.title, s.created_at, s.updated_at, s.document_id,
+                   COUNT(r.id) as message_count
+            FROM chat_sessions s
+            LEFT JOIN research_runs r ON s.id = r.session_id
+            GROUP BY s.id
+            ORDER BY s.updated_at DESC, s.created_at DESC
+        """)
     rows = cursor.fetchall()
     conn.close()
     return [dict(r) for r in rows]
 
 
-def rename_session(session_id: str, new_title: str) -> bool:
+def rename_session(session_id: str, new_title: str, owner_id: Optional[str] = None) -> bool:
     conn = get_db_connection()
     cursor = conn.cursor()
     now = datetime.datetime.now().isoformat()
-    cursor.execute("""
-        UPDATE chat_sessions SET title = ?, updated_at = ? WHERE id = ?
-    """, (new_title.strip(), now, session_id))
+    if owner_id:
+        cursor.execute(
+            "UPDATE chat_sessions SET title = ?, updated_at = ? WHERE id = ? AND owner_id = ?",
+            (new_title.strip(), now, session_id, owner_id),
+        )
+    else:
+        cursor.execute(
+            "UPDATE chat_sessions SET title = ?, updated_at = ? WHERE id = ?",
+            (new_title.strip(), now, session_id),
+        )
     updated = cursor.rowcount > 0
     conn.commit()
     conn.close()
     return updated
 
 
-def delete_session(session_id: str) -> bool:
+def delete_session(session_id: str, owner_id: Optional[str] = None) -> bool:
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute("DELETE FROM chat_sessions WHERE id = ?", (session_id,))
-    sess_deleted = cursor.rowcount > 0
-    cursor.execute("DELETE FROM research_runs WHERE session_id = ?", (session_id,))
+    if owner_id:
+        cursor.execute("DELETE FROM chat_sessions WHERE id = ? AND owner_id = ?", (session_id, owner_id))
+        sess_deleted = cursor.rowcount > 0
+        if sess_deleted:
+            cursor.execute("DELETE FROM research_runs WHERE session_id = ? AND owner_id = ?", (session_id, owner_id))
+    else:
+        cursor.execute("DELETE FROM chat_sessions WHERE id = ?", (session_id,))
+        sess_deleted = cursor.rowcount > 0
+        cursor.execute("DELETE FROM research_runs WHERE session_id = ?", (session_id,))
     conn.commit()
     conn.close()
     return sess_deleted
 
 
-def clear_all_sessions() -> int:
+def clear_all_sessions(owner_id: Optional[str] = None) -> int:
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute("DELETE FROM chat_sessions")
-    cursor.execute("DELETE FROM research_runs")
+    if owner_id:
+        cursor.execute("DELETE FROM chat_sessions WHERE owner_id = ?", (owner_id,))
+        cursor.execute("DELETE FROM research_runs WHERE owner_id = ?", (owner_id,))
+    else:
+        cursor.execute("DELETE FROM chat_sessions")
+        cursor.execute("DELETE FROM research_runs")
     count = cursor.rowcount
     conn.commit()
     conn.close()
     return count
 
 
-def get_session_runs(session_id: str) -> list[dict[str, Any]]:
+def get_session_runs(session_id: str, owner_id: Optional[str] = None) -> list[dict[str, Any]]:
     with db_session() as conn:
+        if owner_id:
+            return _read_runs(conn, "WHERE r.session_id = ? AND r.owner_id = ? ORDER BY r.created_at ASC", (session_id, owner_id))
         return _read_runs(conn, "WHERE r.session_id = ? ORDER BY r.created_at ASC", (session_id,))
 
 
@@ -852,6 +1046,28 @@ def log_api_usage(provider: str, model: str, endpoint: str = "generateContent", 
         conn.close()
     except Exception as e:
         logger.warning(f"Failed to log API usage for {provider}/{model}: {e}")
+
+
+def get_daily_api_usage(provider: str = "gemini", limit: int = 1500) -> dict[str, Any]:
+    """Return today's logged request count for `provider` from `api_usage_logs`."""
+    today = datetime.datetime.now().strftime("%Y-%m-%d")
+    used = 0
+    try:
+        with db_session() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM api_usage_logs WHERE provider = ? AND timestamp LIKE ?",
+                (str(provider or "gemini"), f"{today}%"),
+            ).fetchone()
+            used = int(row["cnt"]) if row else 0
+    except Exception as exc:
+        logger.debug("get_daily_api_usage note: %s", exc)
+    return {
+        "provider": provider,
+        "date": today,
+        "used": used,
+        "limit": int(limit),
+        "remaining": max(0, int(limit) - used),
+    }
 
 
 # ===================== RUN CHECKPOINTS & RECOVERY (PR-08) =====================
@@ -1143,6 +1359,248 @@ def list_recoverable_runs() -> list[dict[str, Any]]:
             """
         ).fetchall()
     return [dict(row) for row in rows]
+
+
+# ==================== MLOPS FEEDBACK & DAILY QUOTA OPERATIONS ====================
+
+
+def upsert_user_feedback(
+    run_id: str,
+    rating: str,
+    *,
+    comment: str = "",
+    verification_status: str = "",
+    question: str = "",
+) -> dict[str, Any]:
+    """Insert or update the latest user Like/Dislike feedback record for a research run."""
+    clean_run_id = str(run_id or "").strip()
+    clean_rating = str(rating or "").strip().lower()
+    if clean_rating not in {"like", "dislike", ""}:
+        raise ValueError(f"Unsupported feedback rating: {rating!r}")
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    fb_id = f"fb_{clean_run_id}"
+    with db_session() as conn, conn:
+        if not clean_rating:
+            conn.execute("DELETE FROM user_feedback WHERE run_id = ?", (clean_run_id,))
+            return {
+                "id": fb_id,
+                "run_id": clean_run_id,
+                "rating": "",
+                "comment": "",
+                "verification_status": verification_status,
+                "question": question,
+                "created_at": now,
+                "cleared": True,
+            }
+        conn.execute(
+            """
+            INSERT INTO user_feedback (id, run_id, rating, comment, verification_status, question, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                rating = excluded.rating,
+                comment = excluded.comment,
+                verification_status = excluded.verification_status,
+                question = excluded.question,
+                created_at = excluded.created_at
+            """,
+            (
+                fb_id,
+                clean_run_id,
+                clean_rating,
+                str(comment or "")[:1000],
+                str(verification_status or "")[:80],
+                str(question or "")[:1000],
+                now,
+            ),
+        )
+    notify_persistent_write("user_feedback")
+    return {
+        "id": fb_id,
+        "run_id": clean_run_id,
+        "rating": clean_rating,
+        "comment": str(comment or "")[:1000],
+        "verification_status": str(verification_status or "")[:80],
+        "question": str(question or "")[:1000],
+        "created_at": now,
+        "cleared": False,
+    }
+
+
+def list_user_feedback(limit: int = 500, rating: str | None = None) -> list[dict[str, Any]]:
+    """Return persisted feedback entries newest-first, optionally filtered by rating."""
+    safe_limit = max(1, min(5000, int(limit or 500)))
+    with db_session() as conn:
+        if rating:
+            rows = conn.execute(
+                """
+                SELECT id, run_id, rating, comment, verification_status, question, created_at
+                FROM user_feedback
+                WHERE rating = ?
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (str(rating).strip().lower(), safe_limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT id, run_id, rating, comment, verification_status, question, created_at
+                FROM user_feedback
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (safe_limit,),
+            ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def get_daily_quota_count(client_key: str, day_utc: str, category: str = "query") -> int:
+    """Return the persisted daily usage count for `(client_key, day_utc, category)`."""
+    with db_session() as conn:
+        row = conn.execute(
+            """
+            SELECT count FROM daily_quota_usage
+            WHERE client_key = ? AND day_utc = ? AND category = ?
+            """,
+            (client_key, day_utc, category),
+        ).fetchone()
+    return int(row["count"]) if row else 0
+
+
+def increment_daily_quota(client_key: str, day_utc: str, category: str = "query", amount: int = 1) -> int:
+    """Atomically increment and return the daily usage counter for `(client_key, day_utc, category)`."""
+    inc = max(1, int(amount or 1))
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    with db_session() as conn, conn:
+        conn.execute(
+            """
+            INSERT INTO daily_quota_usage (client_key, day_utc, category, count, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(client_key, day_utc, category) DO UPDATE SET
+                count = count + excluded.count,
+                updated_at = excluded.updated_at
+            """,
+            (client_key, day_utc, category, inc, now),
+        )
+        row = conn.execute(
+            """
+            SELECT count FROM daily_quota_usage
+            WHERE client_key = ? AND day_utc = ? AND category = ?
+            """,
+            (client_key, day_utc, category),
+        ).fetchone()
+    return int(row["count"]) if row else inc
+
+
+def get_mlops_db_metrics() -> dict[str, Any]:
+    """Aggregate live operational MLOps metrics from workspace.db."""
+    verification_counts: dict[str, int] = {
+        "SUPPORTED": 0,
+        "PARTIAL_EVIDENCE": 0,
+        "CONTRADICTED": 0,
+        "INSUFFICIENT_EVIDENCE": 0,
+        "UNVERIFIED": 0,
+    }
+    nli_scores: list[float] = []
+    total_runs = 0
+    completed_runs = 0
+    failed_runs = 0
+
+    with db_session() as conn:
+        run_rows = conn.execute(
+            "SELECT id, status, verified_claims, rejected_claims, reasoning_trace FROM research_runs"
+        ).fetchall()
+        for row in run_rows:
+            total_runs += 1
+            st = str(row["status"] or "").lower()
+            if st == "completed":
+                completed_runs += 1
+            elif st in {"failed", "timed_out"}:
+                failed_runs += 1
+
+            # Extract verification_status from trace or claim lists
+            v_status = ""
+            try:
+                trace = json.loads(row["reasoning_trace"] or "[]")
+            except Exception:
+                trace = []
+            if isinstance(trace, list):
+                for ev in reversed(trace):
+                    if not isinstance(ev, dict):
+                        continue
+                    details = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+                    cand = ev.get("verification_status") or details.get("verification_status")
+                    if cand:
+                        v_status = str(cand).strip().upper()
+                        break
+
+            try:
+                v_claims = json.loads(row["verified_claims"] or "[]")
+            except Exception:
+                v_claims = []
+            try:
+                r_claims = json.loads(row["rejected_claims"] or "[]")
+            except Exception:
+                r_claims = []
+
+            if not v_status and st == "completed":
+                if v_claims and not r_claims:
+                    v_status = "SUPPORTED"
+                elif v_claims and r_claims:
+                    v_status = "PARTIAL_EVIDENCE"
+                elif r_claims:
+                    v_status = "CONTRADICTED"
+                else:
+                    v_status = "UNVERIFIED"
+
+            if v_status in verification_counts:
+                verification_counts[v_status] += 1
+            elif v_status:
+                verification_counts[v_status] = verification_counts.get(v_status, 0) + 1
+
+            for item in list(v_claims or []) + list(r_claims or []):
+                if isinstance(item, dict):
+                    for conf_key in ("nli_confidence", "confidence", "support_score"):
+                        val = item.get(conf_key)
+                        if isinstance(val, (int, float)) and 0.0 <= float(val) <= 1.0:
+                            nli_scores.append(float(val))
+                            break
+
+        fb_rows = conn.execute(
+            "SELECT rating, COUNT(*) AS cnt FROM user_feedback GROUP BY rating"
+        ).fetchall()
+        fb_counts = {"like": 0, "dislike": 0}
+        for row in fb_rows:
+            rk = str(row["rating"] or "").lower()
+            if rk in fb_counts:
+                fb_counts[rk] = int(row["cnt"])
+
+        doc_count_row = conn.execute("SELECT COUNT(*) AS cnt FROM documents").fetchone()
+        doc_count = int(doc_count_row["cnt"]) if doc_count_row else 0
+
+    denom = sum(verification_counts.values()) or 1
+    return {
+        "total_runs": total_runs,
+        "completed_runs": completed_runs,
+        "failed_runs": failed_runs,
+        "documents_count": doc_count,
+        "verification_counts": verification_counts,
+        "verification_rates": {
+            k: round(v / denom, 4) for k, v in verification_counts.items()
+        },
+        "avg_nli_confidence": round(sum(nli_scores) / len(nli_scores), 4) if nli_scores else None,
+        "nli_samples": len(nli_scores),
+        "feedback": {
+            "like": fb_counts["like"],
+            "dislike": fb_counts["dislike"],
+            "total": fb_counts["like"] + fb_counts["dislike"],
+            "like_rate": (
+                round(fb_counts["like"] / (fb_counts["like"] + fb_counts["dislike"]), 4)
+                if (fb_counts["like"] + fb_counts["dislike"]) > 0
+                else None
+            ),
+        },
+    }
 
 
 # Initialize on import
