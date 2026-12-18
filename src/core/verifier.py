@@ -2830,7 +2830,16 @@ def _batch_qwen_cross_lingual_nli(candidates: list[dict[str, Any]], client: Any)
         "max_tokens": 768,
     }
     try:
-        resp = client._post_worker(base_url, "generate", payload, min(timeout, 45.0), "none")
+        from core.config import is_modal_serverless_url
+
+        client_cfg = getattr(client, "settings", None)
+        modal_cold_cap = float(getattr(client_cfg, "MODAL_COLD_START_TIMEOUT_S", 120) or 120)
+        eff_timeout = (
+            min(max(float(timeout), modal_cold_cap), 120.0)
+            if is_modal_serverless_url(base_url)
+            else min(float(timeout), 45.0)
+        )
+        resp = client._post_worker(base_url, "generate", payload, eff_timeout, "none")
         if resp.status_code != 200:
             return {}
         body = resp.json()

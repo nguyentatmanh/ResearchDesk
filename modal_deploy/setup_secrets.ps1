@@ -65,9 +65,14 @@ if (-not $scoutLimit.Trim()) { $scoutLimit = "5" }
 $reranker4Bit = Read-Host "10. Chay Qwen3-Reranker-4B o BF16 goc (nhanh x2, 100% do chinh xac vi Qwen3-32B da tach container rieng)? [Y/n] (Mac dinh: Y)"
 $rerankerFlag = if ($reranker4Bit.Trim().ToLower() -in @("n", "no")) { "true" } else { "false" }
 
+$defaultGeminiModel = Read-Host "11. Model Gemini chinh cho Summarizer/Writer/Vision (Enter = gemini-2.5-flash)"
+if (-not $defaultGeminiModel.Trim()) { $defaultGeminiModel = "gemini-2.5-flash" }
+
 $pairs = @(
     "GEMINI_API_KEY=$primaryGemini",
     "GEMINI_API_KEYS=$allGeminiKeys",
+    "DEFAULT_LLM_MODEL=$($defaultGeminiModel.Trim())",
+    "FALLBACK_LLM_MODEL=gemini-2.5-flash-lite",
     "REMOTE_INFERENCE_URL=$remoteUrl",
     "REMOTE_INFERENCE_TOKEN=$($remoteTok.Trim())",
     "APP_PUBLIC_DEMO_MODE=$publicDemoMode",
@@ -78,7 +83,11 @@ $pairs = @(
     "FREE_MAX_UPLOAD_MB=$($maxUploadMb.Trim())",
     "FREE_DAILY_SCOUT_LIMIT=$($scoutLimit.Trim())",
     "MODAL_RERANKER_4BIT=$rerankerFlag",
+    "MODAL_SCALEDOWN_SECONDS=180",
     "EXECUTION_MODE=hybrid",
+    "HYBRID_PROVIDER_PROFILE=gemini_first",
+    "PLANNER_LLM_HIGH_COMPLEXITY_ONLY=true",
+    "MODAL_REMOTE_LAYOUT_ENABLED=false",
     "EMBEDDING_MODEL=Qwen/Qwen3-Embedding-8B"
 )
 

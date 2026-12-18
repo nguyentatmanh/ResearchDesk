@@ -674,6 +674,8 @@ class UnifiedLLMClient:
             config.DEFAULT_LLM_MODEL,
             config.FALLBACK_LLM_MODEL,
             "gemini-3-flash-preview",
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
             "gemini-3.5-flash-lite",
             "gemini-3.5-flash",
         ]

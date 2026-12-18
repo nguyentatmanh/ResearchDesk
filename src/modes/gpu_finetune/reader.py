@@ -28,6 +28,7 @@ from agents.agent2_reader.tools.reader_pipeline import (
     resolve_canonical_doc_id,
 )
 from core.base_agent import BaseAgent
+from core.config import is_modal_serverless_url
 from core.pdf_ingest import is_parser_error_text
 from core.state import AgentState, SourceUnit
 from core.tools import extract_table_or_equations_tool, load_or_parse_selected_pdf
@@ -108,7 +109,12 @@ class GPUFinetuneReaderAgent(BaseAgent):
             )
             doc_extracted_count = 0
 
-            if self.settings.REMOTE_INFERENCE_URL:
+            remote_url = (self.settings.REMOTE_INFERENCE_URL or "").strip()
+            skip_modal_layout_stub = (
+                is_modal_serverless_url(remote_url)
+                and not bool(getattr(self.settings, "MODAL_REMOTE_LAYOUT_ENABLED", False))
+            )
+            if remote_url and not skip_modal_layout_stub:
                 try:
                     import fitz
 

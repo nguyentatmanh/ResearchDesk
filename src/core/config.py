@@ -245,6 +245,14 @@ class Settings(_AgentModeSettings):
     HYBRID_PROVIDER_POLICY: str = field(
         default_factory=lambda: os.getenv("HYBRID_PROVIDER_POLICY", "").strip()
     )
+    # Quota & latency optimization: when true, invoke LLM Planner only for HIGH-complexity or multi-PDF queries
+    PLANNER_LLM_HIGH_COMPLEXITY_ONLY: bool = field(
+        default_factory=lambda: os.getenv("PLANNER_LLM_HIGH_COMPLEXITY_ONLY", "false").strip().lower() in ("1", "true", "yes")
+    )
+    # Skip no-op PNG base64 upload to Modal /api/reader/layout stub unless a real GPU layout model is mounted
+    MODAL_REMOTE_LAYOUT_ENABLED: bool = field(
+        default_factory=lambda: os.getenv("MODAL_REMOTE_LAYOUT_ENABLED", "false").strip().lower() in ("1", "true", "yes")
+    )
 
     # Embedding & Retrieval Models
     EMBEDDING_MODEL: str = field(

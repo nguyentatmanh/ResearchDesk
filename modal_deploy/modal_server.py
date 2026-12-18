@@ -58,7 +58,7 @@ NLI_FALLBACK_MODEL = os.getenv(
 
 QWEN_GEN_MODEL = os.getenv("MODAL_QWEN_GEN_MODEL", "unsloth/Qwen3-32B-bnb-4bit")
 QWEN_MAX_INPUT_TOKENS = int(os.getenv("MODAL_QWEN_MAX_INPUT_TOKENS", "4096"))
-SCALEDOWN_SECONDS = int(os.getenv("MODAL_SCALEDOWN_SECONDS", "120"))
+SCALEDOWN_SECONDS = int(os.getenv("MODAL_SCALEDOWN_SECONDS", "180"))
 
 QWEN_RETRIEVAL_INSTRUCT = (
     "Given a scientific research query, retrieve relevant passages that answer the query"
@@ -652,7 +652,7 @@ class SpecialistGateway:
                     "factcheck": True,
                     "embedding": True,
                     "reranker": True,
-                    "layout_reader": True,
+                    "layout_reader": False,
                 },
                 "gpus": gpu_info,
             }

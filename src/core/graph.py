@@ -231,11 +231,22 @@ def orchestrator_router_node(
             or run_settings.EXECUTION_MODE
             or "cpu_min"
         )
+        has_gemini_key = bool(
+            (getattr(run_settings, "GEMINI_API_KEY", "") or "").strip()
+            or (getattr(run_settings, "GEMINI_API_KEYS", "") or "").strip()
+        )
+        pdf_paths_in_state = [p for p in (state.get("pdf_paths") or []) if p]
+        high_only = bool(getattr(run_settings, "PLANNER_LLM_HIGH_COMPLEXITY_ONLY", False))
+        planner_needs_llm = (
+            base_plan.complexity == "HIGH"
+            or len(set(pdf_paths_in_state)) >= 2
+            or (not high_only and base_plan.complexity == "MEDIUM")
+        )
         should_refine_gemini = (
             retry_count == 0
-            and base_plan.complexity in {"MEDIUM", "HIGH"}
+            and planner_needs_llm
             and is_gemini_permitted(active_mode, role="planner")
-            and bool(getattr(run_settings, "GEMINI_API_KEY", ""))
+            and has_gemini_key
         )
         if should_refine_gemini:
             from core.supervisor import SUPERVISOR_PLANNER_SYSTEM_PROMPT

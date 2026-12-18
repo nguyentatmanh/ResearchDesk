@@ -791,7 +791,7 @@ def test_gemini_429_exponential_cooldown_and_fail_fast(monkeypatch):
     with pytest.raises(RuntimeError):
         client._call_gemini("hi")
     first_call_count = len(calls)
-    assert first_call_count == 3  # tried each candidate once
+    assert first_call_count == 5 and len(set(calls)) == 5  # tried each candidate once
     assert client._quota_429_strikes["gemini-3.5-flash"] == 1
     assert client._quota_cooldown_until["gemini-3.5-flash"] > time.monotonic() + 45.0
 

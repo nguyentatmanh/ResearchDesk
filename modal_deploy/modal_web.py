@@ -56,6 +56,11 @@ web_image = (
             "TRUST_PROXY_HEADERS": "true",
             "MODAL_SERVERLESS_MODE": "true",
             "EXECUTION_MODE": "hybrid",
+            "HYBRID_PROVIDER_PROFILE": "gemini_first",
+            "PLANNER_LLM_HIGH_COMPLEXITY_ONLY": "true",
+            "MODAL_REMOTE_LAYOUT_ENABLED": "false",
+            "DEFAULT_LLM_MODEL": "gemini-2.5-flash",
+            "FALLBACK_LLM_MODEL": "gemini-2.5-flash-lite",
             "EMBEDDING_MODEL": "Qwen/Qwen3-Embedding-8B",
         }
     )

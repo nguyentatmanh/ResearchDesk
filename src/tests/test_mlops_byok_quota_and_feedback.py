@@ -414,3 +414,145 @@ def test_model_registry_schema_and_mlops_promotion_gate(tmp_path: Path):
     bad_drop = {**good_cand, "primary_score": 0.880}
     res_drop = check_promotion_gate(bad_drop, baseline)
     assert res_drop["approved"] is False and any("primary_score" in r for r in res_drop["reasons"])
+
+
+def test_wave72_modal_hybrid_accuracy_32b_quota_and_latency_optimizations(monkeypatch, tmp_path: Path):
+    """Verify gemini_first + 32B cross-family cold-start timeout + planner quota savings + Modal layout stub skip + Vision table recovery."""
+    # 1. Modal Web & setup_secrets.ps1 ship optimal defaults
+    modal_web_src = (REPO_ROOT / "modal_deploy" / "modal_web.py").read_text(encoding="utf-8")
+    assert '"HYBRID_PROVIDER_PROFILE": "gemini_first"' in modal_web_src
+    assert '"PLANNER_LLM_HIGH_COMPLEXITY_ONLY": "true"' in modal_web_src
+    assert '"MODAL_REMOTE_LAYOUT_ENABLED": "false"' in modal_web_src
+    assert '"DEFAULT_LLM_MODEL": "gemini-2.5-flash"' in modal_web_src
+
+    secrets_src = (REPO_ROOT / "modal_deploy" / "setup_secrets.ps1").read_text(encoding="utf-8")
+    assert "HYBRID_PROVIDER_PROFILE=gemini_first" in secrets_src
+    assert "PLANNER_LLM_HIGH_COMPLEXITY_ONLY=true" in secrets_src
+    assert "MODAL_SCALEDOWN_SECONDS=180" in secrets_src
+
+    # 2. _batch_qwen_cross_lingual_nli honors Modal cold-start timeout (>45s) so Qwen3-32B never times out silently
+    from core import verifier
+
+    recorded_timeouts: list[float] = []
+
+    class _FakeClient:
+        def __init__(self, url: str):
+            self.settings = type("Cfg", (), {
+                "REMOTE_INFERENCE_URL": url,
+                "REMOTE_TIMEOUT_SECONDS": 30,
+                "MODAL_COLD_START_TIMEOUT_S": 120,
+            })()
+
+        def _post_worker(self, base_url, endpoint, payload, timeout, adapter):
+            recorded_timeouts.append(float(timeout))
+            return httpx.Response(200, json={
+                "text": json.dumps({
+                    "evaluations": [
+                        {"claim_id": "c1", "verdict": "SUPPORT", "confidence": 0.96, "reason": "Verified by Qwen3-32B"}
+                    ]
+                })
+            })
+
+    cand = [{"claim_id": "c1", "claim": "Transformer đạt 28.4 BLEU.", "evidence": "Transformer Big achieves 28.4 BLEU."}]
+    out_modal = verifier._batch_qwen_cross_lingual_nli(cand, _FakeClient("https://user--research-assist.us-east.modal.run"))
+    assert out_modal["c1"]["status"] == "SUPPORT"
+    assert recorded_timeouts[-1] == pytest.approx(120.0)
+
+    out_local = verifier._batch_qwen_cross_lingual_nli(cand, _FakeClient("https://kaggle.example.com"))
+    assert out_local["c1"]["status"] == "SUPPORT"
+    assert recorded_timeouts[-1] == pytest.approx(30.0)
+
+    # 3. GPUFinetuneReaderAgent skips useless PNG upload to Modal /api/reader/layout stub when MODAL_REMOTE_LAYOUT_ENABLED=False
+    import fitz
+    from modes.gpu_finetune.reader import GPUFinetuneReaderAgent
+    from utils.llm_client import llm_client as global_llm_client
+
+    pdf_file = tmp_path / "sample.pdf"
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "Transformer achieves 28.4 BLEU on WMT 2014 EN-DE.")
+    doc.save(str(pdf_file))
+    doc.close()
+
+    monkeypatch.setattr(settings, "REMOTE_INFERENCE_URL", "https://user--research-assist.us-east.modal.run")
+    monkeypatch.setattr(settings, "MODAL_REMOTE_LAYOUT_ENABLED", False)
+    layout_calls: list[str] = []
+    monkeypatch.setattr(
+        global_llm_client.http_client,
+        "post",
+        lambda url, *a, **kw: (layout_calls.append(str(url)), (_ for _ in ()).throw(AssertionError("Must skip Modal layout stub!")))[1],
+    )
+    reader = GPUFinetuneReaderAgent()
+    res = reader.run({
+        "query": "What BLEU score did Transformer achieve?",
+        "pdf_path": str(pdf_file),
+        "pdf_paths": [str(pdf_file)],
+        "retrieved_docs": [{"text": "Transformer achieves 28.4 BLEU on WMT 2014 EN-DE.", "page_no": 1, "doc_id": "doc_1", "source_path": str(pdf_file)}],
+    })
+    assert layout_calls == []
+    assert len(res["source_units"]) >= 1
+
+    # 4. Vision candidate list includes gemini-2.5-flash and skips cached 404 models
+    from core import figure_reader
+
+    figure_reader._VISION_404_UNTIL.clear()
+    cands = figure_reader._gemini_vision_candidates(settings)
+    assert "gemini-2.5-flash" in cands
+    figure_reader._mark_vision_model_404("gemini-3.5-flash")
+    cands_after = figure_reader._gemini_vision_candidates(settings)
+    assert "gemini-3.5-flash" not in cands_after
+    figure_reader._VISION_404_UNTIL.clear()
+
+    # 5. HybridReaderAgent selectively calls read_table_vision ONLY when unresolved_table_references is non-empty
+    from modes.hybrid.reader import HybridReaderAgent
+
+    hr = HybridReaderAgent()
+    vision_calls = {"n": 0}
+
+    def fake_table_vision(png, q, mode="hybrid"):
+        vision_calls["n"] += 1
+        return [{"caption": "Table 1: WMT14 BLEU", "markdown": "| Model | BLEU |\n|---|---|\n| Transformer Big | 28.4 |"}]
+
+    monkeypatch.setattr("core.figure_reader.read_table_vision", fake_table_vision)
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "AIzaSyTestKey1234567890abcdef")
+    monkeypatch.setattr(settings, "EXECUTION_MODE", "hybrid")
+
+    # 5a. Clean result (no unresolved tables) -> 0 Vision calls
+    clean_res = {"source_units": [{"text": "Normal text", "page_no": 1, "doc_id": "d1", "source_path": str(pdf_file)}], "document_schema": {"unresolved_table_references": []}}
+    hr._recover_unresolved_tables_with_vision({"query": "Table 1 BLEU", "pdf_path": str(pdf_file)}, clean_res, {"gemini": {"online": True}})
+    assert vision_calls["n"] == 0
+
+    # 5b. Unresolved table -> calls read_table_vision once and appends table SourceUnit
+    unres_res = {
+        "source_units": [{"text": "See Table 1 for WMT14 BLEU results.", "page_no": 1, "doc_id": "d1", "source_path": str(pdf_file)}],
+        "document_schema": {"unresolved_table_references": ["Table 1"]},
+    }
+    recovered = hr._recover_unresolved_tables_with_vision(
+        {"query": "Compare Table 1 BLEU scores", "pdf_path": str(pdf_file), "pdf_paths": [str(pdf_file)]},
+        unres_res,
+        {"gemini": {"online": True}},
+    )
+    assert vision_calls["n"] == 1
+    assert any(u.get("extraction_method") == "table_vision_gemini" for u in recovered["source_units"])
+
+    # 6. PLANNER_LLM_HIGH_COMPLEXITY_ONLY skips Gemini Planner for single-doc MEDIUM query, keeps it for HIGH / multi-PDF
+    from core import graph as graph_mod
+
+    planner_llm_calls = {"n": 0}
+    monkeypatch.setattr(settings, "PLANNER_LLM_HIGH_COMPLEXITY_ONLY", True)
+    monkeypatch.setattr(settings, "EXECUTION_MODE", "hybrid")
+    monkeypatch.setattr(global_llm_client, "generate_json", lambda *a, **kw: (planner_llm_calls.__setitem__("n", planner_llm_calls["n"] + 1), {"sub_queries": ["q1", "q2"], "complexity": "HIGH", "alpha": 0.6, "top_k": 8, "intent": "compare"})[1])
+
+    # Single-PDF MEDIUM query -> 0 Gemini planner calls!
+    graph_mod.orchestrator_router_node(
+        {"query": "Giải thích chi tiết cơ chế attention và phương pháp huấn luyện trong bài báo này", "pdf_paths": [str(pdf_file)]},
+        execution_mode="hybrid",
+    )
+    assert planner_llm_calls["n"] == 0
+
+    # Multi-PDF comparative query -> calls Gemini Planner for max accuracy!
+    graph_mod.orchestrator_router_node(
+        {"query": "So sánh Transformer và ConvS2S trên hai tài liệu", "pdf_paths": [str(pdf_file), str(tmp_path / "other.pdf")]},
+        execution_mode="hybrid",
+    )
+    assert planner_llm_calls["n"] == 1

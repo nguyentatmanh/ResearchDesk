@@ -129,7 +129,10 @@ class HybridRetrievalAgent(BaseAgent):
         is_gpu_online = caps.get("gpu_finetune", {}).get("online")
 
         # Execute planner backends strictly in ProviderRouter policy order ONLY when Supervisor/DAG hasn't pre-planned sub_queries
-        if retry_count == 0 and not caller_supplied_subqueries:
+        high_only_planner = bool(getattr(self.settings, "PLANNER_LLM_HIGH_COMPLEXITY_ONLY", False))
+        unique_pdf_count = len({p for p in pdf_paths if p})
+        allow_standalone_llm_plan = (not high_only_planner) or plan.complexity == "HIGH" or unique_pdf_count >= 2
+        if retry_count == 0 and not caller_supplied_subqueries and allow_standalone_llm_plan:
             for backend in planner_chain:
                 raise_if_task_cancelled("hybrid_planner")
                 if backend == "gemini" and caps.get("gemini", {}).get("online"):
