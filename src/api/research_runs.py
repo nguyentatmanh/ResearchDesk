@@ -161,7 +161,8 @@ def _document_snapshot(path: Path, document: dict[str, Any] | None = None) -> di
 
 def _resolve_paths(paths: list[str], owner_id: str | None = None) -> list[dict[str, Any]]:
     catalog = {}
-    for document in db.list_documents(owner_id=owner_id):
+    docs = db.list_documents(owner_id=owner_id) if owner_id is not None else db.list_documents()
+    for document in docs:
         path = _source_path(document.get("path"))
         if path is not None:
             catalog.setdefault(path, document)
@@ -175,7 +176,7 @@ def _resolve_selection(ids: tuple[str, ...], path: str | None, owner_id: str | N
     selected = []
     seen = set()
     for document_id in dict.fromkeys(ids):
-        document = db.get_document(document_id, owner_id=owner_id)
+        document = db.get_document(document_id, owner_id=owner_id) if owner_id is not None else db.get_document(document_id)
         source = _source_path(document.get("path")) if document else None
         if len(ids) == 1 and path and _source_path(path) != source:
             return []

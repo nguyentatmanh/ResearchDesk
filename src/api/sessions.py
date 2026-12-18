@@ -47,19 +47,19 @@ def format_handoff_trace_message(trace: dict[str, Any]) -> str:
 
 
 @router.get("/api/sessions")
-def list_chat_sessions(request: Request):
+def list_chat_sessions(request: Request = None):
     owner_id = auth.resolve_owner_scope(request)
-    return {"sessions": db.list_sessions(owner_id=owner_id)}
+    return {"sessions": auth.call_scoped(db.list_sessions, owner_id=owner_id)}
 
 
 @router.get("/api/sessions/{session_id}")
-def get_chat_session(request: Request, session_id: str):
+def get_chat_session(session_id: str, request: Request = None):
     owner_id = auth.resolve_owner_scope(request)
-    sess = db.get_session(session_id, owner_id=owner_id)
+    sess = auth.call_scoped(db.get_session, session_id, owner_id=owner_id)
     if not sess:
         raise HTTPException(status_code=404, detail="Session not found.")
-    runs = db.get_session_runs(session_id, owner_id=owner_id)
-    documents = db.list_documents(owner_id=owner_id) if runs else []
+    runs = auth.call_scoped(db.get_session_runs, session_id, owner_id=owner_id)
+    documents = auth.call_scoped(db.list_documents, owner_id=owner_id) if runs else []
     docs_by_id = {d["id"]: d for d in documents if isinstance(d, dict) and d.get("id")}
     file_versions = {}
     for run in runs:
@@ -87,26 +87,26 @@ def get_chat_session(request: Request, session_id: str):
 
 @router.post("/api/sessions/{session_id}/rename")
 @router.patch("/api/sessions/{session_id}")
-def rename_chat_session(request: Request, session_id: str, req: RenameSessionRequest):
+def rename_chat_session(session_id: str, req: RenameSessionRequest, request: Request = None):
     owner_id = auth.resolve_owner_scope(request)
     new_title = req.title.strip()
     if not new_title:
         raise HTTPException(status_code=400, detail="Title cannot be empty.")
-    ok = db.rename_session(session_id, new_title, owner_id=owner_id)
+    ok = auth.call_scoped(db.rename_session, session_id, new_title, owner_id=owner_id)
     if not ok:
         raise HTTPException(status_code=404, detail="Session not found.")
     return {"status": "success", "session_id": session_id, "title": new_title}
 
 
 @router.delete("/api/sessions/{session_id}")
-def delete_chat_session(request: Request, session_id: str):
+def delete_chat_session(session_id: str, request: Request = None):
     owner_id = auth.resolve_owner_scope(request)
-    ok = db.delete_session(session_id, owner_id=owner_id)
+    ok = auth.call_scoped(db.delete_session, session_id, owner_id=owner_id)
     return {"status": "success", "deleted": ok}
 
 
 @router.delete("/api/sessions")
-def clear_all_chat_sessions(request: Request):
+def clear_all_chat_sessions(request: Request = None):
     owner_id = auth.resolve_owner_scope(request)
-    deleted = db.clear_all_sessions(owner_id=owner_id)
+    deleted = auth.call_scoped(db.clear_all_sessions, owner_id=owner_id)
     return {"status": "success", "deleted_count": deleted}

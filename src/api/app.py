@@ -1456,9 +1456,9 @@ def _format_doc(doc: dict[str, Any]) -> dict[str, Any]:
 
 @app.get("/api/documents")
 
-def list_documents(request: Request):
+def list_documents(request: Request = None):
     owner_id = auth.resolve_owner_scope(request)
-    return {"documents": [_format_doc(d) for d in db.list_documents(owner_id=owner_id)]}
+    return {"documents": [_format_doc(d) for d in auth.call_scoped(db.list_documents, owner_id=owner_id)]}
 
 
 
@@ -1476,9 +1476,9 @@ def _check_document_version(path: str, expected: str | None, *, return_content=F
 
 
 @app.get("/api/documents/{doc_id}/file")
-def get_document_file(request: Request, doc_id: str, sha256: str | None = None):
+def get_document_file(doc_id: str, sha256: str | None = None, request: Request = None):
     owner_id = auth.resolve_owner_scope(request)
-    doc = db.get_document(doc_id, owner_id=owner_id)
+    doc = auth.call_scoped(db.get_document, doc_id, owner_id=owner_id)
     file_path = ""
     name = ""
     doc_type = ""
@@ -1519,11 +1519,11 @@ def get_document_file(request: Request, doc_id: str, sha256: str | None = None):
 
 
 @app.get("/api/documents/{doc_id}/figures/{figure_id}")
-def get_document_figure(request: Request, doc_id: str, figure_id: str, sha256: str | None = None):
+def get_document_figure(doc_id: str, figure_id: str, sha256: str | None = None, request: Request = None):
     from core.pdf_figures import render_pdf_figure
 
     owner_id = auth.resolve_owner_scope(request)
-    doc = db.get_document(doc_id, owner_id=owner_id)
+    doc = auth.call_scoped(db.get_document, doc_id, owner_id=owner_id)
     path = (doc or {}).get("path") or ""
     if not doc or doc["id"] != doc_id or not path.lower().endswith(".pdf") or not os.path.isfile(path):
         raise HTTPException(status_code=404, detail="Source PDF not found")
@@ -1537,12 +1537,12 @@ def get_document_figure(request: Request, doc_id: str, figure_id: str, sha256: s
 
 
 @app.get("/api/documents/{doc_id}/crop")
-def get_document_region_crop(request: Request, doc_id: str, page: int = 1, bbox: str = "", sha256: str | None = None):
+def get_document_region_crop(doc_id: str, page: int = 1, bbox: str = "", sha256: str | None = None, request: Request = None):
     """Renders an arbitrary unrotated `[x0,y0,x1,y1]` PDF region (equations, table cells, spans) as PNG."""
     from core.pdf_ingest import render_pdf_region_crop
 
     owner_id = auth.resolve_owner_scope(request)
-    doc = db.get_document(doc_id, owner_id=owner_id)
+    doc = auth.call_scoped(db.get_document, doc_id, owner_id=owner_id)
     path = (doc or {}).get("path") or ""
     if not doc or doc["id"] != doc_id or not path.lower().endswith(".pdf") or not os.path.isfile(path):
         raise HTTPException(status_code=404, detail="Source PDF not found")
@@ -1572,7 +1572,7 @@ def get_interactive_showcase_demo():
 
 
 @app.post("/api/documents/demo")
-async def seed_demo_documents(request: Request):
+async def seed_demo_documents(request: Request = None):
     """Seeds the real 3-page academic benchmark showcase PDF into the workspace catalog ($0 GPU)."""
     import shutil
     from core.demo_showcase import DEMO_DOC_ID, DEMO_PDF_FILENAME, ensure_showcase_pdf
@@ -1611,7 +1611,7 @@ async def seed_demo_documents(request: Request):
     await asyncio.to_thread(db.notify_persistent_write, "document_upload")
 
     return {
-        "documents": [_format_doc(d) for d in db.list_documents(owner_id=owner_id)],
+        "documents": [_format_doc(d) for d in auth.call_scoped(db.list_documents, owner_id=owner_id)],
         "document": _format_doc(doc_info),
         "status": "seeded",
     }
@@ -1872,9 +1872,9 @@ def get_upload_status(upload_id: str):
 
 @app.get("/api/runs")
 
-def list_runs(request: Request):
+def list_runs(request: Request = None):
     owner_id = auth.resolve_owner_scope(request)
-    return {"runs": [{**run, "run_manifest": get_run_manifest(run)} for run in db.list_runs(owner_id=owner_id)]}
+    return {"runs": [{**run, "run_manifest": get_run_manifest(run)} for run in auth.call_scoped(db.list_runs, owner_id=owner_id)]}
 
 
 
@@ -1882,9 +1882,9 @@ def list_runs(request: Request):
 
 @app.get("/api/runs/{run_id}")
 
-def get_run_status(request: Request, run_id: str):
+def get_run_status(run_id: str, request: Request = None):
     owner_id = auth.resolve_owner_scope(request)
-    run_record = db.get_run(run_id, owner_id=owner_id)
+    run_record = auth.call_scoped(db.get_run, run_id, owner_id=owner_id)
 
     if not run_record:
 
@@ -1899,7 +1899,7 @@ def get_run_status(request: Request, run_id: str):
     from core.worker_observations import PROVIDER_INFERENCE_ACTION
 
     raw_traces = run_record.get("reasoning_trace") or []
-    docs_for_run = db.list_documents(owner_id=owner_id) if (raw_traces or run_record.get("status") in ("completed", "failed")) else []
+    docs_for_run = auth.call_scoped(db.list_documents, owner_id=owner_id) if (raw_traces or run_record.get("status") in ("completed", "failed")) else []
     run_file_versions = {}
     traces = hydrate_trace_pdf_targets(raw_traces, docs_for_run, file_versions=run_file_versions) if raw_traces else []
     review_round = 0
@@ -2166,9 +2166,9 @@ def get_run_status(request: Request, run_id: str):
 
 @app.post("/api/runs/{run_id}/cancel")
 
-async def cancel_run(request: Request, run_id: str):
+async def cancel_run(run_id: str, request: Request = None):
     owner_id = auth.resolve_owner_scope(request)
-    if owner_id and not db.get_run(run_id, owner_id=owner_id):
+    if owner_id and not auth.call_scoped(db.get_run, run_id, owner_id=owner_id):
         raise HTTPException(status_code=404, detail="Run not found.")
     status = await research_runs.cancel(run_id)
     if status is None:
@@ -2178,9 +2178,9 @@ async def cancel_run(request: Request, run_id: str):
 
 @app.delete("/api/runs/{run_id}")
 
-def delete_run_endpoint(request: Request, run_id: str):
+def delete_run_endpoint(run_id: str, request: Request = None):
     owner_id = auth.resolve_owner_scope(request)
-    success = db.delete_run(run_id, owner_id=owner_id)
+    success = auth.call_scoped(db.delete_run, run_id, owner_id=owner_id)
 
     if not success:
 
@@ -2193,14 +2193,14 @@ def delete_run_endpoint(request: Request, run_id: str):
 
 @app.get("/api/runs/{run_id}/motion-events")
 def list_run_motion_events_endpoint(
-    request: Request,
     run_id: str,
     after_sequence: int = Query(default=0, ge=0),
     limit: int = Query(default=200, ge=1, le=500),
+    request: Request = None,
 ):
     """PR 6: Paginated persisted motion event history for reload replay & disconnect recovery."""
     owner_id = auth.resolve_owner_scope(request)
-    run_record = db.get_run(run_id, owner_id=owner_id)
+    run_record = auth.call_scoped(db.get_run, run_id, owner_id=owner_id)
     if not run_record:
         raise HTTPException(status_code=404, detail="Run not found.")
     research_runs.flush_motion_events(run_id)
@@ -2221,9 +2221,9 @@ def list_run_motion_events_endpoint(
 
 
 @app.delete("/api/runs")
-def clear_all_runs_endpoint(request: Request):
+def clear_all_runs_endpoint(request: Request = None):
     owner_id = auth.resolve_owner_scope(request)
-    deleted = db.clear_all_runs(owner_id=owner_id)
+    deleted = auth.call_scoped(db.clear_all_runs, owner_id=owner_id)
     return {"status": "cleared", "deleted": deleted}
 
 
@@ -2232,9 +2232,9 @@ def clear_all_runs_endpoint(request: Request):
 
 @app.get("/api/runs/{run_id}/trace")
 
-def export_run_trace(request: Request, run_id: str):
+def export_run_trace(run_id: str, request: Request = None):
     owner_id = auth.resolve_owner_scope(request)
-    run_record = db.get_run(run_id, owner_id=owner_id)
+    run_record = auth.call_scoped(db.get_run, run_id, owner_id=owner_id)
 
     if not run_record:
 
@@ -2244,10 +2244,10 @@ def export_run_trace(request: Request, run_id: str):
 
 
 @app.get("/api/runs/{run_id}/checkpoints")
-def get_run_checkpoints(request: Request, run_id: str):
+def get_run_checkpoints(run_id: str, request: Request = None):
     """Returns persisted SQLite node checkpoints, DAG state, and EvidenceStore summary for a run."""
     owner_id = auth.resolve_owner_scope(request)
-    run_record = db.get_run(run_id, owner_id=owner_id)
+    run_record = auth.call_scoped(db.get_run, run_id, owner_id=owner_id)
     if not run_record:
         raise HTTPException(status_code=404, detail="Run not found.")
     checkpoints = db.list_run_checkpoints(run_id)
@@ -2276,10 +2276,10 @@ def get_run_checkpoints(request: Request, run_id: str):
 
 
 @app.post("/api/runs/{run_id}/resume")
-async def resume_run_endpoint(request: Request, run_id: str, mode: Optional[str] = None):
+async def resume_run_endpoint(run_id: str, mode: Optional[str] = None, request: Request = None):
     """Resumes an interrupted/failed research run from its latest persisted SQLite checkpoint."""
     owner_id = auth.resolve_owner_scope(request)
-    if owner_id and not db.get_run(run_id, owner_id=owner_id):
+    if owner_id and not auth.call_scoped(db.get_run, run_id, owner_id=owner_id):
         raise HTTPException(status_code=404, detail="Run not found.")
     try:
         effective_mode = normalize_mode(mode) if mode else None
@@ -2308,11 +2308,11 @@ async def resume_run_endpoint(request: Request, run_id: str, mode: Optional[str]
 
 @app.get("/api/runs/{run_id}/export")
 
-def export_run_report(request: Request, run_id: str, format: str = "md"):
+def export_run_report(run_id: str, format: str = "md", request: Request = None):
 
     """Export research report as Markdown or JSON file."""
     owner_id = auth.resolve_owner_scope(request)
-    run_record = db.get_run(run_id, owner_id=owner_id)
+    run_record = auth.call_scoped(db.get_run, run_id, owner_id=owner_id)
 
     if not run_record:
 

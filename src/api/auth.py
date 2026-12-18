@@ -93,18 +93,25 @@ def attach_visitor_cookie(request: Request, response: Response) -> None:
     )
 
 
-def resolve_owner_scope(request: Request) -> str | None:
+def resolve_owner_scope(request: Request | None) -> str | None:
     """
     Return the isolated visitor `owner_id` in public demo mode for non-admin visitors.
     Returns `None` (full workspace visibility) for authenticated admins and local single-user dev.
     """
-    if not _public_demo_access():
+    if request is None or not _public_demo_access():
         return None
     token, _ = _credential(request)
     if _valid_session(token) or _local_dev_access(request) or _has_admin_token(request):
         return None
     owner_id, _ = ensure_visitor_identity(request)
     return owner_id
+
+
+def call_scoped(fn, *args, owner_id: str | None = None, **kwargs):
+    """Invoke a db helper, forwarding `owner_id` only when visitor isolation is active."""
+    if owner_id is not None:
+        kwargs["owner_id"] = owner_id
+    return fn(*args, **kwargs)
 _sessions: dict[str, float] = {}
 _session_lock = threading.Lock()
 _public_routes = {

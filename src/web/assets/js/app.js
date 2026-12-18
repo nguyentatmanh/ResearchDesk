@@ -8108,7 +8108,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     });
 
-    document.addEventListener("keydown", (e) => {
+    window.addEventListener("keydown", (e) => {
       if (e.key === "Escape" && agentMatrixPopover.classList.contains("open")) {
         agentMatrixPopover.classList.remove("open");
         syncMobileDrawerBackdrop();

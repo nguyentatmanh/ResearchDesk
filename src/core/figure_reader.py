@@ -547,7 +547,7 @@ def _resolve_vision_provider(configured: str, mode: str) -> str:
         return ""
     if configured == "ollama":
         return "ollama"
-    if configured == "gemini" and is_gemini_permitted(mode, role="reader") and _active_gemini_vision_key(settings):
+    if configured == "gemini" and is_gemini_permitted(mode, role="reader"):
         return "gemini"
     return ""
 
