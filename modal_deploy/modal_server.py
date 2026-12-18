@@ -1,25 +1,28 @@
 """
-Modal.com Serverless Dual-L4 Inference Server for Research-Assist (Multi-Agent RAG).
+Modal.com Serverless Triple-L4 Max-Accuracy Inference Server for Research-Assist (Multi-Agent RAG).
 
-Architecture (2 independent NVIDIA L4 24GB containers, scale-to-zero):
+Architecture (3 independent NVIDIA L4 24GB containers, ALL scale-to-zero min_containers=0):
   - Container 1 (`EmbeddingWorker` on L4 24GB):
-      * `Qwen/Qwen3-Embedding-4B` (BF16, ~8 GB VRAM, MRL 1024d, instruction-aware query prefix)
+      * `Qwen/Qwen3-Embedding-8B` (BF16 + SDPA, ~15.2 GB VRAM, native 4096d, instruction-aware query prefix)
   - Container 2 (`SpecialistGateway` on L4 24GB, single public HTTPS ASGI entrypoint):
       * `GET  /health`           -> live telemetry & capability contract
       * `POST /api/embed`        -> dispatches to Container 1 (`EmbeddingWorker`)
-      * `POST /api/rerank`       -> `Qwen/Qwen3-Reranker-4B` (NF4 + LoRA `07_reranker_qwen3`, selective yes/no head)
+      * `POST /api/rerank`       -> `Qwen/Qwen3-Reranker-4B` (BF16 + SDPA + LoRA `07_reranker_qwen3`, selective yes/no head)
       * `POST /api/factcheck`    -> fine-tuned `XLM-RoBERTa-large-XNLI` (`04_agent4_fact_checker`, FP16 + decimal harmonization)
-      * `POST /api/generate`     -> `unsloth/Qwen3-14B-bnb-4bit` (lazy-loaded on first escalation/fallback call, ~9.2 GB VRAM)
+      * `POST /api/generate` & specialist aliases -> dispatches to Container 3 (`ReasoningWorker`)
       * `POST /api/reader/layout`-> lightweight PyMuPDF foreground region detector
+  - Container 3 (`ReasoningWorker` on L4 24GB, wakes ONLY on fallback / NLI judge / gpu_finetune):
+      * `unsloth/Qwen3-32B-bnb-4bit` (~19.5 GB VRAM, SDPA + BF16 compute, sleeps at $0 during Gemini runs)
 
 Deploy:
-    modal deploy modal_deploy/modal_server.py
+    python -m modal deploy modal_deploy/modal_server.py
 """
 
 from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import math
 import os
 import re
@@ -32,16 +35,19 @@ import modal
 
 APP_NAME = os.getenv("MODAL_APP_NAME", "research-assist")
 VOLUME_NAME = os.getenv("MODAL_VOLUME_NAME", "multi-agent-rag-weights")
+SECRET_NAME = os.getenv("MODAL_SECRET_NAME", "research-assist-secrets")
 WEIGHTS_MOUNT = "/weights"
 HF_CACHE_DIR = f"{WEIGHTS_MOUNT}/hf_cache"
+REGISTRY_LOCAL_PATH = Path(__file__).resolve().parent / "model_registry.json"
+REGISTRY_REMOTE_PATH = "/app/model_registry.json"
 
-EMBEDDING_MODEL_ID = os.getenv("MODAL_EMBEDDING_MODEL", "Qwen/Qwen3-Embedding-4B")
-EMBEDDING_DIMENSION = int(os.getenv("MODAL_EMBEDDING_DIMENSION", "1024"))
+EMBEDDING_MODEL_ID = os.getenv("MODAL_EMBEDDING_MODEL", "Qwen/Qwen3-Embedding-8B")
+EMBEDDING_DIMENSION = int(os.getenv("MODAL_EMBEDDING_DIMENSION", "4096"))
 EMBEDDING_MAX_TOKENS = int(os.getenv("MODAL_EMBEDDING_MAX_TOKENS", "1024"))
-EMBEDDING_BATCH_SIZE = int(os.getenv("MODAL_EMBEDDING_BATCH_SIZE", "8"))
+EMBEDDING_BATCH_SIZE = int(os.getenv("MODAL_EMBEDDING_BATCH_SIZE", "6"))
 
 RERANKER_BASE_MODEL = os.getenv("MODAL_RERANKER_MODEL", "Qwen/Qwen3-Reranker-4B")
-RERANKER_4BIT = os.getenv("MODAL_RERANKER_4BIT", "true").strip().lower() in ("1", "true", "yes")
+RERANKER_4BIT = os.getenv("MODAL_RERANKER_4BIT", "false").strip().lower() in ("1", "true", "yes")
 RERANKER_MAX_TOKENS = int(os.getenv("MODAL_RERANKER_MAX_TOKENS", "512"))
 RERANKER_BATCH_SIZE = int(os.getenv("MODAL_RERANKER_BATCH_SIZE", "4"))
 
@@ -50,7 +56,8 @@ NLI_FALLBACK_MODEL = os.getenv(
     "MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7",
 )
 
-QWEN_GEN_MODEL = os.getenv("MODAL_QWEN_GEN_MODEL", "unsloth/Qwen3-14B-bnb-4bit")
+QWEN_GEN_MODEL = os.getenv("MODAL_QWEN_GEN_MODEL", "unsloth/Qwen3-32B-bnb-4bit")
+QWEN_MAX_INPUT_TOKENS = int(os.getenv("MODAL_QWEN_MAX_INPUT_TOKENS", "4096"))
 SCALEDOWN_SECONDS = int(os.getenv("MODAL_SCALEDOWN_SECONDS", "120"))
 
 QWEN_RETRIEVAL_INSTRUCT = (
@@ -85,8 +92,22 @@ base_image = (
         }
     )
 )
+if REGISTRY_LOCAL_PATH.is_file():
+    base_image = base_image.add_local_file(str(REGISTRY_LOCAL_PATH), remote_path=REGISTRY_REMOTE_PATH)
 
 app = modal.App(APP_NAME)
+
+
+def _load_registry_metadata() -> dict[str, Any]:
+    for cand in (Path(REGISTRY_REMOTE_PATH), REGISTRY_LOCAL_PATH):
+        if cand.is_file():
+            try:
+                data = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+    return {"registry_version": "unknown", "models": {}}
 
 
 def _find_volume_weight_dir(sub_name: str, required_file: str) -> Optional[Path]:
@@ -133,14 +154,14 @@ def _harmonize_nli_pair(premise: str, hypothesis: str) -> tuple[str, str]:
 
 
 # =====================================================================
-# Container 1: Dedicated Qwen3-Embedding-4B Worker on NVIDIA L4 (24 GB)
+# Container 1: Dedicated Qwen3-Embedding-8B Worker on NVIDIA L4 (24 GB)
 # =====================================================================
 @app.cls(
     gpu="L4",
     image=base_image,
     volumes={WEIGHTS_MOUNT: weights_volume},
     min_containers=0,
-    max_containers=2,
+    max_containers=1,
     scaledown_window=SCALEDOWN_SECONDS,
     timeout=300,
 )
@@ -150,12 +171,14 @@ class EmbeddingWorker:
         import torch
         from transformers import AutoModel, AutoTokenizer
 
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
         Path(HF_CACHE_DIR).mkdir(parents=True, exist_ok=True)
-        self.model_id = EMBEDDING_MODEL_ID
-        self.dim = EMBEDDING_DIMENSION
+        self.model_id = os.getenv("MODAL_EMBEDDING_MODEL", EMBEDDING_MODEL_ID)
+        self.dim = int(os.getenv("MODAL_EMBEDDING_DIMENSION", str(EMBEDDING_DIMENSION)))
         self.lock = threading.Lock()
         t0 = time.perf_counter()
-        print(f"[EmbeddingWorker] Loading {self.model_id} in BF16 on L4 (MRL={self.dim}d)...")
+        print(f"[EmbeddingWorker] Loading {self.model_id} in BF16+SDPA on L4 (MRL={self.dim}d)...")
         self.tokenizer = AutoTokenizer.from_pretrained(
             self.model_id,
             padding_side="left",
@@ -163,11 +186,19 @@ class EmbeddingWorker:
         )
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
-        self.model = AutoModel.from_pretrained(
-            self.model_id,
-            torch_dtype=torch.bfloat16,
-            trust_remote_code=True,
-        ).to("cuda:0")
+        try:
+            self.model = AutoModel.from_pretrained(
+                self.model_id,
+                torch_dtype=torch.bfloat16,
+                attn_implementation="sdpa",
+                trust_remote_code=True,
+            ).to("cuda:0")
+        except Exception:
+            self.model = AutoModel.from_pretrained(
+                self.model_id,
+                torch_dtype=torch.bfloat16,
+                trust_remote_code=True,
+            ).to("cuda:0")
         self.model.eval()
         self.revision = hashlib.sha256(self.model_id.encode("utf-8")).hexdigest()[:40]
         try:
@@ -202,7 +233,7 @@ class EmbeddingWorker:
                     return_tensors="pt",
                 ).to(self.model.device)
                 total_tokens += int(inputs["attention_mask"].sum().item())
-                hidden = self.model(**inputs).last_hidden_state
+                hidden = self.model(**inputs, use_cache=False).last_hidden_state
                 attn = inputs["attention_mask"]
                 left_pad = bool((attn[:, -1].sum() == attn.shape[0]).item())
                 if left_pad:
@@ -226,21 +257,173 @@ class EmbeddingWorker:
 
 
 # =====================================================================
-# Container 2: Specialist Gateway on NVIDIA L4 (24 GB)
-#   - Fine-tuned Qwen3-Reranker-4B (+ LoRA 07_reranker_qwen3)
-#   - Fine-tuned XLM-RoBERTa-large-XNLI (04_agent4_fact_checker)
-#   - Lazy-loaded Qwen3-14B-bnb-4bit (cross-family NLI judge & fallback)
-#   - Routes /api/embed to Container 1 (EmbeddingWorker)
+# Container 3: Dedicated Qwen3-32B Reasoning & Fallback Worker (L4 24 GB)
+#   - Sleeps at $0 during normal Gemini runs; wakes ONLY for NLI judge /
+#     gpu_finetune / Gemini quota fallback.
 # =====================================================================
 @app.cls(
     gpu="L4",
     image=base_image,
     volumes={WEIGHTS_MOUNT: weights_volume},
     min_containers=0,
-    max_containers=2,
+    max_containers=1,
     scaledown_window=SCALEDOWN_SECONDS,
     timeout=600,
 )
+class ReasoningWorker:
+    @modal.enter()
+    def load_model(self):
+        import torch
+        from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        Path(HF_CACHE_DIR).mkdir(parents=True, exist_ok=True)
+        try:
+            weights_volume.reload()
+        except Exception as exc:
+            print(f"[ReasoningWorker] Volume reload note: {exc}")
+
+        self.model_id = os.getenv("MODAL_QWEN_GEN_MODEL", QWEN_GEN_MODEL)
+        self.max_input_tokens = int(os.getenv("MODAL_QWEN_MAX_INPUT_TOKENS", str(QWEN_MAX_INPUT_TOKENS)))
+        self.lock = threading.Lock()
+        t0 = time.perf_counter()
+        print(f"[ReasoningWorker] Loading {self.model_id} on dedicated L4 (24 GB)...")
+        self.tokenizer = AutoTokenizer.from_pretrained(self.model_id, trust_remote_code=True)
+        if self.tokenizer.pad_token is None:
+            self.tokenizer.pad_token = self.tokenizer.eos_token
+        cfg = AutoConfig.from_pretrained(self.model_id, trust_remote_code=True)
+        prequant = getattr(cfg, "quantization_config", None)
+        if isinstance(prequant, dict) and prequant.get("quant_method") == "bitsandbytes":
+            updated = dict(prequant)
+            updated["bnb_4bit_compute_dtype"] = "bfloat16"
+            cfg.quantization_config = updated
+            self.model = AutoModelForCausalLM.from_pretrained(
+                self.model_id,
+                config=cfg,
+                attn_implementation="sdpa",
+                device_map={"": 0},
+                torch_dtype=torch.bfloat16,
+                trust_remote_code=True,
+            )
+        else:
+            bnb_cfg = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_use_double_quant=True,
+                bnb_4bit_compute_dtype=torch.bfloat16,
+            )
+            self.model = AutoModelForCausalLM.from_pretrained(
+                self.model_id,
+                quantization_config=bnb_cfg,
+                attn_implementation="sdpa",
+                device_map={"": 0},
+                torch_dtype=torch.bfloat16,
+                trust_remote_code=True,
+            )
+        self.model.eval()
+        self.revision = hashlib.sha256(self.model_id.encode("utf-8")).hexdigest()[:40]
+        try:
+            weights_volume.commit()
+        except Exception as exc:
+            print(f"[ReasoningWorker] Volume commit note: {exc}")
+        vram = round(torch.cuda.memory_allocated(0) / (1024 ** 3), 2)
+        print(f"[ReasoningWorker] {self.model_id} ready in {time.perf_counter() - t0:.1f}s (VRAM={vram} GB / 24 GB)")
+
+    @modal.method()
+    def generate(
+        self,
+        prompt: str,
+        system_instruction: Optional[str] = None,
+        max_new_tokens: int = 512,
+        temperature: float = 0.0,
+        enable_thinking: bool = False,
+    ) -> dict[str, Any]:
+        import torch
+
+        clean_prompt = str(prompt or "")
+        use_thinking = bool(enable_thinking)
+        if clean_prompt.startswith("/think\n") or clean_prompt.startswith("/think "):
+            use_thinking = True
+            clean_prompt = clean_prompt[6:].lstrip()
+        elif clean_prompt.startswith("/no_think\n") or clean_prompt.startswith("/no_think "):
+            use_thinking = False
+            clean_prompt = clean_prompt[9:].lstrip()
+
+        messages = []
+        if system_instruction and system_instruction.strip():
+            messages.append({"role": "system", "content": system_instruction.strip()})
+        messages.append({"role": "user", "content": clean_prompt})
+        try:
+            rendered = self.tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=use_thinking,
+            )
+        except TypeError:
+            rendered = self.tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+
+        with self.lock, torch.inference_mode():
+            inputs = self.tokenizer(
+                rendered,
+                return_tensors="pt",
+                truncation=True,
+                max_length=self.max_input_tokens,
+            ).to(self.model.device)
+            in_len = int(inputs["input_ids"].shape[1])
+            cap_limit = 2048 if use_thinking else 1536
+            gen_kwargs: dict[str, Any] = {
+                "max_new_tokens": max(32, min(int(max_new_tokens or 512), cap_limit)),
+                "pad_token_id": self.tokenizer.pad_token_id,
+                "eos_token_id": self.tokenizer.eos_token_id,
+            }
+            if float(temperature or 0.0) > 0.05:
+                gen_kwargs["do_sample"] = True
+                gen_kwargs["temperature"] = min(float(temperature), 1.0)
+                gen_kwargs["top_p"] = 0.9
+            else:
+                gen_kwargs["do_sample"] = False
+            out_ids = self.model.generate(**inputs, **gen_kwargs)
+            new_ids = out_ids[0][in_len:]
+            out_len = int(new_ids.shape[0])
+            text = self.tokenizer.decode(new_ids, skip_special_tokens=True).strip()
+            text = re.sub(r"<think>[\s\S]*?</think>\s*", "", text).strip()
+            del inputs, out_ids, new_ids
+            if in_len > 2048:
+                torch.cuda.empty_cache()
+
+        return {
+            "text": text,
+            "in_tokens": in_len,
+            "out_tokens": out_len,
+            "model": self.model_id,
+            "revision": self.revision,
+        }
+
+
+# =====================================================================
+# Container 2: Specialist Gateway on NVIDIA L4 (24 GB)
+#   - Fine-tuned Qwen3-Reranker-4B (BF16 + SDPA + LoRA 07_reranker_qwen3)
+#   - Fine-tuned XLM-RoBERTa-large-XNLI (04_agent4_fact_checker, FP16)
+#   - Routes /api/embed    -> Container 1 (EmbeddingWorker, Qwen3-Embedding-8B)
+#   - Routes /api/generate -> Container 3 (ReasoningWorker, Qwen3-32B-bnb-4bit)
+# =====================================================================
+@app.cls(
+    gpu="L4",
+    image=base_image,
+    volumes={WEIGHTS_MOUNT: weights_volume},
+    secrets=[modal.Secret.from_name(SECRET_NAME)],
+    min_containers=0,
+    max_containers=1,
+    scaledown_window=SCALEDOWN_SECONDS,
+    timeout=600,
+)
+@modal.concurrent(max_inputs=8)
 class SpecialistGateway:
     @modal.enter()
     def startup(self):
@@ -254,6 +437,8 @@ class SpecialistGateway:
         )
 
         Path(HF_CACHE_DIR).mkdir(parents=True, exist_ok=True)
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
         try:
             weights_volume.reload()
         except Exception as exc:
@@ -293,6 +478,9 @@ class SpecialistGateway:
 
         # 2. Load Qwen3-Reranker-4B (+ fine-tuned LoRA 07_reranker_qwen3)
         t1 = time.perf_counter()
+        self.reranker_4bit = os.getenv(
+            "MODAL_RERANKER_4BIT", "true" if RERANKER_4BIT else "false"
+        ).strip().lower() in ("1", "true", "yes", "on")
         self.reranker_model_name = RERANKER_BASE_MODEL
         self.reranker_tokenizer = AutoTokenizer.from_pretrained(
             RERANKER_BASE_MODEL,
@@ -302,7 +490,7 @@ class SpecialistGateway:
         if self.reranker_tokenizer.pad_token is None:
             self.reranker_tokenizer.pad_token = self.reranker_tokenizer.eos_token
 
-        if RERANKER_4BIT:
+        if self.reranker_4bit:
             bnb_cfg = BitsAndBytesConfig(
                 load_in_4bit=True,
                 bnb_4bit_quant_type="nf4",
@@ -312,6 +500,7 @@ class SpecialistGateway:
             rerank_base = AutoModelForCausalLM.from_pretrained(
                 RERANKER_BASE_MODEL,
                 quantization_config=bnb_cfg,
+                attn_implementation="sdpa",
                 device_map={"": 0},
                 trust_remote_code=True,
             )
@@ -319,6 +508,7 @@ class SpecialistGateway:
             rerank_base = AutoModelForCausalLM.from_pretrained(
                 RERANKER_BASE_MODEL,
                 torch_dtype=torch.bfloat16,
+                attn_implementation="sdpa",
                 trust_remote_code=True,
             ).to("cuda:0")
 
@@ -345,60 +535,6 @@ class SpecialistGateway:
         vram = round(torch.cuda.memory_allocated(0) / (1024 ** 3), 2)
         print(f"[SpecialistGateway] Startup complete! VRAM allocated: {vram} GB / 24 GB")
 
-    def _ensure_qwen_generator(self):
-        """Lazy-load Qwen3-14B-bnb-4bit (~9.2 GB VRAM) on first escalation/generate call."""
-        if self.qwen_model is not None:
-            return self.qwen_model, self.qwen_tokenizer
-        with self.gen_lock:
-            if self.qwen_model is not None:
-                return self.qwen_model, self.qwen_tokenizer
-            import torch
-            from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
-
-            t0 = time.perf_counter()
-            print(f"[SpecialistGateway] Lazy-loading {QWEN_GEN_MODEL} on L4...")
-            tok = AutoTokenizer.from_pretrained(QWEN_GEN_MODEL, trust_remote_code=True)
-            if tok.pad_token is None:
-                tok.pad_token = tok.eos_token
-            cfg = AutoConfig.from_pretrained(QWEN_GEN_MODEL, trust_remote_code=True)
-            prequant = getattr(cfg, "quantization_config", None)
-            if isinstance(prequant, dict) and prequant.get("quant_method") == "bitsandbytes":
-                updated = dict(prequant)
-                updated["bnb_4bit_compute_dtype"] = "bfloat16"
-                cfg.quantization_config = updated
-                mdl = AutoModelForCausalLM.from_pretrained(
-                    QWEN_GEN_MODEL,
-                    config=cfg,
-                    device_map={"": 0},
-                    torch_dtype=torch.bfloat16,
-                    trust_remote_code=True,
-                )
-            else:
-                bnb_cfg = BitsAndBytesConfig(
-                    load_in_4bit=True,
-                    bnb_4bit_quant_type="nf4",
-                    bnb_4bit_use_double_quant=True,
-                    bnb_4bit_compute_dtype=torch.bfloat16,
-                )
-                mdl = AutoModelForCausalLM.from_pretrained(
-                    QWEN_GEN_MODEL,
-                    quantization_config=bnb_cfg,
-                    device_map={"": 0},
-                    torch_dtype=torch.bfloat16,
-                    trust_remote_code=True,
-                )
-            mdl.eval()
-            self.qwen_model = mdl
-            self.qwen_tokenizer = tok
-            self.qwen_revision = hashlib.sha256(QWEN_GEN_MODEL.encode("utf-8")).hexdigest()[:40]
-            try:
-                weights_volume.commit()
-            except Exception:
-                pass
-            vram = round(torch.cuda.memory_allocated(0) / (1024 ** 3), 2)
-            print(f"[SpecialistGateway] {QWEN_GEN_MODEL} ready in {time.perf_counter() - t0:.1f}s (total VRAM={vram} GB)")
-            return self.qwen_model, self.qwen_tokenizer
-
     def _generate_qwen_text(
         self,
         prompt: str,
@@ -406,46 +542,23 @@ class SpecialistGateway:
         system_instruction: Optional[str] = None,
         max_new_tokens: int = 512,
         temperature: float = 0.0,
-    ) -> tuple[str, int, int]:
-        import torch
-
-        model, tokenizer = self._ensure_qwen_generator()
-        messages = []
-        if system_instruction and system_instruction.strip():
-            messages.append({"role": "system", "content": system_instruction.strip()})
-        messages.append({"role": "user", "content": prompt})
-        try:
-            rendered = tokenizer.apply_chat_template(
-                messages,
-                tokenize=False,
-                add_generation_prompt=True,
-                enable_thinking=False,
-            )
-        except TypeError:
-            rendered = tokenizer.apply_chat_template(
-                messages,
-                tokenize=False,
-                add_generation_prompt=True,
-            )
-        with self.gen_lock, torch.inference_mode():
-            inputs = tokenizer(rendered, return_tensors="pt", truncation=True, max_length=6144).to(model.device)
-            in_len = int(inputs["input_ids"].shape[1])
-            gen_kwargs: dict[str, Any] = {
-                "max_new_tokens": max(32, min(int(max_new_tokens or 512), 1536)),
-                "pad_token_id": tokenizer.pad_token_id,
-                "eos_token_id": tokenizer.eos_token_id,
-            }
-            if float(temperature or 0.0) > 0.05:
-                gen_kwargs["do_sample"] = True
-                gen_kwargs["temperature"] = min(float(temperature), 1.0)
-                gen_kwargs["top_p"] = 0.9
-            else:
-                gen_kwargs["do_sample"] = False
-            out_ids = model.generate(**inputs, **gen_kwargs)
-            new_ids = out_ids[0][in_len:]
-            text = tokenizer.decode(new_ids, skip_special_tokens=True).strip()
-            text = re.sub(r"<think>[\s\S]*?</think>\s*", "", text).strip()
-            return text, in_len, int(new_ids.shape[0])
+        enable_thinking: bool = False,
+    ) -> tuple[str, int, int, str, str]:
+        """Dispatch LLM generation / NLI escalation to dedicated Container 3 (ReasoningWorker: Qwen3-32B)."""
+        res = ReasoningWorker().generate.remote(
+            prompt=prompt,
+            system_instruction=system_instruction,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            enable_thinking=enable_thinking,
+        )
+        return (
+            str(res.get("text") or ""),
+            int(res.get("in_tokens", 0)),
+            int(res.get("out_tokens", 0)),
+            str(res.get("model") or QWEN_GEN_MODEL),
+            str(res.get("revision") or ""),
+        )
 
     @modal.asgi_app()
     def web(self):
@@ -453,7 +566,7 @@ class SpecialistGateway:
         from fastapi import FastAPI, Header, HTTPException, Response
         from pydantic import BaseModel, Field, StringConstraints
 
-        api = FastAPI(title="Research-Assist Modal Dual-L4 Specialist Server", version="1.0.0")
+        api = FastAPI(title="Research-Assist Modal Triple-L4 Specialist Server", version="2.0.0")
         expected_token = (os.getenv("REMOTE_INFERENCE_TOKEN") or "").strip()
 
         def _check_auth(authorization: Optional[str]) -> None:
@@ -485,6 +598,7 @@ class SpecialistGateway:
             adapter: str = "generator"
             max_tokens: int = 1024
             temperature: float = 0.0
+            enable_thinking: bool = False
 
         class LayoutImagePayload(BaseModel):
             page_no: int = Field(default=1, ge=1)
@@ -509,27 +623,32 @@ class SpecialistGateway:
                     "vram_peak_gb": round(torch.cuda.max_memory_allocated(0) / (1024 ** 3), 2),
                     "vram_total_gb": round(torch.cuda.get_device_properties(0).total_memory / (1024 ** 3), 2),
                 }
-            active_models = ["factcheck", "reranker", "embedding_remote_l4"]
-            if self.qwen_model is not None:
-                active_models.append("qwen_cluster")
+            active_models = ["factcheck", "reranker", "embedding_remote_l4", "qwen_cluster"]
+            registry = _load_registry_metadata()
             return {
                 "status": "online",
                 "ready": True,
                 "mandatory_ready": True,
                 "worker_profile": "hybrid_specialist",
                 "canonical_profile": "qa_dual_gpu",
-                "pipeline": "modal_dual_l4_specialist",
-                "gpus_available": 2,
+                "pipeline": "modal_triple_l4_specialist",
+                "registry_version": registry.get("registry_version", "unknown"),
+                "gpus_available": 3,
                 "active_models": active_models,
                 "loaded_adapters": ["07_reranker_qwen3"] if self.reranker_lora_loaded else [],
                 "models": {
-                    "embedding": f"{EMBEDDING_MODEL_ID} (dedicated L4, MRL-{EMBEDDING_DIMENSION}d)",
-                    "reranker": f"{self.reranker_model_name} (tuned_lora={self.reranker_lora_loaded})",
+                    "embedding": f"{EMBEDDING_MODEL_ID} (dedicated L4, native-{EMBEDDING_DIMENSION}d BF16+SDPA)",
+                    "reranker": f"{self.reranker_model_name} (4bit={getattr(self, 'reranker_4bit', RERANKER_4BIT)}, tuned_lora={self.reranker_lora_loaded})",
                     "factcheck": f"{self.nli_model_name} (tuned={self.nli_is_tuned})",
-                    "qwen_judge": f"{QWEN_GEN_MODEL} (loaded={self.qwen_model is not None})",
+                    "qwen_judge": f"{QWEN_GEN_MODEL} (dedicated L4, scale-to-zero)",
                 },
+                "registry_models": registry.get("models", {}),
                 "capabilities": {
                     "qwen_cluster": True,
+                    "router": True,
+                    "generator": True,
+                    "critic": True,
+                    "writer": True,
                     "factcheck": True,
                     "embedding": True,
                     "reranker": True,
@@ -577,7 +696,11 @@ class SpecialistGateway:
                 can_selective = backbone is not None and lm_head is not None and hasattr(lm_head, "weight")
                 sel_weight = None
                 if can_selective:
-                    sel_weight = lm_head.weight[[self.rerank_no_id, self.rerank_yes_id]]
+                    cand_weight = lm_head.weight[[self.rerank_no_id, self.rerank_yes_id]]
+                    if getattr(cand_weight, "ndim", 0) == 2:
+                        sel_weight = cand_weight
+                    else:
+                        can_selective = False
 
                 for start in range(0, len(req.candidates), RERANKER_BATCH_SIZE):
                     batch = req.candidates[start : start + RERANKER_BATCH_SIZE]
@@ -673,18 +796,144 @@ class SpecialistGateway:
         @api.post("/api/generate")
         def generate_endpoint(req: GenerateRequest, response: Response, authorization: Optional[str] = Header(default=None)):
             _check_auth(authorization)
-            text, in_toks, out_toks = self._generate_qwen_text(
-                req.prompt,
-                system_instruction=req.system_instruction,
-                max_new_tokens=req.max_tokens,
-                temperature=req.temperature,
-            )
-            response.headers["X-Research-Model"] = QWEN_GEN_MODEL
-            if self.qwen_revision:
-                response.headers["X-Research-Revision"] = self.qwen_revision
+            try:
+                text, in_toks, out_toks, model_id, rev = self._generate_qwen_text(
+                    req.prompt,
+                    system_instruction=req.system_instruction,
+                    max_new_tokens=req.max_tokens,
+                    temperature=req.temperature,
+                    enable_thinking=req.enable_thinking,
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=503, detail=f"ReasoningWorker error: {type(exc).__name__}: {exc}") from exc
+            response.headers["X-Research-Model"] = model_id
+            if rev:
+                response.headers["X-Research-Revision"] = rev
             response.headers["X-Research-Input-Tokens"] = str(in_toks)
             response.headers["X-Research-Output-Tokens"] = str(out_toks)
-            return {"text": text, "adapter": req.adapter}
+            return {"text": text, "adapter": req.adapter, "model": model_id}
+
+        def _parse_json_or_wrap(raw_text: str) -> dict[str, Any]:
+            cleaned = (raw_text or "").strip()
+            if cleaned.startswith("```"):
+                cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.DOTALL).strip()
+            try:
+                parsed = json.loads(cleaned)
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                pass
+            m = re.search(r"\{[\s\S]*\}", cleaned)
+            if m:
+                try:
+                    parsed = json.loads(m.group(0))
+                    if isinstance(parsed, dict):
+                        return parsed
+                except Exception:
+                    pass
+            return {"text": raw_text}
+
+        def _specialist_qwen_json(
+            payload: dict[str, Any],
+            *,
+            role: str,
+            default_system: str,
+            response: Response,
+            authorization: Optional[str],
+        ) -> dict[str, Any]:
+            _check_auth(authorization)
+            prompt = str(payload.get("prompt") or "").strip()
+            if not prompt:
+                parts: list[str] = []
+                if payload.get("query"):
+                    parts.append(f"Question: {payload['query']}")
+                if payload.get("language"):
+                    parts.append(f"Answer language: {payload['language']}")
+                if payload.get("feedback"):
+                    parts.append(f"Feedback:\n{payload['feedback']}")
+                if payload.get("draft_answer"):
+                    parts.append(f"Draft answer:\n{payload['draft_answer']}")
+                if payload.get("claims"):
+                    parts.append(f"Claims:\n{json.dumps(payload['claims'], ensure_ascii=False)}")
+                if payload.get("context"):
+                    parts.append(f"Context:\n{payload['context']}")
+                prompt = "\n\n".join(parts) if parts else json.dumps(payload, ensure_ascii=False)
+            sys_inst = str(payload.get("system_instruction") or default_system).strip()
+            max_toks = int(payload.get("max_tokens") or payload.get("max_new_tokens") or 768)
+            temp = float(payload.get("temperature") or 0.0)
+            enable_think = bool(payload.get("enable_thinking", False))
+            try:
+                text, in_toks, out_toks, model_id, rev = self._generate_qwen_text(
+                    prompt,
+                    system_instruction=sys_inst,
+                    max_new_tokens=max_toks,
+                    temperature=temp,
+                    enable_thinking=enable_think,
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=503, detail=f"ReasoningWorker error: {type(exc).__name__}: {exc}") from exc
+            response.headers["X-Research-Model"] = model_id
+            if rev:
+                response.headers["X-Research-Revision"] = rev
+            response.headers["X-Research-Input-Tokens"] = str(in_toks)
+            response.headers["X-Research-Output-Tokens"] = str(out_toks)
+            parsed = _parse_json_or_wrap(text)
+            parsed.setdefault("adapter", role)
+            return parsed
+
+        @api.post("/api/router")
+        def router_alias_endpoint(payload: dict[str, Any], response: Response, authorization: Optional[str] = Header(default=None)):
+            return _specialist_qwen_json(
+                payload,
+                role="router",
+                default_system=(
+                    "You are an academic query router. Return ONLY valid JSON with keys: "
+                    "intent, complexity ('LOW'|'MEDIUM'|'HIGH'), sub_queries (list of strings), is_comparative_query (bool)."
+                ),
+                response=response,
+                authorization=authorization,
+            )
+
+        @api.post("/api/summarize/generator")
+        def summarize_generator_alias(payload: dict[str, Any], response: Response, authorization: Optional[str] = Header(default=None)):
+            return _specialist_qwen_json(
+                payload,
+                role="generator",
+                default_system=(
+                    "You synthesize grounded scientific answers strictly from the provided source units. "
+                    "Return ONLY valid JSON with keys: answer_status, answer, claims ([{text, unit_id}]), "
+                    "evidence_spans ([{quote, unit_id}]). Copy verbatim quotes from the source units."
+                ),
+                response=response,
+                authorization=authorization,
+            )
+
+        @api.post("/api/summarize/critic")
+        def summarize_critic_alias(payload: dict[str, Any], response: Response, authorization: Optional[str] = Header(default=None)):
+            return _specialist_qwen_json(
+                payload,
+                role="critic",
+                default_system=(
+                    "You critique draft scientific answers for strict factual grounding against provided context. "
+                    "Return ONLY valid JSON with keys: action ('approve'|'rewrite'|'request_more_context'|'lower_confidence'), "
+                    "feedback (string), unsupported_claims (list of strings)."
+                ),
+                response=response,
+                authorization=authorization,
+            )
+
+        @api.post("/api/writer")
+        def writer_alias_endpoint(payload: dict[str, Any], response: Response, authorization: Optional[str] = Header(default=None)):
+            return _specialist_qwen_json(
+                payload,
+                role="writer",
+                default_system=(
+                    "You format verified scientific findings into a clear Markdown academic report with exact citations. "
+                    "Never invent numbers or claims not present in the verified claims. Return ONLY valid JSON with key: report."
+                ),
+                response=response,
+                authorization=authorization,
+            )
 
         @api.post("/api/reader/layout")
         def reader_layout_endpoint(req: LayoutRequest, authorization: Optional[str] = Header(default=None)):

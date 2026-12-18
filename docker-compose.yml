@@ -1,0 +1,24 @@
+services:
+  research-assist:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: research-assist-web
+    ports:
+      - "8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - PYTHONPATH=/app/src:/app
+      - DATA_DIR=/app/src/data
+      - WORKSPACE_DB_PATH=/app/src/data/workspace.db
+      - INDEX_DIR=/app/src/data/index
+      - CORPUS_PATH=/app/src/data/corpus.jsonl
+      - UPLOAD_DIR=/app/src/uploads
+      - ARTIFACTS_DIR=/app/src/artifacts
+    volumes:
+      - ./src/data:/app/src/data
+      - ./src/uploads:/app/src/uploads
+      - ./src/artifacts:/app/src/artifacts
+    restart: unless-stopped
