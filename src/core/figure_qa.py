@@ -484,7 +484,8 @@ def _synthesize_natural_visual_answer(
     target_mode = (mode or settings.get_inference_mode("summarizer") or "").lower()
     if target_mode in {"", "cpu", "cpu_min", "cpu_max", "local_cpu"}:
         return ""
-    if not settings.GEMINI_API_KEY and not settings.REMOTE_INFERENCE_URL:
+    has_gemini_key = bool(llm_client._resolve_gemini_keys(settings))
+    if not has_gemini_key and not settings.REMOTE_INFERENCE_URL:
         return ""
 
     lang = normalize_language_code(answer_language) or detect_language(query, default="vi")
@@ -1295,7 +1296,7 @@ def _verify_figures_precision_llm(
     if eff_mode in {"cpu_min", "cpu_max", "cpu", "local_cpu"}:
         return None
     settings = get_run_settings()
-    if not settings.GEMINI_API_KEY or not is_gemini_permitted(eff_mode or "gemini", role="writer"):
+    if not llm_client._resolve_gemini_keys(settings) or not is_gemini_permitted(eff_mode or "gemini", role="writer"):
         return None
     if not candidates:
         return []

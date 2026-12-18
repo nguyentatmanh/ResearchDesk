@@ -13,7 +13,7 @@ import time
 from typing import Any, Optional
 import httpx
 
-from core.config import get_run_settings
+from core.config import get_run_settings, is_modal_serverless_url
 from core.task_scheduler import (
     TaskCancelledError,
     cancellable_get,
@@ -327,8 +327,9 @@ def _normalize_worker_capabilities(
 
 
 def probe_kaggle_worker(remote_url: Optional[str] = None, timeout: float = 2.0) -> dict[str, Any]:
-    """Checks if the remote Kaggle GPU Worker (Multi-LoRA or vLLM 32B) is online and ready."""
-    url = (remote_url or get_run_settings().REMOTE_INFERENCE_URL or "").rstrip("/")
+    """Checks if the remote Kaggle / Modal GPU Worker is online and ready."""
+    run_cfg = get_run_settings()
+    url = (remote_url or run_cfg.REMOTE_INFERENCE_URL or "").rstrip("/")
     if not url:
         return {
             "online": False,
@@ -343,9 +344,21 @@ def probe_kaggle_worker(remote_url: Optional[str] = None, timeout: float = 2.0) 
             "capabilities": {},
         }
 
+    effective_timeout = float(timeout)
+    if effective_timeout <= 2.5 and is_modal_serverless_url(url):
+        effective_timeout = max(15.0, float(getattr(run_cfg, "MODAL_HEALTH_TIMEOUT_S", 45) or 45))
+
+    token = (getattr(run_cfg, "REMOTE_INFERENCE_TOKEN", "") or "").strip()
     health_reachable = False
     try:
-        resp = cancellable_get(f"{url}/health", timeout=timeout)
+        if token:
+            resp = cancellable_get(
+                f"{url}/health",
+                timeout=effective_timeout,
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        else:
+            resp = cancellable_get(f"{url}/health", timeout=effective_timeout)
         health_reachable = True
         if resp.status_code == 200:
             content_type = resp.headers.get("content-type", "").lower()
@@ -621,7 +634,9 @@ def _execute_capability_probe(
     ollama_info = probe_ollama_models()
     kaggle_info = probe_kaggle_worker()
 
-    # Check remaining Gemini quota today
+    # Check remaining Gemini quota today (bypass server counter when BYOK is active)
+    byok_active = bool(getattr(settings, "BYOK_ACTIVE", False))
+    force_qwen = bool(getattr(settings, "FORCE_QWEN_FALLBACK", False))
     gemini_used_today = 0
     try:
         from core.db import get_daily_api_usage
@@ -630,17 +645,30 @@ def _execute_capability_probe(
     except Exception:
         pass
 
-    gemini_quota_ok = gemini_ready and (gemini_used_today < 1480)
+    if force_qwen:
+        gemini_quota_ok = False
+        status_label = "quota_qwen_fallback"
+    elif byok_active:
+        gemini_quota_ok = gemini_ready
+        status_label = "byok_ready" if gemini_quota_ok else "api_key_missing"
+    else:
+        gemini_quota_ok = gemini_ready and (gemini_used_today < 1480)
+        status_label = "unverified_offline" if gemini_quota_ok else ("quota_exhausted" if gemini_ready else "api_key_missing")
+
     gemini_access: dict[str, Any] = {
         "ok": gemini_quota_ok,
-        "status": "unverified_offline" if gemini_quota_ok else ("quota_exhausted" if gemini_ready else "api_key_missing"),
+        "status": status_label,
         "model": default_model,
         "http_status": None,
         "detail": "",
     }
     if gemini_quota_ok and do_live_probe:
+        probe_key = (settings.GEMINI_API_KEY or "").strip()
+        if not probe_key and not byok_active:
+            raw_pool = (getattr(settings, "GEMINI_API_KEYS", "") or "").strip()
+            probe_key = next((k.strip() for k in raw_pool.split(",") if k.strip()), "")
         gemini_access = probe_gemini_model_access(
-            settings.GEMINI_API_KEY,
+            probe_key,
             default_model,
             force_refresh=force_refresh,
         )
@@ -721,14 +749,29 @@ def probe_all_capabilities(force_refresh: bool = False, *, live_gemini_probe: bo
     raise_if_task_cancelled("probe_all_capabilities_entry")
 
     settings = get_run_settings()
-    gemini_ready = bool(settings.GEMINI_API_KEY and len(settings.GEMINI_API_KEY.strip()) > 10)
+    byok_active = bool(getattr(settings, "BYOK_ACTIVE", False))
+    force_qwen = bool(getattr(settings, "FORCE_QWEN_FALLBACK", False))
+    has_primary_key = bool(settings.GEMINI_API_KEY and len(settings.GEMINI_API_KEY.strip()) > 10)
+    has_pool_key = (not byok_active) and any(
+        len(k.strip()) > 10 for k in (getattr(settings, "GEMINI_API_KEYS", "") or "").split(",") if k.strip()
+    )
+    gemini_ready = (not force_qwen) and (has_primary_key or has_pool_key)
     do_live_probe = (
         live_gemini_probe
         if live_gemini_probe is not None
         else os.getenv("GEMINI_LIVE_PROBE_ENABLED", "false").strip().lower() in {"true", "1", "yes"}
     )
     default_model = getattr(settings, "DEFAULT_LLM_MODEL", "") or ""
-    key = (settings.LOCAL_CPU_URL, settings.LOCAL_CPU_MODEL, settings.REMOTE_INFERENCE_URL, gemini_ready, default_model, do_live_probe)
+    key = (
+        settings.LOCAL_CPU_URL,
+        settings.LOCAL_CPU_MODEL,
+        settings.REMOTE_INFERENCE_URL,
+        gemini_ready,
+        default_model,
+        do_live_probe,
+        byok_active,
+        force_qwen,
+    )
 
     while True:
         is_leader = False
@@ -739,7 +782,14 @@ def probe_all_capabilities(force_refresh: bool = False, *, live_gemini_probe: bo
             now = time.monotonic()
             cached = _PROBE_CACHE
             same_key_cached = cached if (cached is not None and cached[0] == key) else None
-            if not force_refresh and same_key_cached is not None and (now - same_key_cached[1]) < 45.0:
+            cache_ttl = 45.0
+            if (
+                same_key_cached is not None
+                and is_modal_serverless_url(settings.REMOTE_INFERENCE_URL)
+                and not bool((same_key_cached[2].get("gpu_finetune") or {}).get("online"))
+            ):
+                cache_ttl = 5.0
+            if not force_refresh and same_key_cached is not None and (now - same_key_cached[1]) < cache_ttl:
                 return same_key_cached[2]
 
             existing_in_flight = _PROBE_IN_FLIGHT.get(key)

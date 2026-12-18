@@ -162,12 +162,15 @@ def is_gemini_permitted(execution_mode: Optional[str], *, role: str = "") -> boo
     Single centralized policy check governing whether any Gemini API call is allowed.
     Enforces:
       1. Execution-mode isolation (single local/GPU modes never call Gemini).
-      2. HYBRID_PROVIDER_PROFILE=local_only zero-Gemini mode.
-      3. STRICT_LOCAL_ROLES invariant in hybrid mode (embedding, reranker, fact_checker, citation_audit
+      2. Per-run FORCE_QWEN_FALLBACK quota override (routes cleanly to Modal Qwen3-14B).
+      3. HYBRID_PROVIDER_PROFILE=local_only zero-Gemini mode.
+      4. STRICT_LOCAL_ROLES invariant in hybrid mode (embedding, reranker, fact_checker, citation_audit
          never route to Gemini).
     """
     mode = _clean(execution_mode) or "cpu_min"
     role_key = _clean(role)
+    if bool(getattr(get_run_settings(), "FORCE_QWEN_FALLBACK", False)):
+        return False
     if not is_provider_allowed("gemini", mode):
         return False
     if mode in {"hybrid", "auto", "optimal"}:
@@ -302,7 +305,8 @@ class HybridProviderRouter:
         profile = _clean(getattr(settings, "HYBRID_PROVIDER_PROFILE", "auto")) or "auto"
         policy = load_hybrid_provider_policy(policy_overrides)
 
-        gemini_online = bool(caps.get("gemini", {}).get("online"))
+        force_qwen = bool(getattr(settings, "FORCE_QWEN_FALLBACK", False))
+        gemini_online = (not force_qwen) and bool(caps.get("gemini", {}).get("online"))
         gpu_ft_caps = caps.get("gpu_finetune") if isinstance(caps.get("gpu_finetune"), Mapping) else {}
         gpu_ft_online = self._gpu_ft_supports_role(gpu_ft_caps, role_key)
         gpu_max_online = bool(caps.get("kaggle_max", {}).get("online") and caps.get("kaggle_max", {}).get("has_vllm_32b"))
