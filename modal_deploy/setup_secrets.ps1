@@ -30,6 +30,9 @@ $allGeminiKeys = $keyList -join ","
 $remoteUrl = Read-Host "2. Nhap REMOTE_INFERENCE_URL cua GPU SpecialistGateway (bo trong neu chua deploy GPU, co the chay lai sau)"
 $remoteUrl = $remoteUrl.Trim().TrimEnd("/")
 
+$remoteEmbedUrl = Read-Host "2b. (Tuy chon) Nhap REMOTE_EMBEDDING_URL cua Container 1 EmbeddingWorker de tranh cold-start Gateway khi chi embed (Enter de bo qua)"
+$remoteEmbedUrl = $remoteEmbedUrl.Trim().TrimEnd("/")
+
 $remoteTok = Read-Host "3. Nhap REMOTE_INFERENCE_TOKEN bao ve GPU L4 (Enter de tu dong sinh token ngau nhien an toan)"
 if (-not $remoteTok.Trim()) {
     $remoteTok = New-RandomToken 24
@@ -74,6 +77,7 @@ $pairs = @(
     "DEFAULT_LLM_MODEL=$($defaultGeminiModel.Trim())",
     "FALLBACK_LLM_MODEL=gemini-2.5-flash-lite",
     "REMOTE_INFERENCE_URL=$remoteUrl",
+    "REMOTE_EMBEDDING_URL=$remoteEmbedUrl",
     "REMOTE_INFERENCE_TOKEN=$($remoteTok.Trim())",
     "APP_PUBLIC_DEMO_MODE=$publicDemoMode",
     "APP_AUTH_PASSWORD=$($authPassword.Trim())",
@@ -88,6 +92,8 @@ $pairs = @(
     "HYBRID_PROVIDER_PROFILE=gemini_first",
     "PLANNER_LLM_HIGH_COMPLEXITY_ONLY=true",
     "MODAL_REMOTE_LAYOUT_ENABLED=false",
+    "FIGURE_VISION_PROVIDER=auto",
+    "FIGURE_OCR_LANGUAGE=eng+vie",
     "EMBEDDING_MODEL=Qwen/Qwen3-Embedding-8B"
 )
 
