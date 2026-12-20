@@ -112,6 +112,7 @@ class GeminiRetrievalAgent(BaseAgent):
             retry_count=retry_count,
             focused=focused,
             http_client=llm_client.http_client,
+            existing_scope=state.get("retrieval_scope"),
             config=HybridRetrievalConfig(
                 alpha=alpha,
                 top_k=top_k,
@@ -146,7 +147,7 @@ class GeminiRetrievalAgent(BaseAgent):
             },
         )
 
-        return {
+        out: dict[str, Any] = {
             "sub_queries": pipe_res.search_queries,
             "required_entities": required_entities,
             "alpha": alpha,
@@ -157,3 +158,12 @@ class GeminiRetrievalAgent(BaseAgent):
             "document_schema": merge_retrieval_telemetry_into_schema(state, scope, pipe_res.retrieval_coverage),
             "reasoning_trace": [trace],
         }
+        if pipe_res.retrieval_scope is not None:
+            out["retrieval_scope"] = pipe_res.retrieval_scope.to_state_dict()
+            if not pipe_res.retrieval_scope.scope_valid:
+                out["answer"] = pipe_res.retrieval_scope.format_user_message(
+                    language=str(state.get("answer_language") or "")
+                )
+        if pipe_res.answer_status:
+            out["answer_status"] = pipe_res.answer_status
+        return out

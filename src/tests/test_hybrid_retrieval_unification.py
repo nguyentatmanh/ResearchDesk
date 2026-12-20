@@ -316,9 +316,9 @@ def test_gpu_max_uses_bge_m3_dense_and_guarded_rerank_with_503_fallback(tmp_path
         monkeypatch.setattr(llm_client, "http_client", client)
         agent = GPUMaxRetrievalAgent()
         out = agent.run({
-            "query": "What is the Page 5 calibration accuracy 75.5%?",
+            "query": "What is the quantum routing calibration accuracy 75.5%?",
             "pdf_paths": [str(pdf)],
-            "sub_queries": ["Page 5 calibration accuracy 75.5%"],
+            "sub_queries": ["quantum routing calibration accuracy 75.5%"],
             "document_schema": {"planner_source": "deterministic"},
             "top_k": 5,
         })
@@ -333,16 +333,17 @@ def test_gpu_max_uses_bge_m3_dense_and_guarded_rerank_with_503_fallback(tmp_path
     with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(503))) as err_client, use_run_config(cfg):
         monkeypatch.setattr(llm_client, "http_client", err_client)
         fb = GPUMaxRetrievalAgent().run({
-            "query": "What is the Page 5 calibration accuracy 75.5%?",
+            "query": "What is the quantum routing calibration accuracy 75.5%?",
             "pdf_paths": [str(pdf)],
-            "sub_queries": ["Page 5 calibration accuracy 75.5%"],
+            "sub_queries": ["quantum routing calibration accuracy 75.5%"],
             "document_schema": {"planner_source": "deterministic"},
             "top_k": 5,
         })
     fb_details = fb["reasoning_trace"][-1]["details"]
     assert fb_details["strategy_used"] == "sparse"
     assert fb_details["dense"]["status"] == "fallback"
-    assert fb_details["rerank"]["status"] == "skipped"
+    assert fb_details["rerank"]["status"] == "fallback"
+    assert fb_details["rerank"]["reason"] == "reranker_http_503"
     assert fb["retrieved_docs"]
 
 

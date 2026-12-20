@@ -21,6 +21,7 @@ from agents.agent1_retrieval.tools.fts5_search import SQLiteFTS5Searcher
 from agents.agent1_retrieval.tools.hybrid import reciprocal_rank_fusion
 from agents.agent1_retrieval.tools.hybrid_pipeline import (
     append_seen_chunks,
+    scoped_seen_chunks,
     ensure_chunk_score_and_hash,
     extract_seen_chunk_ids,
     merge_retrieval_telemetry_into_schema,
@@ -204,17 +205,51 @@ class CPUMinRetrievalAgent(BaseAgent):
         queries = state.get("sub_queries") or [query]
         top_k = max(len(plan.paths), min(int(state.get("top_k") or 8), 10))
         # Parse PDFs before starting the parallel search tasks.
+        from core.retrieval_scope import build_retrieval_scope
+
         budget = get_comparison_budget()
         chunks_by_path = {}
+        all_comp_chunks: list[dict[str, Any]] = []
         for path in plan.paths:
             if budget:
                 budget.remaining()
-            chunks_by_path[path] = load_or_parse_selected_pdf(path) if os.path.isfile(path) else []
+            parsed_doc_chunks = load_or_parse_selected_pdf(path) if os.path.isfile(path) else []
+            chunks_by_path[path] = parsed_doc_chunks
+            all_comp_chunks.extend(parsed_doc_chunks)
+
+        r_scope = build_retrieval_scope(
+            str(state.get("resolved_query") or query).strip() or query,
+            all_comp_chunks,
+            pdf_paths=list(plan.paths),
+            existing_scope=state.get("retrieval_scope"),
+        )
+        if not r_scope.scope_valid:
+            trace = self.log_action(
+                "cpu_min_comparison_retrieval_scope_invalid",
+                {
+                    "engine": "RetrievalScope_Guard",
+                    "reason": r_scope.scope_error_code,
+                    "requested_pages": list(r_scope.requested_pages),
+                    "docs_scoped": len(plan.paths),
+                },
+            )
+            return {
+                "retrieved_docs": [],
+                "seen_chunks": [],
+                "source_units": [],
+                "no_new_evidence": True,
+                "tools_used": ["retrieval_scope_guard"],
+                "retrieval_scope": r_scope.to_state_dict(),
+                "answer_status": r_scope.expected_answer_status(),
+                "answer": r_scope.format_user_message(language=str(state.get("answer_language") or "")),
+                "reasoning_trace": [trace],
+            }
 
         def rank_document(path):
             if budget:
                 budget.remaining()
-            chunks = chunks_by_path[path]
+            # Enforce the document boundary before the comparison reader sees a ranking.
+            chunks = r_scope.filter_chunks(chunks_by_path[path])
             if not chunks:
                 return []
             fts = SQLiteFTS5Searcher()
@@ -224,22 +259,24 @@ class CPUMinRetrievalAgent(BaseAgent):
                 bm25.fit(chunks)
                 if budget:
                     budget.remaining()
-                return self._search_index(queries, fts, bm25, top_k=top_k)
+                hits = self._search_index(queries, fts, bm25, top_k=top_k)
+                return r_scope.filter_chunks(hits)
             finally:
                 fts.close()
 
         retry_count = state.get("retry_count", 0)
         result = run_coro_sync(compare_documents(plan, rank_document, reader, top_k, retry_count=retry_count))
-        ranked = result["retrieved_docs"]
-        if not ranked:
-            return result
-
-        seen = state.get("seen_chunks") or []
-        seen_ids = {item["id"] for item in seen if isinstance(item, dict) and "id" in item}
+        ranked = r_scope.filter_chunks(result["retrieved_docs"])
+        seen = scoped_seen_chunks(state.get("seen_chunks") or [], r_scope, all_comp_chunks)
+        seen_ids = extract_seen_chunk_ids(seen)
         new = [item for item in ranked if item.get("id") not in seen_ids]
         return {
-            **result, "seen_chunks": [*seen, *new],
+            **result,
+            "retrieved_docs": ranked,
+            "source_units": r_scope.filter_chunks(result.get("source_units") or []),
+            "seen_chunks": [*seen, *new],
             "no_new_evidence": bool(retry_count and not new),
+            "retrieval_scope": r_scope.to_state_dict(),
         }
 
     def run(
@@ -301,7 +338,83 @@ class CPUMinRetrievalAgent(BaseAgent):
         schedules = []
         effective_q = str(state.get("resolved_query") or clean_q).strip() or clean_q
 
+        # 1.5 Enforce canonical RetrievalScope across all cpu_min tool paths (summary, search, rescue, fallback)
+        from core.retrieval_scope import build_retrieval_scope
+
+        r_scope = build_retrieval_scope(
+            effective_q,
+            active_pool,
+            pdf_paths=pdf_paths,
+            existing_scope=state.get("retrieval_scope"),
+        )
+        if not r_scope.scope_valid:
+            empty_cov = evaluate_retrieval_coverage(
+                effective_q, [], required_entities=required_entities, pdf_paths=pdf_paths
+            )
+            trace = self.log_action(
+                "cpu_min_agentic_retrieval_completed",
+                {
+                    "engine": "RetrievalScope_Guard",
+                    "strategy_used": "sparse",
+                    "fallback_chain": [{"stage": "scope", "reason": r_scope.scope_error_code}],
+                    "alpha": alpha,
+                    "tools_used": ["retrieval_scope_guard"],
+                    "top_k": top_k,
+                    "docs_scoped": len(pdf_paths),
+                    "scoped_to_selected_pdf": bool(scope["is_pdf_scoped"]),
+                    "retrieval_scope": scope_meta,
+                    "retrieval_coverage": empty_cov,
+                    "coverage_rescue_applied": False,
+                    "is_summary_query": is_summary_query,
+                    "cross_lingual_queries": [],
+                    "dense": {"status": "disabled"},
+                    "rerank": {"status": "disabled"},
+                    "retrieved_count": 0,
+                    "total_seen": len(seen_chunks),
+                },
+            )
+            return {
+                "sub_queries": sub_queries,
+                "required_entities": required_entities,
+                "alpha": alpha,
+                "retrieved_docs": [],
+                "seen_chunks": [],
+                "no_new_evidence": True,
+                "tools_used": ["retrieval_scope_guard"],
+                "retrieval_scope": r_scope.to_state_dict(),
+                "answer_status": r_scope.expected_answer_status(),
+                "answer": r_scope.format_user_message(language=str(state.get("answer_language") or "")),
+                "document_schema": merge_retrieval_telemetry_into_schema(state, scope, empty_cov),
+                "reasoning_trace": [*schedules, trace],
+            }
+
+        scope_constrains = bool(
+            r_scope.strict_page_scope or r_scope.document_ids or r_scope.document_hashes or not r_scope.scope_valid
+        )
+        scoped_pool = r_scope.filter_chunks(active_pool) if scope_constrains else active_pool
+        active_pool = scoped_pool
+        if scope_constrains:
+            seen_chunks = scoped_seen_chunks(seen_chunks, r_scope, scoped_pool)
+
         def search(queries, limit, stage):
+            if r_scope.strict_page_scope:
+                raw_hits = self._search_index(
+                    queries,
+                    active_fts,
+                    active_bm25,
+                    top_k=max(limit * 3, len(scoped_pool)),
+                    primary_query=effective_q,
+                    alpha=alpha,
+                )
+                filtered = r_scope.filter_chunks(raw_hits)
+                if not filtered:
+                    filtered = list(scoped_pool)
+                seen_h = {d.get("id") for d in filtered}
+                for sc in scoped_pool:
+                    if sc.get("id") not in seen_h:
+                        filtered.append(sc)
+                        seen_h.add(sc.get("id"))
+                return filtered[:limit]
             if parallel_search:
                 ranking, event = asyncio.run(
                     self._scheduled_search(
@@ -479,13 +592,14 @@ class CPUMinRetrievalAgent(BaseAgent):
         results = tool_ctx["results"]
 
         # Shared math equation & enumeration continuation rescue when non-summary search succeeded
-        if results and active_pool and not is_summary_query:
+        if results and active_pool and not is_summary_query and not r_scope.strict_page_scope:
             results, _ = rescue_math_equations_and_list_continuations(
                 tool_ctx["boost_q"],
                 active_pool,
                 results,
                 seen_ids=extract_seen_chunk_ids(seen_chunks),
                 top_k=top_k,
+                retrieval_scope=r_scope,
             )
             results = boost_entities_tables_and_equations(tool_ctx["boost_q"], results, required_entities, top_k)
 
@@ -493,6 +607,7 @@ class CPUMinRetrievalAgent(BaseAgent):
         if not results and active_pool and is_summary_query:
             results = active_pool[: min(top_k, len(active_pool))]
 
+        results = r_scope.filter_chunks(results)
         results = [
             ensure_chunk_score_and_hash(d, fallback_score=round(1.0 / (60 + idx + 1), 5))
             for idx, d in enumerate(results)
@@ -504,6 +619,7 @@ class CPUMinRetrievalAgent(BaseAgent):
         no_new_evidence = len(fresh_docs) == 0 and retry_count > 0
         if not fresh_docs and results:
             fresh_docs = results[: max(top_k, 10)]
+        fresh_docs = r_scope.filter_chunks(fresh_docs)
 
         all_seen = append_seen_chunks(seen_chunks, fresh_docs)
         coverage = evaluate_retrieval_coverage(
@@ -544,6 +660,7 @@ class CPUMinRetrievalAgent(BaseAgent):
             "seen_chunks": all_seen,
             "no_new_evidence": no_new_evidence,
             "tools_used": tool_loop["tools_used"],
+            "retrieval_scope": r_scope.to_state_dict(),
             "document_schema": merge_retrieval_telemetry_into_schema(state, scope, coverage),
             "reasoning_trace": [*schedules, trace],
         }

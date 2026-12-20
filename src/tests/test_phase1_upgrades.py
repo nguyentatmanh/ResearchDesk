@@ -202,7 +202,7 @@ def test_hybrid_retrieval_uses_kaggle_dense_and_guarded_rerank_with_fallback(tmp
 
     agent = HybridRetrievalAgent()
     result = agent.run({
-        "query": "What is the routing metric on Page 5?",
+        "query": "What is the routing metric across the calibration study?",
         "pdf_path": str(pdf),
         "pdf_paths": [str(pdf)],
         "top_k": 5,
@@ -219,14 +219,15 @@ def test_hybrid_retrieval_uses_kaggle_dense_and_guarded_rerank_with_fallback(tmp
 
     monkeypatch.setattr(llm_client, "http_client", httpx.Client(transport=httpx.MockTransport(failing_handler)))
     fallback_res = agent.run({
-        "query": "What is the routing metric on Page 5?",
+        "query": "What is the routing metric across the calibration study?",
         "pdf_path": str(pdf),
         "pdf_paths": [str(pdf)],
         "top_k": 5,
     })
     fb_details = fallback_res["reasoning_trace"][-1]["details"]
     assert fb_details["dense"]["status"] == "fallback"
-    assert fb_details["rerank"]["status"] == "skipped"
+    assert fb_details["rerank"]["status"] == "fallback"
+    assert fb_details["rerank"]["reason"] == "reranker_http_503"
     assert fallback_res["retrieved_docs"]
 
 

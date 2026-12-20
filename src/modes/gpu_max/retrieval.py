@@ -134,7 +134,9 @@ class GPUMaxRetrievalAgent(BaseAgent):
         #    Structural Anchor/Math/List Rescue + Page Diversity + Guarded Reranker + Entity/Numeric Coverage)
         effective_q = str(state.get("resolved_query") or query).strip() or query
         focused = is_focused_retrieval(state)
-        has_remote = bool(self.settings.REMOTE_INFERENCE_URL)
+        dedicated_embed_url = str(getattr(self.settings, "REMOTE_EMBEDDING_URL", "") or "").strip()
+        has_embed_url = bool(dedicated_embed_url or self.settings.REMOTE_INFERENCE_URL)
+        has_rerank_url = bool(self.settings.REMOTE_INFERENCE_URL)
         pipe_res = run_unified_hybrid_retrieval(
             query=query,
             effective_query=effective_q,
@@ -149,12 +151,13 @@ class GPUMaxRetrievalAgent(BaseAgent):
             focused=focused,
             http_client=llm_client.http_client,
             dense_retriever=self.dense,
+            existing_scope=state.get("retrieval_scope"),
             config=HybridRetrievalConfig(
                 alpha=alpha,
                 top_k=top_k,
-                enable_kaggle_dense=bool(self.enable_dense and has_remote),
+                enable_kaggle_dense=bool(self.enable_dense and has_embed_url),
                 enable_gemini_dense=False,
-                enable_rerank=bool(self.enable_rerank and has_remote),
+                enable_rerank=bool(self.enable_rerank and has_rerank_url),
                 rerank_keep_prefix=self.rerank_keep_prefix,
                 page_diverse=True,
                 enable_anchor_rescue=True,
@@ -186,7 +189,7 @@ class GPUMaxRetrievalAgent(BaseAgent):
             },
         )
 
-        return {
+        out: dict[str, Any] = {
             "sub_queries": sub_queries,
             "required_entities": required_entities,
             "alpha": alpha,
@@ -197,5 +200,14 @@ class GPUMaxRetrievalAgent(BaseAgent):
             "document_schema": merge_retrieval_telemetry_into_schema(state, scope, pipe_res.retrieval_coverage),
             "reasoning_trace": [trace],
         }
+        if pipe_res.retrieval_scope is not None:
+            out["retrieval_scope"] = pipe_res.retrieval_scope.to_state_dict()
+            if not pipe_res.retrieval_scope.scope_valid:
+                out["answer"] = pipe_res.retrieval_scope.format_user_message(
+                    language=str(state.get("answer_language") or "")
+                )
+        if pipe_res.answer_status:
+            out["answer_status"] = pipe_res.answer_status
+        return out
 
 

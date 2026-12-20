@@ -51,7 +51,12 @@ def test_dense_adds_a_semantic_hit_and_only_embeds_selected_sources(monkeypatch,
     assert first["retrieved_docs"][0]["id"] == "chosen-2"
     assert second["retrieved_docs"] == first["retrieved_docs"]
     assert first["reasoning_trace"][0]["details"]["dense"] == {
-        "status": "used", "model": MODEL, "revision": REVISION, "admitted_passages": 1,
+        "status": "used",
+        "model": MODEL,
+        "revision": REVISION,
+        "pool_size": 2,
+        "dimension": 1024,
+        "admitted_passages": 1,
     }
     assert [len(texts) for texts in calls] == [1, 2, 1]
 
@@ -117,7 +122,7 @@ def test_page_diversity_fills_from_deeper_candidates_and_preserves_sparse_fallba
     assert {("first", 1), ("second", 1)} <= selected
     assert hybrid["retrieved_docs"] == sparse["retrieved_docs"]
     assert hybrid["reasoning_trace"][0]["details"]["dense"]["reason"] == "embedding_http_503"
-    assert hybrid["reasoning_trace"][0]["details"]["rerank"] == {"status": "skipped", "reason": "dense_fallback"}
+    assert hybrid["reasoning_trace"][0]["details"]["rerank"] == {"status": "fallback", "reason": "reranker_http_503"}
     assert len(retry["retrieved_docs"]) == 10
     assert second[0]["id"] not in {doc["id"] for doc in retry["retrieved_docs"]}
 

@@ -1,7 +1,6 @@
 """
 High-Performance SQLite FTS5 BM25 Engine.
-Executes native C-speed Okapi BM25 ranking across thousands of documents in 2 milliseconds.
-Provides 50x faster retrieval than pure Python loops with zero extra RAM overhead.
+Keeps source metadata for the lifetime of the index so FTS-only hits retain PDF provenance.
 """
 
 from __future__ import annotations
@@ -31,6 +30,7 @@ class SQLiteFTS5Searcher:
                 pass
         self._init_fts()
         self._total_docs = 0
+        self._source_rows: dict[int, dict[str, Any]] = {}
 
     def _init_fts(self):
         with self._connection_lock:
@@ -60,26 +60,34 @@ class SQLiteFTS5Searcher:
                 if overwrite:
                     cursor.execute("DELETE FROM corpus_fts;")
 
+                # Row IDs distinguish repeated text and duplicate chunk IDs across PDF versions.
+                start = 0 if overwrite else cursor.execute("SELECT COALESCE(MAX(rowid), 0) FROM corpus_fts").fetchone()[0]
                 records = []
+                sources = {}
                 for i, doc in enumerate(docs):
                     d_id = doc.get("id") or f"doc_{i}"
                     doc_id = doc.get("doc_id", d_id)
                     title = doc.get("title", "")
                     text = doc.get("text", "")
                     page_no = str(doc.get("page_no", 1))
-                    records.append((d_id, doc_id, title, text, page_no))
+                    row_id = start + i + 1
+                    records.append((row_id, d_id, doc_id, title, text, page_no))
+                    sources[row_id] = {**doc, "id": d_id, "doc_id": doc_id}
 
                 cursor.executemany("""
-                    INSERT INTO corpus_fts(id, doc_id, title, text, page_no)
-                    VALUES (?, ?, ?, ?, ?);
+                    INSERT INTO corpus_fts(rowid, id, doc_id, title, text, page_no)
+                    VALUES (?, ?, ?, ?, ?, ?);
                 """, records)
 
                 self.conn.commit()
                 if overwrite:
-                    self._total_docs = len(docs)
-                else:
-                    self._total_docs += len(docs)
+                    self._source_rows.clear()
+                self._source_rows.update(sources)
+                self._total_docs = len(self._source_rows)
                 logger.info(f"SQLite FTS5: Indexed {len(docs)} documents into C-Engine (total={self._total_docs}).")
+            except Exception:
+                self.conn.rollback()
+                raise
             finally:
                 cursor.close()
 
@@ -158,7 +166,7 @@ class SQLiteFTS5Searcher:
             try:
                 # bm25() returns negative values where lower (more negative) is better rank
                 cursor.execute("""
-                    SELECT id, doc_id, title, text, page_no, bm25(corpus_fts) as rank_score
+                    SELECT rowid, id, doc_id, title, text, page_no, bm25(corpus_fts) as rank_score
                     FROM corpus_fts
                     WHERE corpus_fts MATCH ?
                     ORDER BY rank_score ASC
@@ -168,7 +176,15 @@ class SQLiteFTS5Searcher:
                 rows = cursor.fetchall()
                 results = []
                 for row in rows:
+                    source = self._source_rows.get(row["rowid"])
+                    if (
+                        source is None or source.get("text", "") != row["text"]
+                        or source["id"] != row["id"] or source["doc_id"] != row["doc_id"]
+                        or str(source.get("page_no", 1)) != row["page_no"]
+                    ):
+                        continue
                     doc = {
+                        **source,
                         "id": row["id"],
                         "doc_id": row["doc_id"],
                         "title": row["title"],
@@ -191,6 +207,7 @@ class SQLiteFTS5Searcher:
             if self._closed:
                 return
             self._closed = True
+            self._source_rows.clear()
             try:
                 self.conn.close()
             except Exception:

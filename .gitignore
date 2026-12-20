@@ -12,7 +12,11 @@ Thumbs.db
 
 # Local SQLite runtime databases
 src/data/*.db
+src/data/*.db-*
+src/data/**/*.db
+src/data/**/*.db-*
 src/data/*.sqlite*
+src/data/**/*.sqlite*
 src/*.db
 *.zip
 

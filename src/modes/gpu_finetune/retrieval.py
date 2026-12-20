@@ -191,6 +191,7 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
             focused=focused,
             http_client=llm_client.http_client,
             dense_retriever=self.dense,
+            existing_scope=state.get("retrieval_scope"),
             config=HybridRetrievalConfig(
                 alpha=alpha,
                 top_k=top_k,
@@ -230,7 +231,7 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
             },
         )
 
-        return {
+        out: dict[str, Any] = {
             "retrieved_docs": pipe_res.retrieved_docs,
             "sub_queries": sub_queries,
             "required_entities": required_entities,
@@ -242,3 +243,12 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
             "document_schema": merge_retrieval_telemetry_into_schema(state, scope, pipe_res.retrieval_coverage),
             "reasoning_trace": [trace],
         }
+        if pipe_res.retrieval_scope is not None:
+            out["retrieval_scope"] = pipe_res.retrieval_scope.to_state_dict()
+            if not pipe_res.retrieval_scope.scope_valid:
+                out["answer"] = pipe_res.retrieval_scope.format_user_message(
+                    language=str(state.get("answer_language") or "")
+                )
+        if pipe_res.answer_status:
+            out["answer_status"] = pipe_res.answer_status
+        return out

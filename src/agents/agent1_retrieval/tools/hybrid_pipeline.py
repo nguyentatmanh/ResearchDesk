@@ -40,6 +40,7 @@ from agents.agent1_retrieval.tools.semantic_pipeline import (
     rescue_math_equations_and_list_continuations,
     rescue_structural_anchors,
 )
+from core.retrieval_scope import RetrievalScope, build_retrieval_scope
 from core.state import compute_context_hash
 from core.task_scheduler import raise_if_task_cancelled
 
@@ -86,6 +87,8 @@ class UnifiedRetrievalResult:
     rescued_anchor_count: int = 0
     rescued_coverage_count: int = 0
     tools_used: list[str] = field(default_factory=list)
+    retrieval_scope: RetrievalScope | None = None
+    answer_status: str | None = None
 
 
 def extract_seen_chunk_ids(seen_chunks: Iterable[Any] | None) -> set[Any]:
@@ -99,6 +102,28 @@ def extract_seen_chunk_ids(seen_chunks: Iterable[Any] | None) -> set[Any]:
         elif isinstance(item, str) and item.strip():
             ids.add(item.strip())
     return ids
+
+
+def scoped_seen_chunks(
+    seen: Iterable[Any], scope: RetrievalScope, pool: Iterable[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Restore legacy ID-only entries from eligible chunks without trusting unscoped content."""
+    rows = []
+    by_id = None
+    for item in seen:
+        if isinstance(item, Mapping) and set(item) - {"id", "chunk_id"}:
+            if scope.matches(item):
+                rows.append(dict(item))
+            continue
+        if by_id is None:
+            by_id = {
+                c.get("id") or c.get("chunk_id"): c
+                for c in pool if scope.matches(c)
+            }
+        for cid in extract_seen_chunk_ids([item]):
+            if cid in by_id:
+                rows.append(dict(by_id[cid]))
+    return rows
 
 
 def append_seen_chunks(
@@ -250,15 +275,14 @@ def run_unified_hybrid_retrieval(
     config: HybridRetrievalConfig,
     dense_retriever: RemoteDenseRetriever | None = None,
     sparse_search_fn: Callable[[list[str], int], list[dict[str, Any]]] | None = None,
+    existing_scope: Any = None,
 ) -> UnifiedRetrievalResult:
     """
     Canonical Hybrid Retrieval Pipeline used uniformly across all execution modes.
-    Preserves strict fallback equivalence (`dense` fallback -> exact sparse ranking;
-    `rerank` fallback -> exact pre-rerank ranking) while delivering alpha-weighted RRF,
-    dense BGE-M3/Gemini fusion, structural anchor rescue, guarded rerank, and entity/numeric coverage.
+    Enforces strict `RetrievalScope` end-to-end (Sparse -> Dense -> Rerank -> Rescue -> seen_chunks)
+    and preserves strict fallback equivalence.
     """
     top_k = max(1, int(config.top_k))
-    seen_ids = extract_seen_chunk_ids(seen_chunks)
     clean_eff_q = (effective_query or query or "").strip()
     boost_q = (
         " ".join(dict.fromkeys([*sub_queries[:2], clean_eff_q]))
@@ -266,34 +290,63 @@ def run_unified_hybrid_retrieval(
         else clean_eff_q
     )
 
+    # 0. Build and validate canonical RetrievalScope BEFORE any search or fallback
+    r_scope = build_retrieval_scope(
+        clean_eff_q or query,
+        active_pool,
+        pdf_paths=pdf_paths,
+        existing_scope=existing_scope,
+    )
+    if not r_scope.scope_valid:
+        empty_cov = evaluate_retrieval_coverage(
+            boost_q,
+            [],
+            required_entities=required_entities,
+            pdf_paths=pdf_paths,
+        )
+        return UnifiedRetrievalResult(
+            retrieved_docs=[],
+            fresh_docs=[],
+            seen_chunks=[],
+            no_new_evidence=True,
+            search_queries=[clean_eff_q] if clean_eff_q else [],
+            cross_lingual_queries=[],
+            strategy_used="sparse",
+            fallback_chain=[{"stage": "scope", "reason": r_scope.scope_error_code or "invalid_scope"}],
+            dense_trace={"status": "skipped", "reason": r_scope.scope_error_code or "invalid_scope"},
+            rerank_trace={"status": "skipped", "reason": r_scope.scope_error_code or "invalid_scope"},
+            retrieval_coverage=empty_cov,
+            coverage_rescue_applied=False,
+            rescued_anchor_count=0,
+            rescued_coverage_count=0,
+            tools_used=["retrieval_scope_guard"],
+            retrieval_scope=r_scope,
+            answer_status=r_scope.expected_answer_status(),
+        )
+
+    scope_constrains = bool(
+        r_scope.strict_page_scope or r_scope.document_ids or r_scope.document_hashes or not r_scope.scope_valid
+    )
+    scoped_pool = r_scope.filter_chunks(active_pool) if scope_constrains else list(active_pool)
+    if scope_constrains:
+        seen_chunks = scoped_seen_chunks(seen_chunks, r_scope, scoped_pool)
+    seen_ids = extract_seen_chunk_ids(seen_chunks)
+
     # 1. Cross-lingual VI<->EN & structural sub-query bridging
-    bridged = build_cross_lingual_subqueries(clean_eff_q, active_pool)
+    bridged = build_cross_lingual_subqueries(clean_eff_q, scoped_pool)
     search_queries = list(dict.fromkeys([*sub_queries[:4], *bridged]))[:6]
     if not search_queries and clean_eff_q:
         search_queries = [clean_eff_q]
 
     candidate_limit = 2 * top_k if config.page_diverse else top_k
 
-    # 1.5 Explicit page-number targeting (`trang 12`, `page 5`, `trang 12-13`):
-    # When the user explicitly points to specific page(s), lock retrieval onto those target page(s)
-    # (plus any cover-offset printed page matches) so bare page digits never match unrelated pages.
-    explicit_pages = extract_explicit_page_targets(clean_eff_q)
-    explicit_page_chunks = (
-        find_explicit_page_chunks(active_pool, explicit_pages, clean_eff_q, max_chunks=max(top_k, 8))
-        if explicit_pages and active_pool
-        else []
-    )
+    # 1.5 Explicit page-number targeting enforced via canonical `RetrievalScope`:
+    explicit_page_chunks = scoped_pool if r_scope.strict_page_scope else []
     if explicit_page_chunks:
-        allowed_explicit_pages = {
-            int(c.get("page_no") or c.get("page") or 0)
-            for c in explicit_page_chunks
-            if isinstance(c, dict)
-        }
         sparse_fused = [
             ensure_chunk_score_and_hash(c, fallback_score=round(1.0 / (10 + idx + 1), 5))
             for idx, c in enumerate(explicit_page_chunks)
         ]
-        # Merge any same-page hits from sparse search without pulling unrelated pages
         if sparse_search_fn is not None or active_fts is not None or active_bm25 is not None:
             raw_sparse = weighted_sparse_rrf_search(
                 search_queries,
@@ -308,7 +361,7 @@ def run_unified_hybrid_retrieval(
             for item in raw_sparse:
                 if (
                     isinstance(item, dict)
-                    and int(item.get("page_no") or item.get("page") or 0) in allowed_explicit_pages
+                    and r_scope.matches(item)
                     and item.get("id") not in seen_ep_ids
                 ):
                     sparse_fused.append(ensure_chunk_score_and_hash(item))
@@ -324,19 +377,17 @@ def run_unified_hybrid_retrieval(
             top_k=candidate_limit,
             search_fn=sparse_search_fn,
         )
-        if not sparse_fused and active_pool and config.allow_empty_sparse_pool_fallback:
-            # Only fall back to raw pool when dense is disabled or pool is non-empty;
-            # when dense IS enabled, keep `sparse_fused` empty so dense results are ranked cleanly
-            # and `admitted_passages` accurately reflects dense-only admissions.
+        sparse_fused = r_scope.filter_chunks(sparse_fused)
+        if not sparse_fused and scoped_pool and config.allow_empty_sparse_pool_fallback:
             if not (config.enable_kaggle_dense or config.enable_gemini_dense):
-                sparse_fused = [ensure_chunk_score_and_hash(c) for c in active_pool[: min(candidate_limit, len(active_pool))]]
+                sparse_fused = [ensure_chunk_score_and_hash(c) for c in scoped_pool[: min(candidate_limit, len(scoped_pool))]]
 
-    # 3. Structural Table/Theorem Anchor Rescue (before page diversity so structured units win page slots)
+    # 3. Structural Table/Theorem Anchor Rescue (strictly inside scoped_pool)
     rescued_anchor_count = 0
-    if config.enable_anchor_rescue and active_pool:
+    if config.enable_anchor_rescue and scoped_pool:
         anchor_queries = [clean_eff_q, *search_queries]
         sparse_fused, rescued_anchor_count = rescue_structural_anchors(
-            active_pool,
+            scoped_pool,
             anchor_queries,
             sparse_fused,
             seen_ids=seen_ids if focused else set(),
@@ -344,17 +395,18 @@ def run_unified_hybrid_retrieval(
 
     # 4. Bounded 1-shot Local Entity/Numeric Coverage Gap Rescue (before Dense/Rerank; 0 remote calls)
     rescued_coverage_count = 0
-    if config.enable_coverage_rescue and active_pool and sparse_fused and not explicit_page_chunks:
+    if config.enable_coverage_rescue and scoped_pool and sparse_fused and not explicit_page_chunks:
         sparse_fused, rescued_coverage_count = rescue_coverage_gaps(
             boost_q,
             sparse_fused,
-            active_pool,
+            scoped_pool,
             active_fts,
             active_bm25,
             required_entities=required_entities,
             top_k=top_k,
             seen_ids=seen_ids,
         )
+        sparse_fused = r_scope.filter_chunks(sparse_fused)
 
     # Ensure structured units (table/equation/figure/ocr_scan) outrank raw prose dumps on the same page
     if (
@@ -368,26 +420,34 @@ def run_unified_hybrid_retrieval(
         )
 
     # Snapshot sparse context_hashes AFTER local rescues so `admitted_passages` counts ONLY dense-admitted hits
-    sparse_fused = [ensure_chunk_score_and_hash(d) for d in sparse_fused]
+    sparse_fused = [ensure_chunk_score_and_hash(d) for d in r_scope.filter_chunks(sparse_fused)]
     sparse_hashes = {
         str(d.get("context_hash") or d.get("id") or "")
         for d in sparse_fused
         if isinstance(d, dict)
     }
 
-    # 5. Adaptive Dense Fusion (Kaggle BGE-M3/Qwen3 primary, Gemini secondary) + Page Diversity + Guarded Rerank
+    # Track full per-document chunk totals BEFORE page subsetting so PR-06 never marks a single-page
+    # subset as a full-document READY vector index.
+    doc_total_chunks_by_sha: dict[str, int] = {}
+    for ch in active_pool or []:
+        if not isinstance(ch, Mapping):
+            continue
+        if not str(ch.get("text") or "").strip():
+            continue
+        sha_k = str(ch.get("document_sha256") or "").strip().lower()
+        if sha_k:
+            doc_total_chunks_by_sha[sha_k] = doc_total_chunks_by_sha.get(sha_k, 0) + 1
+
+    # 5. Adaptive Dense Fusion + Page Diversity + Guarded Rerank STRICTLY inside `scoped_pool`
     dense_query = clean_eff_q or query
     semantic_top_k = max(top_k + 2, 6) if config.merge_seen_into_output else top_k
-    use_explicit_pool_only = bool(explicit_page_chunks) and not (config.enable_kaggle_dense or config.enable_gemini_dense or config.enable_rerank)
-    effective_keep_prefix = (
-        max(config.rerank_keep_prefix, min(len(explicit_page_chunks), max(1, top_k - 1)))
-        if explicit_page_chunks
-        else config.rerank_keep_prefix
-    )
+    # Never inflate keep_prefix on strict single-page queries; honor configured `rerank_keep_prefix`.
+    effective_keep_prefix = config.rerank_keep_prefix
     fused, dense_trace, rerank_trace = enhance_with_dense_and_rerank(
         dense_query,
         sparse_fused,
-        explicit_page_chunks if use_explicit_pool_only else active_pool,
+        scoped_pool,
         top_k=semantic_top_k,
         http_client=http_client,
         dense_retriever=dense_retriever,
@@ -400,16 +460,19 @@ def run_unified_hybrid_retrieval(
         dense_rrf_k=config.dense_rrf_k,
         seen_ids=seen_ids,
         include_backend=config.include_dense_backend_in_trace,
+        doc_total_chunks_by_sha=doc_total_chunks_by_sha,
     )
+    fused = r_scope.filter_chunks(fused)
 
-    # 6. Post-semantic Math Equation & Enumeration Continuation Rescue (when dense/rerank didn't strictly pin)
-    if config.enable_math_and_list_rescue and active_pool and fused and not explicit_page_chunks:
+    # 6. Post-semantic Math Equation & Enumeration Continuation Rescue (strictly respecting RetrievalScope)
+    if config.enable_math_and_list_rescue and scoped_pool and fused and not explicit_page_chunks:
         fused, math_list_added = rescue_math_equations_and_list_continuations(
             boost_q,
-            active_pool,
+            scoped_pool,
             fused,
             seen_ids=seen_ids,
             top_k=top_k,
+            retrieval_scope=r_scope,
         )
         rescued_anchor_count += math_list_added
 
@@ -419,16 +482,15 @@ def run_unified_hybrid_retrieval(
             boost_limit = max(top_k, len(fused[: top_k + 3])) if config.merge_seen_into_output else top_k
             fused = boost_entities_tables_and_equations(boost_q, fused, required_entities, boost_limit)
         elif rescued_anchor_count > 0 and config.merge_seen_into_output:
-            # Keep dense-admitted passages while ensuring rescued anchors remain within budget
             fused = fused[: max(top_k + 3, top_k)]
 
     # Normalize score & context_hash on every surviving candidate (rank-aware fallback score)
     fused = [
         ensure_chunk_score_and_hash(d, fallback_score=round(1.0 / (60 + idx + 1), 5))
-        for idx, d in enumerate(fused)
+        for idx, d in enumerate(r_scope.filter_chunks(fused))
     ]
 
-    # 8. Deduplicate against seen_chunks & compute no_new_evidence
+    # 8. Deduplicate against seen_chunks & filter merged `seen_chunks` strictly by `RetrievalScope`
     fresh_docs = [d for d in fused if d.get("id") not in seen_ids]
     no_new_evidence = len(fresh_docs) == 0 and retry_count > 0
 
@@ -436,13 +498,19 @@ def run_unified_hybrid_retrieval(
         out_docs = list(fresh_docs) if fresh_docs else list(fused[:top_k])
         existing_out_ids = {d.get("id") for d in out_docs}
         for sc in seen_chunks:
-            if isinstance(sc, Mapping) and sc.get("id") not in existing_out_ids:
+            if (
+                isinstance(sc, Mapping)
+                and sc.get("id") not in existing_out_ids
+                and r_scope.matches(sc)
+            ):
                 out_docs.append(ensure_chunk_score_and_hash(dict(sc)))
                 existing_out_ids.add(sc.get("id"))
         cap = config.max_output_docs if config.max_output_docs is not None else (top_k + 4)
         final_docs = out_docs[:cap]
     else:
         final_docs = fresh_docs[:top_k] if fresh_docs else fused[:top_k]
+
+    final_docs = r_scope.filter_chunks(final_docs)
 
     # Recompute exact `admitted_passages` on final delivered docs when Dense succeeded
     if dense_trace.get("status") == "used":
@@ -488,4 +556,6 @@ def run_unified_hybrid_retrieval(
         rescued_anchor_count=rescued_anchor_count,
         rescued_coverage_count=rescued_coverage_count,
         tools_used=tools_used,
+        retrieval_scope=r_scope,
+        answer_status=r_scope.expected_answer_status(),
     )

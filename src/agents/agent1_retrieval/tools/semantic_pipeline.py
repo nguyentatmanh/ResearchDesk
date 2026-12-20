@@ -29,6 +29,11 @@ from agents.agent1_retrieval.tools.remote_dense import (
     RemoteDenseRetriever,
 )
 from agents.agent1_retrieval.tools.remote_rerank import MAX_CANDIDATES, RerankError, rerank_passages
+from agents.agent1_retrieval.tools.worker_capabilities import (
+    resolve_embedding_batch_size,
+    resolve_rerank_max_candidates,
+    resolve_rerank_max_chars,
+)
 from core.config import get_run_settings
 from core.pdf_figures import extract_pdf_figures
 from core.provider_router import is_gemini_permitted
@@ -1121,14 +1126,16 @@ def _has_printed_page_marker(text: str, page_no: int) -> bool:
     if not lines:
         return False
     edge_lines = lines[:2] + lines[-3:]
-    pat = re.compile(rf"(?:^|\s){page_no}(?:\s|$)")
+    # Only accept an actual page marker. A footer such as "Page 2 / 30" marks
+    # page 2, and a score, formula or "see page 30" is not a page marker.
+    marker = re.compile(
+        rf"(?:(?:page|trang|p\.|tr\.)\s*)?{page_no}(?:\s*(?:/|of|trên)\s*\d+)?"
+        rf"|{page_no}\s+(?:toán\s+học|tạp\s+chí|số)\b.*",
+        re.I,
+    )
     for ln in edge_lines:
-        if len(ln) <= 75 and pat.search(ln):
-            # Avoid matching equation numbers like "(12)" or scores like "12%"
-            if re.search(rf"(?:^|\s){page_no}(?:\s+(?:toán|tạp\s+chí|số|page|trang)|$)", ln, re.IGNORECASE):
-                return True
-            if re.fullmatch(rf"{page_no}", ln):
-                return True
+        if len(ln) <= 75 and marker.fullmatch(ln):
+            return True
     return False
 
 
@@ -1257,33 +1264,59 @@ def rescue_math_equations_and_list_continuations(
     seen_ids: set[Any] | None = None,
     *,
     top_k: int = 8,
+    retrieval_scope: Any = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """
     Shared mathematical equation neighborhood rescue and enumeration next-page continuation rescue:
-      - For math/equation/theorem queries: rescues equation chunks on top pages (and page + 1)
-        that `page_diverse=True` would otherwise suppress behind prose chunks.
-      - For multi-item enumeration queries: rescues the top text continuation chunk on `page_no + 1`
-        so split lists across page boundaries stay intact.
+      - For math/equation/theorem queries: rescues equation chunks on top (doc_key, page_no) pairs
+        (and same-document page + 1) that `page_diverse=True` would otherwise suppress behind prose.
+      - For multi-item enumeration queries: rescues the top text continuation chunk on `(top_doc_key, page_no + 1)`
+        so split lists across page boundaries stay intact without ever leaking across PDFs.
     """
     if not active_pool or not current_docs:
         return list(current_docs), 0
+
+    from core.retrieval_scope import RetrievalScope, canonical_chunk_doc_key
+
+    scope_obj = RetrievalScope.from_state(retrieval_scope)
+    if scope_obj is not None and not scope_obj.scope_valid:
+        return [], 0
+
     seen = seen_ids or set()
     fused = list(current_docs)
     rescued_total = 0
 
     if _MATH_RESCUE_QUERY_RE.search(query or ""):
-        top_pages = {d.get("page_no") for d in fused[: max(top_k, 5)] if d.get("page_no") is not None}
-        expanded_pages = set(top_pages) | {p + 1 for p in top_pages if isinstance(p, int)}
+        top_doc_pages = {
+            (canonical_chunk_doc_key(d), d.get("page_no"))
+            for d in fused[: max(top_k, 5)]
+            if isinstance(d, dict) and d.get("page_no") is not None
+        }
+        allow_adj = True if scope_obj is None else (not scope_obj.strict_page_scope or scope_obj.allow_adjacent_pages)
+        expanded_doc_pages = set(top_doc_pages)
+        if allow_adj:
+            expanded_doc_pages |= {
+                (dkey, p + 1) for dkey, p in top_doc_pages if isinstance(p, int)
+            }
+        top_doc_keys = {dkey for dkey, _ in top_doc_pages}
+        pool_doc_keys = {canonical_chunk_doc_key(c) for c in active_pool if isinstance(c, dict)}
+        single_doc_pool = len(pool_doc_keys) <= 1
+
         q_terms = {w.lower() for w in re.findall(r"[A-Za-z0-9À-ỹ_]{3,}", query or "")}
         eq_cands: list[tuple[float, dict[str, Any]]] = []
         fused_ids = {d.get("id") for d in fused}
         for cand in active_pool:
             if cand.get("unit_type") != "equation" or cand.get("id") in fused_ids or cand.get("id") in seen:
                 continue
+            if scope_obj is not None and not scope_obj.matches(cand):
+                continue
+            c_dkey = canonical_chunk_doc_key(cand)
+            c_pair = (c_dkey, cand.get("page_no"))
             c_txt_l = str(cand.get("text") or "").lower()
             overlap = sum(1 for t in q_terms if t in c_txt_l)
-            on_top = 2.0 if cand.get("page_no") in top_pages else (1.0 if cand.get("page_no") in expanded_pages else 0.0)
-            if on_top > 0 or overlap >= 2:
+            on_top = 2.0 if c_pair in top_doc_pages else (1.0 if c_pair in expanded_doc_pages else 0.0)
+            same_doc_overlap = overlap >= 2 and (single_doc_pool or c_dkey in top_doc_keys)
+            if on_top > 0 or same_doc_overlap:
                 eq_cands.append((on_top * 2.0 + overlap, cand))
         if eq_cands:
             eq_cands.sort(key=lambda pair: pair[0], reverse=True)
@@ -1292,17 +1325,19 @@ def rescue_math_equations_and_list_continuations(
             rescued_total += len(rescued)
 
     if _LIST_RESCUE_QUERY_RE.search(query or "") and fused:
-        top_doc_id = fused[0].get("doc_id")
+        allow_adj = True if scope_obj is None else (not scope_obj.strict_page_scope or scope_obj.allow_adjacent_pages)
+        top_doc_key = canonical_chunk_doc_key(fused[0])
         top_p = fused[0].get("page_no")
-        if isinstance(top_p, int):
+        if allow_adj and isinstance(top_p, int) and not top_doc_key.startswith("__unknown_doc__:"):
             fused_ids = {d.get("id") for d in fused}
             next_p_cands = [
                 c for c in active_pool
-                if c.get("doc_id") == top_doc_id
+                if canonical_chunk_doc_key(c) == top_doc_key
                 and c.get("page_no") == top_p + 1
                 and str(c.get("unit_type") or "text").lower() == "text"
                 and c.get("id") not in fused_ids
                 and c.get("id") not in seen
+                and (scope_obj is None or scope_obj.matches(c))
             ]
             if next_p_cands:
                 fused = [*fused[:4], next_p_cands[0], *fused[4:]]
@@ -1664,6 +1699,7 @@ def enhance_with_dense_and_rerank(
     dense_rrf_k: int = DEFAULT_DENSE_RRF_K,
     seen_ids: set[Any] | None = None,
     include_backend: bool = True,
+    doc_total_chunks_by_sha: dict[str, int] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
     """
     Fuses sparse lexical candidates with dense multilingual retrieval (Kaggle BGE-M3 / Qwen3 primary,
@@ -1671,7 +1707,12 @@ def enhance_with_dense_and_rerank(
     reranking when available. Always fails open to sparse_docs on remote unavailability.
     """
     settings = get_run_settings()
-    rerank_pool_limit = max(top_k, MAX_CANDIDATES) if enable_rerank else top_k
+    embedding_url = (
+        getattr(settings, "REMOTE_EMBEDDING_URL", "") or settings.REMOTE_INFERENCE_URL or ""
+    ).strip().rstrip("/")
+    rerank_url = (settings.REMOTE_INFERENCE_URL or "").strip().rstrip("/")
+    effective_max_cands = resolve_rerank_max_candidates(rerank_url, default_cap=MAX_CANDIDATES)
+    rerank_pool_limit = max(top_k, effective_max_cands) if enable_rerank else top_k
     candidate_limit = max(2 * top_k if page_diverse else top_k, rerank_pool_limit)
     fused = list(sparse_docs)
     dense_trace: dict[str, Any] = {"status": "disabled"}
@@ -1680,22 +1721,49 @@ def enhance_with_dense_and_rerank(
 
     raise_if_task_cancelled("semantic_pre_dense")
 
-    # 1. Primary Dense: Kaggle Remote BGE-M3 / Qwen3-Embedding Worker (/api/embed)
+    # 1. Primary Dense: Remote Embedding Worker (/api/embed via dedicated REMOTE_EMBEDDING_URL or Gateway)
     if enable_kaggle_dense and active_pool:
         retriever = dense_retriever or _SHARED_DENSE_RETRIEVER
         try:
-            if not settings.REMOTE_INFERENCE_URL:
+            if not embedding_url:
                 raise DenseRetrievalError("embedding_worker_not_configured")
-            bounded_kaggle_pool = _select_dense_candidate_pool(sparse_docs, active_pool)
-            dense_docs, revision = retriever.rank(
-                query,
-                bounded_kaggle_pool,
-                top_k=candidate_limit,
-                client=http_client,
-                url=settings.REMOTE_INFERENCE_URL,
-                model=settings.EMBEDDING_MODEL,
-                timeout=float(settings.REMOTE_TIMEOUT_SECONDS),
+            dense_pool_cap = max(16, int(os.getenv("MAX_REMOTE_DENSE_POOL", str(MAX_REMOTE_DENSE_POOL))))
+            use_persistent_idx = (
+                bool(getattr(settings, "PERSISTENT_VECTOR_INDEX_ENABLED", False))
+                and bool(active_pool)
+                and all(bool(str(c.get("document_sha256") or "").strip()) for c in active_pool[:8] if isinstance(c, dict))
             )
+            dense_pool_used = len(active_pool)
+            dense_dim_used: int | None = None
+            if use_persistent_idx:
+                from agents.agent1_retrieval.tools.vector_index import get_persistent_vector_index
+
+                dense_docs, revision, _idx_meta = get_persistent_vector_index().rank_full_document_pool(
+                    query,
+                    active_pool,
+                    top_k=candidate_limit,
+                    client=http_client,
+                    url=embedding_url,
+                    model=settings.EMBEDDING_MODEL,
+                    timeout=float(settings.REMOTE_TIMEOUT_SECONDS),
+                    retriever=retriever,
+                    expected_doc_totals=doc_total_chunks_by_sha,
+                )
+                dense_dim_used = _idx_meta.get("dimension") if isinstance(_idx_meta, dict) else None
+            else:
+                bounded_kaggle_pool = _select_dense_candidate_pool(sparse_docs, active_pool, limit=dense_pool_cap)
+                dense_pool_used = len(bounded_kaggle_pool)
+                dense_docs, revision = retriever.rank(
+                    query,
+                    bounded_kaggle_pool,
+                    top_k=candidate_limit,
+                    client=http_client,
+                    url=embedding_url,
+                    model=settings.EMBEDDING_MODEL,
+                    timeout=float(settings.REMOTE_TIMEOUT_SECONDS),
+                    batch_size=resolve_embedding_batch_size(embedding_url),
+                )
+                dense_dim_used = getattr(retriever, "last_dimension", None)
             raise_if_task_cancelled("semantic_post_kaggle_dense")
             sparse_hashes = {
                 str(doc.get("context_hash") or doc.get("id") or "")
@@ -1713,7 +1781,10 @@ def enhance_with_dense_and_rerank(
                 "status": "used",
                 "model": settings.EMBEDDING_MODEL,
                 "revision": revision,
+                "pool_size": dense_pool_used,
             }
+            if dense_dim_used is not None:
+                dense_trace["dimension"] = int(dense_dim_used)
             if include_backend:
                 dense_trace["backend"] = "kaggle_bge_m3"
         except DenseRetrievalError as exc:
@@ -1721,7 +1792,7 @@ def enhance_with_dense_and_rerank(
             dense_trace = {"status": "fallback", "reason": str(exc)}
             if include_backend:
                 dense_trace["backend"] = "kaggle_bge_m3"
-            logger.warning("[SemanticPipeline] Kaggle dense fallback to sparse: %s", exc)
+            logger.warning("[SemanticPipeline] Remote dense fallback to sparse (%s): %s", settings.EMBEDDING_MODEL, exc)
 
     # 2. Secondary Dense: Gemini Embedding API (when Kaggle dense wasn't used & Gemini dense is permitted by policy)
     if dense_trace.get("status") != "used" and enable_gemini_dense and active_pool and settings.GEMINI_API_KEY:
@@ -1807,10 +1878,15 @@ def enhance_with_dense_and_rerank(
     #    top_k+1 .. MAX_CANDIDATES can be promoted into the final top-k result set.
     rerank_pool = fused[:rerank_pool_limit]
     rerank_trace: dict[str, Any] = {"status": "disabled"}
-    safe_prefix = max(0, min(int(keep_prefix), MAX_CANDIDATES - 1))
+    safe_prefix = max(0, min(int(keep_prefix), effective_max_cands - 1))
     if enable_rerank:
-        if kaggle_dense_failed or (dense_trace.get("status") == "fallback" and dense_trace.get("backend") == "kaggle_bge_m3"):
-            rerank_trace = {"status": "skipped", "reason": "dense_fallback"}
+        same_gateway_unreachable = (
+            kaggle_dense_failed
+            and dense_trace.get("reason") == "embedding_worker_unreachable"
+            and bool(embedding_url and rerank_url and embedding_url == rerank_url)
+        )
+        if same_gateway_unreachable:
+            rerank_trace = {"status": "skipped", "reason": "dense_unreachable"}
         elif safe_prefix >= int(top_k):
             rerank_trace = {
                 "status": "skipped",
@@ -1818,29 +1894,35 @@ def enhance_with_dense_and_rerank(
                 "kept_prefix": safe_prefix,
                 "changed": False,
             }
-        elif min(len(rerank_pool), MAX_CANDIDATES) - safe_prefix < 2:
+        elif min(len(rerank_pool), effective_max_cands) - safe_prefix < 2:
             rerank_trace = {"status": "skipped", "reason": "insufficient_candidates"}
-        elif not settings.REMOTE_INFERENCE_URL:
+        elif not rerank_url:
             rerank_trace = {"status": "fallback", "reason": "reranker_not_configured"}
         else:
             try:
-                from agents.agent1_retrieval.tools.remote_rerank import clear_last_rerank_model, get_last_rerank_model
+                from agents.agent1_retrieval.tools.remote_rerank import (
+                    clear_last_rerank_model,
+                    get_last_rerank_meta,
+                    get_last_rerank_model,
+                )
 
-                candidate_count = min(len(rerank_pool), MAX_CANDIDATES)
+                candidate_count = min(len(rerank_pool), effective_max_cands)
                 pre_top_k_ids = [id(d) for d in rerank_pool[:top_k]]
                 clear_last_rerank_model()
                 rerank_pool, revision, pool_changed = rerank_passages(
                     query,
                     rerank_pool,
                     client=http_client,
-                    url=settings.REMOTE_INFERENCE_URL,
+                    url=rerank_url,
                     model=settings.RERANKER_MODEL,
                     timeout=float(settings.REMOTE_TIMEOUT_SECONDS),
                     keep_prefix=safe_prefix,
-                    max_text_length=1600,
+                    max_text_length=resolve_rerank_max_chars(rerank_url),
+                    max_candidates=effective_max_cands,
                 )
                 raise_if_task_cancelled("semantic_post_rerank")
-                reported_model = get_last_rerank_model() or settings.RERANKER_MODEL
+                rk_meta = get_last_rerank_meta()
+                reported_model = rk_meta.get("model") or get_last_rerank_model() or settings.RERANKER_MODEL
                 top_k_changed = [id(d) for d in rerank_pool[:top_k]] != pre_top_k_ids
                 rerank_trace = {
                     "status": "used",
@@ -1849,7 +1931,8 @@ def enhance_with_dense_and_rerank(
                     "changed": bool(top_k_changed),
                     "pool_changed": bool(pool_changed),
                     "kept_prefix": safe_prefix,
-                    "candidate_count": candidate_count,
+                    "candidate_count": int(rk_meta.get("candidates_sent") or candidate_count),
+                    "effective_max_tokens": rk_meta.get("effective_max_tokens"),
                 }
             except RerankError as exc:
                 rerank_trace = {"status": "fallback", "reason": str(exc)}

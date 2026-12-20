@@ -19,6 +19,7 @@ from agents.agent1_retrieval.tools.fts5_search import SQLiteFTS5Searcher
 from agents.agent1_retrieval.tools.hybrid_pipeline import (
     HybridRetrievalConfig,
     append_seen_chunks,
+    scoped_seen_chunks,
     extract_seen_chunk_ids,
     merge_retrieval_telemetry_into_schema,
     run_unified_hybrid_retrieval,
@@ -126,11 +127,39 @@ class CPUMaxRetrievalAgent(BaseAgent):
         effective_q = str(state.get("resolved_query") or clean_q).strip() or clean_q
         perspectives: list[str] = []
 
+        from core.retrieval_scope import build_retrieval_scope
+
+        r_scope = build_retrieval_scope(
+            effective_q,
+            active_pool,
+            pdf_paths=pdf_paths,
+            existing_scope=state.get("retrieval_scope"),
+        )
+        scope_answer_status = r_scope.expected_answer_status()
+        if r_scope.strict_page_scope or r_scope.document_hashes or r_scope.document_ids:
+            seen_chunks = scoped_seen_chunks(seen_chunks, r_scope, active_pool)
+
         # 2. Retrieval Strategy:
-        # Broad whole-document overview -> distributed page sampling; all factual/comparative queries -> unified pipeline!
-        if is_summary_query and active_pool and not focused:
+        # Enforce RetrievalScope before summary sampling OR unified hybrid retrieval!
+        if not r_scope.scope_valid:
+            fresh_docs = []
+            all_seen = []
+            no_new_evidence = True
+            combined_queries = [clean_q]
+            bridged = []
+            strategy_used = "sparse"
+            fallback_chain = [{"stage": "scope", "reason": r_scope.scope_error_code or "invalid_scope"}]
+            dense_trace = {"status": "skipped", "reason": r_scope.scope_error_code or "invalid_scope"}
+            rerank_trace = {"status": "skipped", "reason": r_scope.scope_error_code or "invalid_scope"}
+            coverage = evaluate_retrieval_coverage(
+                effective_q, [], required_entities=required_entities, pdf_paths=pdf_paths
+            )
+            coverage_rescue_applied = False
+            tools_used = ["retrieval_scope_guard"]
+        elif is_summary_query and active_pool and not focused:
+            summary_pool = r_scope.filter_chunks(active_pool)
             docs_by_id: dict[str, dict[int, list[dict[str, Any]]]] = {}
-            for chunk in active_pool:
+            for chunk in summary_pool:
                 d_id = str(chunk.get("doc_id", "doc"))
                 p_no = int(chunk.get("page_no", 1))
                 docs_by_id.setdefault(d_id, {}).setdefault(p_no, []).append(chunk)
@@ -139,7 +168,7 @@ class CPUMaxRetrievalAgent(BaseAgent):
             for d_id, page_dict in docs_by_id.items():
                 sorted_pages = sorted(page_dict.keys())
                 max_page = sorted_pages[-1] if sorted_pages else 1
-                if max_page > 20:
+                if max_page > 20 and not r_scope.strict_page_scope:
                     body_pages = [p for p in sorted_pages if p >= 16]
                     pages_to_sample = body_pages if len(body_pages) >= 5 else sorted_pages
                 else:
@@ -153,7 +182,8 @@ class CPUMaxRetrievalAgent(BaseAgent):
                         best_chunk = max(chunks_on_page, key=lambda c: len(str(c.get("text", "")).strip()))
                         sampled_summary.append(best_chunk)
 
-            fused = (sampled_summary if sampled_summary else active_pool[: max(top_k, 20)])[: max(top_k, 8)]
+            fused = (sampled_summary if sampled_summary else summary_pool[: max(top_k, 20)])[: max(top_k, 8)]
+            fused = r_scope.filter_chunks(fused)
             seen_ids = extract_seen_chunk_ids(seen_chunks)
             fresh_docs = [d for d in fused if d.get("id") not in seen_ids]
             no_new_evidence = len(fresh_docs) == 0 and retry_count > 0
@@ -164,7 +194,7 @@ class CPUMaxRetrievalAgent(BaseAgent):
                 effective_q, fresh_docs, required_entities=required_entities, pdf_paths=pdf_paths
             )
             combined_queries = [clean_q]
-            bridged = build_cross_lingual_subqueries(effective_q, active_pool)
+            bridged = build_cross_lingual_subqueries(effective_q, summary_pool)
             strategy_used = "sparse"
             fallback_chain: list[dict[str, str]] = []
             dense_trace: dict[str, Any] = {"status": "disabled"}
@@ -194,6 +224,7 @@ class CPUMaxRetrievalAgent(BaseAgent):
                 focused=focused,
                 http_client=llm_client.http_client,
                 dense_retriever=_SHARED_DENSE_RETRIEVER,
+                existing_scope=state.get("retrieval_scope"),
                 config=HybridRetrievalConfig(
                     alpha=alpha,
                     top_k=top_k,
@@ -220,6 +251,10 @@ class CPUMaxRetrievalAgent(BaseAgent):
             coverage = pipe_res.retrieval_coverage
             coverage_rescue_applied = pipe_res.coverage_rescue_applied
             tools_used = pipe_res.tools_used
+            if pipe_res.retrieval_scope is not None:
+                r_scope = pipe_res.retrieval_scope
+            if pipe_res.answer_status:
+                scope_answer_status = pipe_res.answer_status
 
         trace = self.log_action(
             "cpu_max_retrieval_completed",
@@ -244,7 +279,7 @@ class CPUMaxRetrievalAgent(BaseAgent):
             },
         )
 
-        return {
+        out_payload: dict[str, Any] = {
             "perspectives": perspectives,
             "sub_queries": combined_queries,
             "required_entities": required_entities,
@@ -253,6 +288,12 @@ class CPUMaxRetrievalAgent(BaseAgent):
             "seen_chunks": all_seen,
             "no_new_evidence": no_new_evidence,
             "tools_used": tools_used,
+            "retrieval_scope": r_scope.to_state_dict(),
             "document_schema": merge_retrieval_telemetry_into_schema(state, scope, coverage),
             "reasoning_trace": [trace],
         }
+        if scope_answer_status:
+            out_payload["answer_status"] = scope_answer_status
+        if r_scope is not None and not r_scope.scope_valid:
+            out_payload["answer"] = r_scope.format_user_message(language=str(state.get("answer_language") or ""))
+        return out_payload
