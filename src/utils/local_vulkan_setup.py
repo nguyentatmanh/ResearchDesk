@@ -471,6 +471,12 @@ def probe_kaggle_worker(remote_url: Optional[str] = None, timeout: float = 2.0) 
                 active_worker=active_worker,
                 has_explicit_caps=has_explicit_caps,
             )
+            try:
+                from agents.agent1_retrieval.tools.worker_capabilities import register_worker_capabilities
+
+                register_worker_capabilities(url, data)
+            except Exception:
+                pass
             has_vllm_32b = bool(capabilities["vllm_32b_awq"])
             pipeline = str(data.get("pipeline") or worker_health.get("pipeline") or "").strip().lower()
             active_mode = str(data.get("active_mode") or "").strip().lower()
@@ -842,3 +848,123 @@ def probe_all_capabilities(force_refresh: bool = False, *, live_gemini_probe: bo
                 if _PROBE_IN_FLIGHT.get(key) is leader_event:
                     _PROBE_IN_FLIGHT.pop(key, None)
             leader_event.set()
+
+
+# =====================================================================
+# PR-08 Split Per-Endpoint Capability Probes (Zero Unintended Cold Starts)
+# =====================================================================
+
+_SPLIT_PROBE_LOCK = threading.RLock()
+_EMBED_PROBE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_RERANK_PROBE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_REASONING_PROBE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_SPLIT_PROBE_TTL_S = 45.0
+
+
+def clear_split_probe_caches() -> None:
+    with _SPLIT_PROBE_LOCK:
+        _EMBED_PROBE_CACHE.clear()
+        _RERANK_PROBE_CACHE.clear()
+        _REASONING_PROBE_CACHE.clear()
+
+
+def probe_embedding_capabilities(
+    remote_embedding_url: Optional[str] = None,
+    *,
+    timeout: float = 2.0,
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    """
+    Probe ONLY the dedicated embedding endpoint (`REMOTE_EMBEDDING_URL`, falling back to
+    `REMOTE_INFERENCE_URL` only when no dedicated embedding URL is configured).
+    Guarantees ZERO requests (including `/health`) to `SpecialistGateway` or `ReasoningWorker`
+    when `REMOTE_EMBEDDING_URL` is configured!
+    """
+    run_cfg = get_run_settings()
+    dedicated = (remote_embedding_url or getattr(run_cfg, "REMOTE_EMBEDDING_URL", "") or "").strip().rstrip("/")
+    target_url = dedicated or (getattr(run_cfg, "REMOTE_INFERENCE_URL", "") or "").strip().rstrip("/")
+    if not target_url:
+        return {"online": False, "ready": False, "url": "", "dedicated": False, "capabilities": {}}
+
+    now = time.monotonic()
+    with _SPLIT_PROBE_LOCK:
+        cached = _EMBED_PROBE_CACHE.get(target_url)
+        if not force_refresh and cached is not None and (now - cached[0]) < _SPLIT_PROBE_TTL_S:
+            return dict(cached[1])
+
+    res = probe_kaggle_worker(remote_url=target_url, timeout=timeout)
+    out = {
+        "online": bool(res.get("online")) and bool(res.get("has_embedding", True)),
+        "ready": bool(res.get("ready")),
+        "url": target_url,
+        "dedicated": bool(dedicated),
+        "status": res.get("status", "offline"),
+        "capabilities": dict(res.get("capabilities") or {}),
+    }
+    with _SPLIT_PROBE_LOCK:
+        _EMBED_PROBE_CACHE[target_url] = (time.monotonic(), out)
+    return dict(out)
+
+
+def probe_reranker_capabilities(
+    remote_url: Optional[str] = None,
+    *,
+    timeout: float = 2.0,
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    """Probe ONLY the SpecialistGateway reranker endpoint with its own independent TTL cache."""
+    run_cfg = get_run_settings()
+    target_url = (remote_url or getattr(run_cfg, "REMOTE_INFERENCE_URL", "") or "").strip().rstrip("/")
+    if not target_url:
+        return {"online": False, "ready": False, "url": "", "has_reranker": False, "capabilities": {}}
+
+    now = time.monotonic()
+    with _SPLIT_PROBE_LOCK:
+        cached = _RERANK_PROBE_CACHE.get(target_url)
+        if not force_refresh and cached is not None and (now - cached[0]) < _SPLIT_PROBE_TTL_S:
+            return dict(cached[1])
+
+    res = probe_kaggle_worker(remote_url=target_url, timeout=timeout)
+    out = {
+        "online": bool(res.get("online")) and bool(res.get("has_reranker")),
+        "ready": bool(res.get("ready")),
+        "url": target_url,
+        "has_reranker": bool(res.get("has_reranker")),
+        "has_nli": bool(res.get("has_nli")),
+        "status": res.get("status", "offline"),
+        "capabilities": dict(res.get("capabilities") or {}),
+    }
+    with _SPLIT_PROBE_LOCK:
+        _RERANK_PROBE_CACHE[target_url] = (time.monotonic(), out)
+    return dict(out)
+
+
+def probe_reasoning_capabilities(
+    remote_url: Optional[str] = None,
+    *,
+    timeout: float = 2.0,
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    """Probe reasoning availability (Gemini config + Ollama + SpecialistGateway) cached independently."""
+    run_cfg = get_run_settings()
+    target_url = (remote_url or getattr(run_cfg, "REMOTE_INFERENCE_URL", "") or "").strip().rstrip("/")
+    cache_key = f"{target_url}::{getattr(run_cfg, 'DEFAULT_LLM_MODEL', '')}"
+    now = time.monotonic()
+    with _SPLIT_PROBE_LOCK:
+        cached = _REASONING_PROBE_CACHE.get(cache_key)
+        if not force_refresh and cached is not None and (now - cached[0]) < _SPLIT_PROBE_TTL_S:
+            return dict(cached[1])
+
+    ollama_info = probe_ollama_models(timeout=min(timeout, 1.5))
+    gw_info = probe_kaggle_worker(remote_url=target_url, timeout=timeout) if target_url else {}
+    gemini_ready = bool((getattr(run_cfg, "GEMINI_API_KEY", "") or "").strip() or (getattr(run_cfg, "GEMINI_API_KEYS", "") or "").strip())
+    out = {
+        "gemini_configured": gemini_ready and not bool(getattr(run_cfg, "FORCE_QWEN_FALLBACK", False)),
+        "ollama_online": bool(ollama_info.get("online")),
+        "remote_gateway_online": bool(gw_info.get("online")),
+        "has_vllm_32b": bool(gw_info.get("has_vllm_32b")),
+        "url": target_url,
+    }
+    with _SPLIT_PROBE_LOCK:
+        _REASONING_PROBE_CACHE[cache_key] = (time.monotonic(), out)
+    return dict(out)

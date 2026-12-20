@@ -115,9 +115,12 @@ class Settings(_AgentModeSettings):
         default_factory=lambda: os.getenv("ENABLE_SPECIALIST_LLM_PLANNER", "true").strip().lower() in {"1", "true", "yes", "on"}
     )
 
-    # Remote Kaggle Worker Endpoint (Cloudflare Tunnel or ngrok URL)
+    # Remote GPU Specialist Gateway & optional dedicated Embedding Worker URL
     REMOTE_INFERENCE_URL: str = field(
         default_factory=lambda: os.getenv("REMOTE_INFERENCE_URL", "").rstrip("/")
+    )
+    REMOTE_EMBEDDING_URL: str = field(
+        default_factory=lambda: os.getenv("REMOTE_EMBEDDING_URL", "").rstrip("/")
     )
     REMOTE_INFERENCE_TOKEN: str = field(
         default_factory=lambda: os.getenv("REMOTE_INFERENCE_TOKEN", "").strip()
@@ -224,12 +227,12 @@ class Settings(_AgentModeSettings):
         default_factory=lambda: int(os.getenv("MODAL_HEALTH_TIMEOUT_S", "45").strip() or "45")
     )
 
-    # Foundation LLM Models (configurable via env, never hardcoded in agents)
+    # Foundation LLM Models (configurable via env, never hardcoded in agents; aligned with .env.example & modal_web.py)
     DEFAULT_LLM_MODEL: str = field(
-        default_factory=lambda: os.getenv("DEFAULT_LLM_MODEL", "gemini-3.5-flash")
+        default_factory=lambda: os.getenv("DEFAULT_LLM_MODEL", "gemini-2.5-flash")
     )
     FALLBACK_LLM_MODEL: str = field(
-        default_factory=lambda: os.getenv("FALLBACK_LLM_MODEL", "gemini-3.5-flash-lite")
+        default_factory=lambda: os.getenv("FALLBACK_LLM_MODEL", "gemini-2.5-flash-lite")
     )
     DEEPSEEK_MODEL: str = field(
         default_factory=lambda: os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat"
@@ -285,6 +288,9 @@ class Settings(_AgentModeSettings):
     HYBRID_DENSE_ENABLED: bool = field(
         default_factory=lambda: os.getenv("HYBRID_DENSE_ENABLED", "true").strip().lower() == "true"
     )
+    PERSISTENT_VECTOR_INDEX_ENABLED: bool = field(
+        default_factory=lambda: os.getenv("PERSISTENT_VECTOR_INDEX_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
+    )
     HYBRID_RERANK_ENABLED: bool = field(
         default_factory=lambda: os.getenv("HYBRID_RERANK_ENABLED", "true").strip().lower() == "true"
     )
@@ -308,6 +314,11 @@ class Settings(_AgentModeSettings):
     LLM_CACHE_ENABLED: bool = field(
         default_factory=lambda: os.getenv("LLM_CACHE_ENABLED", "true").strip().lower()
         not in {"0", "false", "no", "off"}
+    )
+    # Per-Agent Long-Term Memory Toggle (off during P0-P1 retrieval benchmarks; enabled in PR-07/PR-09 ablation)
+    AGENT_MEMORY_ENABLED: bool = field(
+        default_factory=lambda: os.getenv("AGENT_MEMORY_ENABLED", "false").strip().lower()
+        in {"1", "true", "yes", "on"}
     )
 
     # Multi-Agent StateGraph Limits & Budget Guards
@@ -395,6 +406,7 @@ class RunConfig(_AgentModeSettings):
         cls,
         *,
         remote_inference_url: str | None = None,
+        remote_embedding_url: str | None = None,
         corpus_path: str | None = None,
         agent_modes: Mapping[str, str] | None = None,
         llm_cache_enabled: bool | None = None,
@@ -408,6 +420,8 @@ class RunConfig(_AgentModeSettings):
                 values[name] = getattr(settings, name)
             if remote_inference_url is not None:
                 values["REMOTE_INFERENCE_URL"] = remote_inference_url
+            if remote_embedding_url is not None:
+                values["REMOTE_EMBEDDING_URL"] = remote_embedding_url.rstrip("/")
             if corpus_path is not None:
                 values["CORPUS_PATH"] = corpus_path
             if llm_cache_enabled is not None:

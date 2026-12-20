@@ -7,6 +7,10 @@ from typing import Any
 
 import httpx
 
+from agents.agent1_retrieval.tools.worker_capabilities import (
+    resolve_rerank_max_candidates,
+    resolve_rerank_max_tokens,
+)
 from core.config import get_run_settings
 from core.task_scheduler import effective_http_timeout, make_cancellable_post, raise_if_task_cancelled
 from core.token_usage import metered_post
@@ -24,8 +28,19 @@ def get_last_rerank_model() -> str | None:
     return str(val) if isinstance(val, str) and val.strip() else None
 
 
+def get_last_rerank_meta() -> dict[str, Any]:
+    """Returns exact runtime metadata from the most recent `rerank_passages()` call on this thread."""
+    return {
+        "model": get_last_rerank_model(),
+        "effective_max_tokens": getattr(_LAST_RERANK_META, "effective_max_tokens", None),
+        "candidates_sent": getattr(_LAST_RERANK_META, "candidates_sent", None),
+    }
+
+
 def clear_last_rerank_model() -> None:
     _LAST_RERANK_META.model = None
+    _LAST_RERANK_META.effective_max_tokens = None
+    _LAST_RERANK_META.candidates_sent = None
 
 
 ALLOWED_QWEN3_RERANKER_MODELS = frozenset({
@@ -40,17 +55,36 @@ class RerankError(RuntimeError):
 
 
 def rerank_passages(
-    query: str, candidates: list[dict[str, Any]], *, client: httpx.Client, url: str, model: str, timeout: float,
-    keep_prefix: int = 0, max_text_length: int = MAX_TEXT_LENGTH,
+    query: str,
+    candidates: list[dict[str, Any]],
+    *,
+    client: httpx.Client,
+    url: str,
+    model: str,
+    timeout: float,
+    keep_prefix: int = 0,
+    max_text_length: int = MAX_TEXT_LENGTH,
+    max_candidates: int | None = None,
+    max_tokens: int | None = None,
 ) -> tuple[list[dict[str, Any]], str, bool]:
     effective_max = max(256, min(int(max_text_length or MAX_TEXT_LENGTH), MAX_TEXT_LENGTH))
-    texts = [str(doc.get("text") or "").strip()[:effective_max] for doc in candidates[:MAX_CANDIDATES]]
+    worker_cap = resolve_rerank_max_candidates(url, default_cap=MAX_CANDIDATES)
+    effective_cands = (
+        max(2, min(int(max_candidates), worker_cap))
+        if max_candidates is not None
+        else worker_cap
+    )
+    texts = [str(doc.get("text") or "").strip()[:effective_max] for doc in candidates[:effective_cands]]
     clean_query = query.strip()[:MAX_TEXT_LENGTH]
     if not clean_query or not all(texts):
         raise RerankError("missing_rerank_input")
     token = (getattr(get_run_settings(), "REMOTE_INFERENCE_TOKEN", "") or "").strip()
     req_timeout = effective_http_timeout(timeout)
-    req_kwargs: dict[str, Any] = {"json": {"query": clean_query, "candidates": texts}, "timeout": req_timeout}
+    payload: dict[str, Any] = {"query": clean_query, "candidates": texts}
+    eff_req_max_tokens = max_tokens if max_tokens is not None else resolve_rerank_max_tokens(url)
+    if eff_req_max_tokens is not None:
+        payload["max_tokens"] = int(eff_req_max_tokens)
+    req_kwargs: dict[str, Any] = {"json": payload, "timeout": req_timeout}
     if token:
         req_kwargs["headers"] = {"Authorization": f"Bearer {token}"}
     raise_if_task_cancelled("remote_rerank_pre_request")
@@ -73,6 +107,13 @@ def rerank_passages(
         if data["model"] != model and data["model"] not in ALLOWED_QWEN3_RERANKER_MODELS:
             raise RerankError("reranker_model_mismatch")
         _LAST_RERANK_META.model = str(data["model"])
+        _LAST_RERANK_META.candidates_sent = len(texts)
+        hdr_max_tok = response.headers.get("X-Research-Rerank-Max-Tokens") if hasattr(response, "headers") else None
+        raw_eff_tok = data.get("effective_max_tokens")
+        if raw_eff_tok is None and hdr_max_tok and str(hdr_max_tok).isdigit():
+            raw_eff_tok = int(hdr_max_tok)
+        # A request is not evidence that the worker honored the requested budget.
+        _LAST_RERANK_META.effective_max_tokens = int(raw_eff_tok) if raw_eff_tok is not None else None
         revision, scores, indices = data["revision"], data["scores"], data["ranked_indices"]
         if not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{40}", revision):
             raise ValueError("Invalid reranker revision")
