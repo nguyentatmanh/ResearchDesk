@@ -134,7 +134,9 @@
 
   if (!snowCanvas || !snowCapCanvas || !frostCanvas || !dockEl) return;
 
-  const prefersReduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  // Explicit intensity control (Tắt=0, Nhẹ=1, Vừa=2, Mạnh=3) is the single source of truth
+  // for falling seasonal particles (consistent with antigravity-bg.js's Bật/Tắt toggle), so
+  // OS-level prefers-reduced-motion never silently freezes particles when the user selects a season.
 
   const SEASON_META = {
     winter: {
@@ -1126,7 +1128,7 @@
   }
 
   function animateSeason(now) {
-    if (level === 0 || prefersReduced) return;
+    if (level === 0) return;
     const dt = Math.min(0.05, Math.max(0.008, (now - lastTs) / 1000));
     lastTs = now;
     tick += dt * 1.2;
@@ -1405,13 +1407,15 @@
       particles = [];
       edgeDrops.length = 0;
       rainSplashes.length = 0;
+      const clearCtx = snowCanvas.getContext("2d");
+      if (clearCtx) clearCtx.clearRect(0, 0, vw, vh);
     }
     if (level > 0) {
       resizeSnowCap();
       drawSnowCap();
       drawFrostCrystals();
       syncParticlePool();
-      if (!prefersReduced && !isSeasonPausedByView()) {
+      if (!isSeasonPausedByView()) {
         lastTs = performance.now();
         rafId = requestAnimationFrame(animateSeason);
       }
@@ -1511,7 +1515,7 @@
   }
 
   function syncSeasonVisibility() {
-    if (level === 0 || prefersReduced) return;
+    if (level === 0) return;
     if (isSeasonPausedByView()) {
       if (rafId) {
         cancelAnimationFrame(rafId);

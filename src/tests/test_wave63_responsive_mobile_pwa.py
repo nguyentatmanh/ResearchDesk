@@ -392,4 +392,10 @@ def test_wave71_dark_mode_bg_particles_and_pdf_selection():
     # 4. Markdown heading separator regex never splits `##` / `###` into a stray `#`
     assert "html.replace(/([^\\n#])\\s*(#{1,4}\\s+[^\\n]+)/g" in app_js
 
+    # 5. Seasonal falling animation honors explicit user intensity (Tắt/Nhẹ/Vừa/Mạnh) even when OS reports prefers-reduced-motion
+    assert "if (level === 0 || prefersReduced)" not in frost_js
+    assert "if (!prefersReduced && !isSeasonPausedByView())" not in frost_js
+    assert "if (!isSeasonPausedByView())" in frost_js
+    assert "winter-frost.js?v=20261219_wave72_seasonal_falling_fix" in (WEB_DIR / "index.html").read_text(encoding="utf-8")
+
 
