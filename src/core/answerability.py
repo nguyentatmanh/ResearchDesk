@@ -23,6 +23,32 @@ from typing import Any, Iterable, Mapping
 from utils.language import detect_language, normalize_language_code
 
 
+def accuracy_split_question(query: str, units: Iterable[Mapping[str, Any]], language: str) -> str:
+    """Ask about the evaluation split only when one named model has multiple results."""
+    from core.claim_semantics import dataset_splits, extract_entity_quantity_bindings
+
+    if not re.search(r"\b(?:accuracy|độ chính xác)\b", query, re.I) or dataset_splits(query):
+        return ""
+    if re.search(r"\b(?:all|both|compare|across|tất cả|cả hai|so sánh|từng)\b", query, re.I):
+        return ""
+    entities = re.findall(r"\b(?:model|method|phương pháp|mô hình)\s+([\w-]+)", query, re.I)
+    if len(entities) != 1:
+        return ""
+    options = {
+        b["split"].title()
+        for u in units if isinstance(u, Mapping)
+        for b in extract_entity_quantity_bindings(str(u.get("text") or ""))
+        if b["entity_key"] == entities[0].lower() and b.get("metric") == "accuracy"
+        and b["split"] in {"test", "train", "validation", "holdout"} and b["unit"] == "%"
+    }
+    if len(options) < 2:
+        return ""
+    choices = ", ".join(sorted(options))
+    if language == "en":
+        return f"Please clarify which dataset split you want the accuracy for ({choices})."
+    return f"Bạn muốn biết độ chính xác trên tập nào ({choices})? Vui lòng cung cấp thêm chi tiết để tôi hỗ trợ chính xác hơn dựa trên tài liệu."
+
+
 def _strip_accents(text: str) -> str:
     if not text:
         return ""
@@ -50,6 +76,40 @@ class AttributeRule:
 
 
 ATTRIBUTE_RULES: tuple[AttributeRule, ...] = (
+    AttributeRule(
+        key="power_draw",
+        label_vi="công suất tiêu thụ",
+        label_en="power consumption",
+        query_patterns=(r"\b(?:watts?|power (?:draw|consumption)|công suất tiêu thụ)\b",),
+        evidence_patterns=(r"\b(?:watts?|power (?:draw|consumption)|công suất tiêu thụ)\b", r"\d\s*[kmg]?w\b"),
+        retry_keywords=("power consumption", "watts", "công suất"),
+    ),
+    AttributeRule(
+        key="page_throughput",
+        label_vi="tốc độ xử lý trang",
+        label_en="page throughput",
+        query_patterns=(r"\b(?:pages?\s*(?:per|/)\s*minute|trang\s*(?:mỗi|/)\s*phút)\b",),
+        evidence_patterns=(r"\b(?:pages?\s*(?:per|/)\s*min(?:ute)?|trang\s*(?:mỗi|/)\s*phút)\b",
+                           r"\b(?:scan|print)\w*\b.{0,80}\d\s*ppm\b"),
+        retry_keywords=("pages per minute", "trang/phút"),
+    ),
+    AttributeRule(
+        key="survival_rate",
+        label_vi="tỷ lệ sống",
+        label_en="survival rate",
+        query_patterns=(r"\b(?:survival (?:rate|probability)|t[ỉỷ] lệ sống)\b",),
+        evidence_patterns=(r"\b(?:survival|survived|sống sót|sống còn|t[ỉỷ] lệ sống)\b",),
+        retry_keywords=("survival rate", "tỷ lệ sống"),
+    ),
+    AttributeRule(
+        key="dosage",
+        label_vi="liều lượng",
+        label_en="dosage",
+        query_patterns=(r"\b(?:dosages?|dose|liều lượng|liều dùng)\b",),
+        evidence_patterns=(r"\b(?:doses?|dosing|dosages?|administered|application rate|liều|lượng bón)\b",
+                           r"\d\s*(?:[µμmkn]?g|m[lL])\s*/\s*(?:kg|day|ngày|ha)\b"),
+        retry_keywords=("dosage", "dose", "liều lượng"),
+    ),
     AttributeRule(
         key="price_cost",
         label_vi="giá mua / chi phí",
@@ -500,6 +560,7 @@ def assess_answerability(
 
     # Primary check pool: claims + active source_units (+ optional extra full-doc text)
     text_l, text_un = _collect_text_blob(claims_list, [*units_list, *extra_list])
+    evidence_l, evidence_un = _collect_text_blob([], [*units_list, *extra_list])
     claims_l, claims_un = _collect_text_blob(claims_list, []) if claims_list else ("", "")
 
     observed = _detect_observed_attributes(text_l, text_un)
@@ -534,6 +595,9 @@ def assess_answerability(
             if ok and claims_list and not query_asks_diff:
                 if not _matches_any_pattern(rule.evidence_patterns, text_l, text_un):
                     ok = False
+        elif attr_key in {"power_draw", "page_throughput", "survival_rate", "dosage"}:
+            # The proposed answer cannot establish an attribute missing from the sources.
+            ok = _matches_any_pattern(rule.evidence_patterns, evidence_l, evidence_un)
         else:
             ok = _matches_any_pattern(rule.evidence_patterns, text_l, text_un)
             # Avoid confusing "cost function" / "computational cost" / "training cost" (non-monetary)

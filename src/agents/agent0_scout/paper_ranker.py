@@ -1,8 +1,4 @@
-"""
-Paper Ranker & Semantic Relevance Gatekeeper for Agent 0 (Scout).
-Scores candidate papers using a hybrid of Semantic Cosine Similarity (SentenceTransformer)
-and Exact Keyword Overlap to strictly eliminate spurious collisions (e.g. EcoTIM tractor).
-"""
+"""Rank Scout candidates by keyword matches, optionally supplemented by MiniLM."""
 
 from __future__ import annotations
 
@@ -15,22 +11,17 @@ _EMBED_MODEL = None
 
 
 def get_embed_model():
-    """Lazily loads local embedding model."""
+    """Load MiniLM only when online embeddings are explicitly enabled."""
     global _EMBED_MODEL
+    if os.environ.get("ALLOW_ONLINE_EMBEDDING_DOWNLOAD") != "1":
+        return False
     if _EMBED_MODEL is not None:
         return _EMBED_MODEL
-        
+
     try:
         from sentence_transformers import SentenceTransformer
-        model_path = os.path.join(os.path.dirname(__file__), "..", "..", "models", "multilingual-e5-small")
-        if os.path.exists(model_path):
-            _EMBED_MODEL = SentenceTransformer(model_path)
-            logger.info(f"[Scout Ranker] Loaded local SentenceTransformer from: {model_path}")
-        elif os.environ.get("ALLOW_ONLINE_EMBEDDING_DOWNLOAD") == "1":
-            _EMBED_MODEL = SentenceTransformer("all-MiniLM-L6-v2")
-        else:
-            logger.info("[Scout Ranker] No local embedding model found; using fast BM25/keyword scoring without blocking download.")
-            _EMBED_MODEL = False
+
+        _EMBED_MODEL = SentenceTransformer("all-MiniLM-L6-v2")
     except Exception as e:
         logger.warning(f"[Scout Ranker] Could not load SentenceTransformer: {e}")
         _EMBED_MODEL = False
@@ -121,7 +112,7 @@ def rank_and_select_papers(
         composite_score = kw_score + (semantic_sim * 4.0)
 
         # RELEVANCE HARD GATE:
-        # If paper has ZERO keyword matches, it must have extremely high semantic similarity (>0.82) to be accepted
+        # With no matching keyword, a paper needs cosine similarity of at least 0.82.
         if matches == 0 and semantic_sim < 0.82:
             logger.info(f"[Scout Hard Gate] Filtered out irrelevant paper '{paper.get('title')}' (matches={matches}, sim={semantic_sim:.3f})")
             continue

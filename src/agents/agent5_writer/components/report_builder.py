@@ -183,8 +183,20 @@ def build_academic_report(
         for c in (rejected_claims or [])
     ]
     # Use an explicit terminal status, including for older runners that only emitted a refusal.
-    # A contradicted refusal must go through the same evidence checks as other drafts.
-    terminal = answer_status if not rejected_claims else None
+    # A contradicted refusal must go through the same evidence checks as other drafts, EXCEPT
+    # when zero documents/claims exist (e.g. invalid RetrievalScope like out-of-range page 99).
+    terminal = (
+        answer_status
+        if (
+            not rejected_claims
+            or (
+                answer_status in {"NOT_FOUND_IN_DOCUMENT", "INSUFFICIENT_EVIDENCE"}
+                and not retrieved_docs
+                and not verified_claims
+            )
+        )
+        else None
+    )
     if not terminal and not rejected_claims and not verified_claims:
         ans_cf = (answer or "").casefold()
         if "hoàn toàn không được đề cập" in ans_cf or "is not mentioned in the provided sources" in ans_cf:
@@ -439,6 +451,8 @@ def build_academic_report(
             for tok in (
                 "table ", "bảng ", "unverified", "kiểm chứng",
                 "không cung cấp thông tin về", "requested information about",
+                "không tồn tại", "does not exist", "out of range",
+                "phạm vi tài liệu", "document scope", "tối đa ", "maximum ",
             )
         ):
             summary_narrative = _escape_raw_citations(answer)
@@ -472,6 +486,15 @@ def build_academic_report(
 
                 _ans = assess_answerability(query, [], [])
                 summary_narrative = build_attribute_refusal_message(query, _ans, answer_language=lang)
+            elif answer and any(
+                tok in answer.lower()
+                for tok in (
+                    "ocr", "không trích xuất được", "trang trống", "blank page",
+                    "no readable text", "unreadable", "scan mờ", "không thể đọc",
+                    "phạm vi tài liệu", "document scope",
+                )
+            ):
+                summary_narrative = _escape_raw_citations(answer)
             else:
                 summary_narrative = localized_status_message("INSUFFICIENT_EVIDENCE", language=lang, query=query)
 

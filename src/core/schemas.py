@@ -229,7 +229,13 @@ class SummarizerCriticOutput:
             issues_found=issues,
             action=raw_action,  # type: ignore[arg-type]
             confidence=conf,
-            critique_rationale=str(data.get("critique_rationale") or data.get("reason") or data.get("critique") or ""),
+            critique_rationale=str(
+                data.get("critique_rationale")
+                or data.get("reason")
+                or data.get("critique")
+                or data.get("feedback")
+                or ""
+            ),
         )
 
     def to_dict(self) -> dict[str, Any]:

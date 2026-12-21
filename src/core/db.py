@@ -420,8 +420,27 @@ def save_document(
 
     now = datetime.datetime.now().isoformat()
 
-    meta_json = json.dumps(metadata or {}, ensure_ascii=False)
+    meta_dict = dict(metadata or {}) if isinstance(metadata, dict) else {}
+    new_sha = str(meta_dict.get("sha256") or "").strip().lower()
+    meta_json = json.dumps(meta_dict, ensure_ascii=False)
     eff_owner = (owner_id or "shared").strip() or "shared"
+
+    # Detect re-upload / overwrite so stale vector indexes & agent memories for prior content hash are invalidated
+    old_shas: set[str] = set()
+    try:
+        prev_rows = cursor.execute(
+            "SELECT metadata FROM documents WHERE (id = ? OR (name = ? AND owner_id = ?))",
+            (doc_id, name, eff_owner),
+        ).fetchall()
+        for prow in prev_rows:
+            if prow and prow["metadata"]:
+                pmeta = json.loads(prow["metadata"])
+                if isinstance(pmeta, dict):
+                    psha = str(pmeta.get("sha256") or "").strip().lower()
+                    if psha and psha != new_sha:
+                        old_shas.add(psha)
+    except Exception:
+        old_shas.clear()
 
     cursor.execute("""
 
@@ -434,6 +453,20 @@ def save_document(
     conn.commit()
 
     conn.close()
+
+    for old_sha in old_shas:
+        try:
+            from agents.agent1_retrieval.tools.vector_index import get_persistent_vector_index
+
+            get_persistent_vector_index().invalidate_document(old_sha)
+        except Exception:
+            pass
+        try:
+            from core.memory_store import get_memory_store
+
+            get_memory_store().invalidate_by_document_hash(old_sha, owner_id=eff_owner)
+        except Exception:
+            pass
 
     return {
 
@@ -527,10 +560,23 @@ def list_documents(owner_id: Optional[str] = None) -> list[dict[str, Any]]:
 
 
 def delete_document(doc_id: str, owner_id: Optional[str] = None) -> bool:
-
     conn = get_db_connection()
-
     cursor = conn.cursor()
+
+    doc_sha = ""
+    try:
+        if owner_id:
+            row = cursor.execute(
+                "SELECT metadata FROM documents WHERE id = ? AND owner_id = ?", (doc_id, owner_id)
+            ).fetchone()
+        else:
+            row = cursor.execute("SELECT metadata FROM documents WHERE id = ?", (doc_id,)).fetchone()
+        if row and row["metadata"]:
+            meta = json.loads(row["metadata"])
+            if isinstance(meta, dict):
+                doc_sha = str(meta.get("sha256") or "").strip().lower()
+    except Exception:
+        doc_sha = ""
 
     if owner_id:
         cursor.execute("DELETE FROM documents WHERE id = ? AND owner_id = ?", (doc_id, owner_id))
@@ -538,10 +584,22 @@ def delete_document(doc_id: str, owner_id: Optional[str] = None) -> bool:
         cursor.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
 
     deleted = cursor.rowcount > 0
-
     conn.commit()
-
     conn.close()
+
+    if deleted and doc_sha:
+        try:
+            from agents.agent1_retrieval.tools.vector_index import get_persistent_vector_index
+
+            get_persistent_vector_index().invalidate_document(doc_sha)
+        except Exception:
+            pass
+        try:
+            from core.memory_store import get_memory_store
+
+            get_memory_store().invalidate_by_document_hash(doc_sha, owner_id=owner_id)
+        except Exception:
+            pass
 
     return deleted
 
@@ -1072,8 +1130,30 @@ def get_daily_api_usage(provider: str = "gemini", limit: int = 1500) -> dict[str
 
 # ===================== RUN CHECKPOINTS & RECOVERY (PR-08) =====================
 
+def _normalize_checkpoint_value(obj: Any) -> Any:
+    """Recursively normalize Pydantic models (e.g. RetrievalScope) and sets before JSON serialization."""
+    if hasattr(obj, "to_state_dict") and callable(obj.to_state_dict):
+        return _normalize_checkpoint_value(obj.to_state_dict())
+    if hasattr(obj, "model_dump") and callable(obj.model_dump):
+        try:
+            return _normalize_checkpoint_value(obj.model_dump(mode="json"))
+        except TypeError:
+            return _normalize_checkpoint_value(obj.model_dump())
+    if isinstance(obj, dict):
+        return {str(k): _normalize_checkpoint_value(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_normalize_checkpoint_value(v) for v in obj]
+    if isinstance(obj, (set, frozenset)):
+        items = [_normalize_checkpoint_value(v) for v in obj]
+        try:
+            return sorted(items)
+        except TypeError:
+            return sorted(items, key=lambda x: str(x))
+    return obj
+
+
 def _json_safe_snapshot(data: Any) -> str:
-    return json.dumps(data, ensure_ascii=False, default=str)
+    return json.dumps(_normalize_checkpoint_value(data), ensure_ascii=False, default=str)
 
 
 def _sanitize_motion_payload_for_db(ev: dict[str, Any]) -> dict[str, Any]:

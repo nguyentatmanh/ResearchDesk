@@ -670,7 +670,11 @@ def test_manifest_records_real_retrieval_outcome(client, tmp_path, monkeypatch, 
     assert attempt["retrieved_count"] == 2
     if embedding_unavailable:
         assert attempt["dense"] == {"status": "fallback", "reason": "embedding_http_503"}
-        assert attempt["rerank"] == {"status": "skipped", "reason": "dense_fallback"}
+        # EmbeddingWorker 503 must NOT skip a healthy SpecialistGateway Reranker!
+        assert attempt["rerank"] == {
+            "status": "used", "model": "BAAI/bge-reranker-v2-m3", "revision": "b" * 40,
+            "changed": True, "kept_prefix": 0,
+        }
     else:
         assert attempt["dense"]["model"] == "BAAI/bge-m3"
         assert attempt["dense"]["revision"] == "a" * 40

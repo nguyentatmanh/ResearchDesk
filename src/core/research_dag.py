@@ -17,6 +17,7 @@ from typing import Any, Literal
 from core.comparison_plan import run_coro_sync
 from core.document_identity import make_occurrence_id, physical_page
 from core.research_tasks import ResearchPlan, ResearchTask, TaskStatus
+from core.retrieval_scope import RetrievalScope, merge_parallel_retrieval_scopes
 from core.schemas import RouterPlanOutput
 from core.task_scheduler import TaskOutcome, TaskPolicy, TaskScheduler, run_in_thread_cancellable
 
@@ -689,6 +690,121 @@ def build_dag_task_summaries(
     return summaries
 
 
+_SCOPED_EMPTY_ANSWER_STATUSES = {
+    "NOT_FOUND_IN_DOCUMENT",
+    "INSUFFICIENT_EVIDENCE",
+    "REFUSED_BY_POLICY",
+}
+
+
+def _collect_branch_scope_and_terminal_status(
+    branch_outputs: Sequence[tuple[str, Mapping[str, Any]]],
+    *,
+    parent_scope: Any = None,
+) -> tuple[RetrievalScope | None, dict[str, Any], dict[str, Any]]:
+    """
+    Order-independently merges per-branch `retrieval_scope`, `document_schema["retrieval_scope"]`
+    observations, and scoped negative-outcome fields (`answer_status`, `scope_status`, `answer`)
+    across parallel DAG / document-fanout branches.
+    """
+    parent_parsed = RetrievalScope.from_state(parent_scope)
+    branch_scopes: list[RetrievalScope] = []
+    obs_list: list[dict[str, Any]] = []
+    ocr_scopes: list[dict[str, Any]] = []
+    scoped_statuses: list[str] = []
+    scoped_scope_statuses: list[str] = []
+    scoped_answers: list[str] = []
+
+    for _bid, out in branch_outputs:
+        if not isinstance(out, Mapping):
+            continue
+        b_scope = RetrievalScope.from_state(out.get("retrieval_scope"))
+        if b_scope is not None:
+            branch_scopes.append(b_scope)
+        b_schema = out.get("document_schema")
+        if isinstance(b_schema, Mapping) and isinstance(b_schema.get("retrieval_scope"), Mapping):
+            r_obs = dict(b_schema["retrieval_scope"])
+            obs_list.append(r_obs)
+            if r_obs.get("retrieval_status") == "NO_TEXT_CHUNKS_NEED_READER_FALLBACK":
+                ocr_scopes.append(r_obs)
+        ans_status = str(out.get("answer_status") or "").strip().upper()
+        if ans_status in _SCOPED_EMPTY_ANSWER_STATUSES:
+            scoped_statuses.append(ans_status)
+        s_stat = str(out.get("scope_status") or "").strip()
+        if s_stat:
+            scoped_scope_statuses.append(s_stat)
+        ans_txt = str(out.get("answer") or "").strip()
+        if ans_txt and ans_status in _SCOPED_EMPTY_ANSWER_STATUSES:
+            scoped_answers.append(ans_txt)
+
+    merged_scope = merge_parallel_retrieval_scopes(parent_parsed, branch_scopes)
+
+    merged_obs: dict[str, Any] = {}
+    if ocr_scopes:
+        merged_obs = dict(ocr_scopes[0])
+    elif obs_list:
+        merged_obs = dict(obs_list[0])
+        req_pages = sorted({
+            int(p)
+            for obs in obs_list
+            for p in (obs.get("requested_pages") or [])
+            if isinstance(p, int) or (isinstance(p, str) and p.isdecimal())
+        })
+        if req_pages:
+            merged_obs["requested_pages"] = req_pages
+        if any(bool(obs.get("strict_page_scope")) for obs in obs_list):
+            merged_obs["strict_page_scope"] = True
+
+    terminal_meta: dict[str, Any] = {"has_ocr_fallback": bool(ocr_scopes)}
+    if scoped_statuses:
+        # Prefer INSUFFICIENT_EVIDENCE (e.g. OCR failed on real page) over NOT_FOUND_IN_DOCUMENT when mixed.
+        if "INSUFFICIENT_EVIDENCE" in scoped_statuses:
+            terminal_meta["answer_status"] = "INSUFFICIENT_EVIDENCE"
+        elif "NOT_FOUND_IN_DOCUMENT" in scoped_statuses:
+            terminal_meta["answer_status"] = "NOT_FOUND_IN_DOCUMENT"
+        else:
+            terminal_meta["answer_status"] = scoped_statuses[0]
+    elif merged_scope is not None and not merged_scope.scope_valid:
+        terminal_meta["answer_status"] = (
+            "INSUFFICIENT_EVIDENCE"
+            if merged_scope.scope_error_code == "page_ocr_failed"
+            else "NOT_FOUND_IN_DOCUMENT"
+        )
+    if scoped_scope_statuses:
+        terminal_meta["scope_status"] = scoped_scope_statuses[0]
+    elif merged_scope is not None and merged_scope.scope_error_code:
+        terminal_meta["scope_status"] = merged_scope.scope_error_code
+    if scoped_answers:
+        chosen_status = terminal_meta.get("answer_status")
+        # Prefer the answer corresponding to the dominant status (e.g. INSUFFICIENT_EVIDENCE over NOT_FOUND_IN_DOCUMENT)
+        matched_ans = next(
+            (
+                str(out.get("answer") or "").strip()
+                for _bid, out in branch_outputs
+                if isinstance(out, Mapping)
+                and str(out.get("answer_status") or "").strip().upper() == chosen_status
+                and str(out.get("answer") or "").strip()
+            ),
+            scoped_answers[0],
+        )
+        terminal_meta["answer"] = matched_ans
+
+    return merged_scope, merged_obs, terminal_meta
+
+
+def _apply_scope_filter_if_strict(
+    chunks: list[dict[str, Any]],
+    scope: RetrievalScope | None,
+) -> list[dict[str, Any]]:
+    if scope is None:
+        return chunks
+    if not scope.scope_valid:
+        return []
+    if scope.strict_page_scope or scope.document_ids or scope.document_hashes:
+        return scope.filter_chunks(chunks)
+    return chunks
+
+
 def merge_parallel_branch_results(
     branch_outputs: Sequence[tuple[str, Mapping[str, Any]]],
     *,
@@ -697,13 +813,26 @@ def merge_parallel_branch_results(
     previous_seen_chunks: Sequence[Mapping[str, Any]] | None = None,
     round_index: int = 0,
     doc_path_by_branch: Mapping[str, str | None] | None = None,
+    retrieval_scope: Any = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
     """
     Unified parallel evidence aggregator shared across sub-query DAGs, document fan-out DAGs,
     and Supervisor Hub parallel dispatch.
     Preserves multi-branch provenance, `discovered_by_branches`, per-branch top-1 coverage,
+    strict `RetrievalScope` filtering on both `retrieved_docs` and `seen_chunks`,
     and full pre-truncation `seen_chunks` / `no_new_evidence` calculation.
     """
+    merged_scope, _obs, _term = _collect_branch_scope_and_terminal_status(
+        branch_outputs, parent_scope=retrieval_scope
+    )
+    scoped_prev_seen = (
+        _apply_scope_filter_if_strict(
+            [dict(c) for c in previous_seen_chunks if isinstance(c, Mapping)],
+            merged_scope,
+        )
+        if previous_seen_chunks is not None
+        else None
+    )
     enriched_branch_outputs: list[tuple[str, dict[str, Any]]] = []
     branch_lists: list[list[dict[str, Any]]] = []
     branch_ids: list[str] = []
@@ -713,16 +842,24 @@ def merge_parallel_branch_results(
         if not isinstance(output, Mapping):
             continue
         d_path = doc_path_by_branch.get(branch_id) if doc_path_by_branch else None
-        enriched_docs = [
-            _enrich_chunk_lineage(c, doc_path=d_path, task_id=branch_id)
-            for c in (output.get("retrieved_docs") or [])
-            if isinstance(c, Mapping)
-        ]
-        enriched_seen = [
-            _enrich_chunk_lineage(c, doc_path=d_path, task_id=branch_id)
-            for c in (output.get("seen_chunks") or [])
-            if isinstance(c, Mapping)
-        ]
+        # A sibling's valid scope must never authorize evidence from this branch.
+        branch_scope = RetrievalScope.from_state(output.get("retrieval_scope"))
+        enriched_docs = _apply_scope_filter_if_strict(
+            [
+                _enrich_chunk_lineage(c, doc_path=d_path, task_id=branch_id)
+                for c in (output.get("retrieved_docs") or [])
+                if isinstance(c, Mapping) and (branch_scope is None or branch_scope.matches(c))
+            ],
+            merged_scope,
+        )
+        enriched_seen = _apply_scope_filter_if_strict(
+            [
+                _enrich_chunk_lineage(c, doc_path=d_path, task_id=branch_id)
+                for c in (output.get("seen_chunks") or [])
+                if isinstance(c, Mapping) and (branch_scope is None or branch_scope.matches(c))
+            ],
+            merged_scope,
+        )
         enriched_branch_outputs.append(
             (branch_id, {**output, "retrieved_docs": enriched_docs, "seen_chunks": enriched_seen})
         )
@@ -762,9 +899,11 @@ def merge_parallel_branch_results(
 
     merged_seen, no_new_ev = merge_seen_chunks_across_branches(
         enriched_branch_outputs,
-        previous_seen_chunks=previous_seen_chunks,
+        previous_seen_chunks=scoped_prev_seen,
         round_index=round_index,
     )
+    merged_docs = _apply_scope_filter_if_strict(merged_docs, merged_scope)
+    merged_seen = _apply_scope_filter_if_strict(merged_seen, merged_scope)
     return merged_docs, merged_seen, no_new_ev
 
 
@@ -807,6 +946,7 @@ async def execute_retrieval_dag_async(
     task_kind: TaskKind | None = None,
     dag_manifest: Mapping[str, Any] | None = None,
     previous_seen_chunks: Sequence[Mapping[str, Any]] | None = None,
+    retrieval_scope: Any = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """
     Executes parallel sub-query retrieval tasks followed by a dependent merge task
@@ -884,7 +1024,6 @@ async def execute_retrieval_dag_async(
             branch_ids: list[str] = []
             branch_outputs: list[tuple[str, Mapping[str, Any]]] = []
             extra_updates: dict[str, Any] = {}
-            ocr_scopes: list[dict[str, Any]] = []
             for dep_id, dep_out in deps.items():
                 if dep_out.status == TaskStatus.COMPLETED and isinstance(dep_out.output, dict):
                     branch_outputs.append((dep_id, dep_out.output))
@@ -892,43 +1031,89 @@ async def execute_retrieval_dag_async(
                     if isinstance(docs, list) and len(docs) > 0:
                         branch_lists.append(docs)
                         branch_ids.append(dep_id)
-                    b_schema = dep_out.output.get("document_schema")
-                    if isinstance(b_schema, Mapping) and isinstance(b_schema.get("retrieval_scope"), Mapping):
-                        r_scope = dict(b_schema["retrieval_scope"])
-                        if r_scope.get("retrieval_status") == "NO_TEXT_CHUNKS_NEED_READER_FALLBACK":
-                            ocr_scopes.append(r_scope)
                     for passthrough_key in ("alpha", "top_k"):
                         if passthrough_key in dep_out.output and passthrough_key not in extra_updates:
                             extra_updates[passthrough_key] = dep_out.output[passthrough_key]
-            if not branch_lists:
-                if ocr_scopes:
+
+            merged_scope, merged_obs, terminal_meta = _collect_branch_scope_and_terminal_status(
+                branch_outputs,
+                parent_scope=retrieval_scope,
+            )
+            scoped_prev_seen = (
+                _apply_scope_filter_if_strict(
+                    [dict(c) for c in previous_seen_chunks if isinstance(c, Mapping)],
+                    merged_scope,
+                )
+                if previous_seen_chunks is not None
+                else None
+            )
+            scoped_branch_outputs: list[tuple[str, Mapping[str, Any]]] = []
+            scoped_branch_lists: list[list[dict[str, Any]]] = []
+            scoped_branch_ids: list[str] = []
+            for bid, bout in branch_outputs:
+                s_docs = _apply_scope_filter_if_strict(
+                    [dict(c) for c in (bout.get("retrieved_docs") or []) if isinstance(c, Mapping)],
+                    merged_scope,
+                )
+                s_seen = _apply_scope_filter_if_strict(
+                    [dict(c) for c in (bout.get("seen_chunks") or []) if isinstance(c, Mapping)],
+                    merged_scope,
+                )
+                scoped_branch_outputs.append((bid, {**bout, "retrieved_docs": s_docs, "seen_chunks": s_seen}))
+                if s_docs:
+                    scoped_branch_lists.append(s_docs)
+                    scoped_branch_ids.append(bid)
+
+            if not scoped_branch_lists:
+                has_scoped_terminal = bool(
+                    terminal_meta.get("has_ocr_fallback")
+                    or terminal_meta.get("answer_status")
+                    or (merged_scope is not None and not merged_scope.scope_valid)
+                )
+                if has_scoped_terminal:
                     merged_seen, no_new_ev = merge_seen_chunks_across_branches(
-                        branch_outputs,
-                        previous_seen_chunks=previous_seen_chunks,
+                        scoped_branch_outputs,
+                        previous_seen_chunks=scoped_prev_seen,
                         round_index=round_index,
                     )
-                    return {
+                    merged_seen = _apply_scope_filter_if_strict(merged_seen, merged_scope)
+                    empty_payload: dict[str, Any] = {
                         **extra_updates,
                         "retrieved_docs": [],
                         "seen_chunks": merged_seen,
-                        "no_new_evidence": no_new_ev,
-                        "document_schema": {"retrieval_scope": ocr_scopes[0]},
+                        "no_new_evidence": True if not merged_seen else no_new_ev,
                     }
+                    if merged_scope is not None:
+                        empty_payload["retrieval_scope"] = merged_scope.to_state_dict()
+                    if terminal_meta.get("answer_status"):
+                        empty_payload["answer_status"] = terminal_meta["answer_status"]
+                    if terminal_meta.get("scope_status"):
+                        empty_payload["scope_status"] = terminal_meta["scope_status"]
+                    if terminal_meta.get("answer"):
+                        empty_payload["answer"] = terminal_meta["answer"]
+                    if merged_obs:
+                        empty_payload["document_schema"] = {"retrieval_scope": merged_obs}
+                    return empty_payload
                 raise RuntimeError("All parallel investigation branches failed to produce evidence.")
-            merged_docs = merge_branch_chunks(branch_lists, top_k=top_k, branch_ids=branch_ids)
+
+            merged_docs = merge_branch_chunks(scoped_branch_lists, top_k=top_k, branch_ids=scoped_branch_ids)
+            merged_docs = _apply_scope_filter_if_strict(merged_docs, merged_scope)
             merged_seen, no_new_ev = merge_seen_chunks_across_branches(
-                branch_outputs,
-                previous_seen_chunks=previous_seen_chunks,
+                scoped_branch_outputs,
+                previous_seen_chunks=scoped_prev_seen,
                 round_index=round_index,
             )
+            merged_seen = _apply_scope_filter_if_strict(merged_seen, merged_scope)
             result_payload: dict[str, Any] = {
                 **extra_updates,
                 "retrieved_docs": merged_docs,
                 "seen_chunks": merged_seen,
                 "no_new_evidence": no_new_ev,
             }
-            if ocr_scopes:
-                result_payload["document_schema"] = {"retrieval_scope": ocr_scopes[0]}
+            if merged_scope is not None:
+                result_payload["retrieval_scope"] = merged_scope.to_state_dict()
+            if merged_obs:
+                result_payload["document_schema"] = {"retrieval_scope": merged_obs}
             return result_payload
 
         branch_query = query_by_task[task.id]
@@ -972,6 +1157,7 @@ def execute_retrieval_dag(
     task_kind: TaskKind | None = None,
     dag_manifest: Mapping[str, Any] | None = None,
     previous_seen_chunks: Sequence[Mapping[str, Any]] | None = None,
+    retrieval_scope: Any = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Synchronous wrapper for invoking execute_retrieval_dag_async inside LangGraph nodes."""
     return run_coro_sync(
@@ -984,6 +1170,7 @@ def execute_retrieval_dag(
             task_kind=task_kind,
             dag_manifest=dag_manifest,
             previous_seen_chunks=previous_seen_chunks,
+            retrieval_scope=retrieval_scope,
         )
     )
 
@@ -1025,6 +1212,7 @@ async def execute_document_fanout_dag_async(
     budget: ResearchDAGBudget | None = None,
     round_index: int = 0,
     previous_seen_chunks: Sequence[Mapping[str, Any]] | None = None,
+    retrieval_scope: Any = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """
     Fans out retrieval per document via TaskScheduler (one task per PDF path, bounded concurrency),
@@ -1070,11 +1258,7 @@ async def execute_document_fanout_dag_async(
 
     async def _executor(task: ResearchTask, deps: Mapping[str, TaskOutcome]) -> Any:
         if task.id == merge_tid:
-            branch_lists: list[list[dict[str, Any]]] = []
-            branch_ids: list[str] = []
-            branch_outputs: list[tuple[str, Mapping[str, Any]]] = []
-            top_per_doc: list[dict[str, Any]] = []
-            ocr_scopes: list[dict[str, Any]] = []
+            raw_branch_outputs: list[tuple[str, Mapping[str, Any]]] = []
             for dep_id, dep_out in deps.items():
                 if dep_out.status != TaskStatus.COMPLETED or not isinstance(dep_out.output, dict):
                     continue
@@ -1089,30 +1273,67 @@ async def execute_document_fanout_dag_async(
                     for c in (dep_out.output.get("seen_chunks") or [])
                     if isinstance(c, Mapping)
                 ]
-                branch_outputs.append((dep_id, {**dep_out.output, "retrieved_docs": enriched_docs, "seen_chunks": enriched_seen}))
-                b_schema = dep_out.output.get("document_schema")
-                if isinstance(b_schema, Mapping) and isinstance(b_schema.get("retrieval_scope"), Mapping):
-                    r_scope = dict(b_schema["retrieval_scope"])
-                    if r_scope.get("retrieval_status") == "NO_TEXT_CHUNKS_NEED_READER_FALLBACK":
-                        ocr_scopes.append(r_scope)
-                if enriched_docs:
-                    branch_lists.append(enriched_docs)
+                raw_branch_outputs.append(
+                    (dep_id, {**dep_out.output, "retrieved_docs": enriched_docs, "seen_chunks": enriched_seen})
+                )
+
+            merged_scope, merged_obs, terminal_meta = _collect_branch_scope_and_terminal_status(
+                raw_branch_outputs,
+                parent_scope=retrieval_scope,
+            )
+            scoped_prev_seen = (
+                _apply_scope_filter_if_strict(
+                    [dict(c) for c in previous_seen_chunks if isinstance(c, Mapping)],
+                    merged_scope,
+                )
+                if previous_seen_chunks is not None
+                else None
+            )
+
+            branch_lists: list[list[dict[str, Any]]] = []
+            branch_ids: list[str] = []
+            branch_outputs: list[tuple[str, Mapping[str, Any]]] = []
+            top_per_doc: list[dict[str, Any]] = []
+            for dep_id, bout in raw_branch_outputs:
+                s_docs = _apply_scope_filter_if_strict(list(bout.get("retrieved_docs") or []), merged_scope)
+                s_seen = _apply_scope_filter_if_strict(list(bout.get("seen_chunks") or []), merged_scope)
+                branch_outputs.append((dep_id, {**bout, "retrieved_docs": s_docs, "seen_chunks": s_seen}))
+                if s_docs:
+                    branch_lists.append(s_docs)
                     branch_ids.append(dep_id)
-                    top_per_doc.append(enriched_docs[0])
+                    top_per_doc.append(s_docs[0])
+
             if not branch_lists:
-                if ocr_scopes:
+                has_scoped_terminal = bool(
+                    terminal_meta.get("has_ocr_fallback")
+                    or terminal_meta.get("answer_status")
+                    or (merged_scope is not None and not merged_scope.scope_valid)
+                )
+                if has_scoped_terminal:
                     merged_seen, no_new_ev = merge_seen_chunks_across_branches(
                         branch_outputs,
-                        previous_seen_chunks=previous_seen_chunks,
+                        previous_seen_chunks=scoped_prev_seen,
                         round_index=round_index,
                     )
-                    return {
+                    merged_seen = _apply_scope_filter_if_strict(merged_seen, merged_scope)
+                    empty_payload: dict[str, Any] = {
                         "retrieved_docs": [],
                         "seen_chunks": merged_seen,
-                        "no_new_evidence": no_new_ev,
-                        "document_schema": {"retrieval_scope": ocr_scopes[0]},
+                        "no_new_evidence": True if not merged_seen else no_new_ev,
                     }
+                    if merged_scope is not None:
+                        empty_payload["retrieval_scope"] = merged_scope.to_state_dict()
+                    if terminal_meta.get("answer_status"):
+                        empty_payload["answer_status"] = terminal_meta["answer_status"]
+                    if terminal_meta.get("scope_status"):
+                        empty_payload["scope_status"] = terminal_meta["scope_status"]
+                    if terminal_meta.get("answer"):
+                        empty_payload["answer"] = terminal_meta["answer"]
+                    if merged_obs:
+                        empty_payload["document_schema"] = {"retrieval_scope": merged_obs}
+                    return empty_payload
                 raise RuntimeError("All per-document retrieval fan-out branches failed to produce evidence.")
+
             effective_top_k = max(int(top_k or 8), len(branch_lists))
             fused = merge_branch_chunks(branch_lists, top_k=effective_top_k + len(branch_lists), branch_ids=branch_ids)
             # Guarantee every responsive document retains at least its #1 chunk before filling by RRF score
@@ -1133,14 +1354,21 @@ async def execute_document_fanout_dag_async(
                     break
             merged_seen, no_new_ev = merge_seen_chunks_across_branches(
                 branch_outputs,
-                previous_seen_chunks=previous_seen_chunks,
+                previous_seen_chunks=scoped_prev_seen,
                 round_index=round_index,
             )
-            return {
-                "retrieved_docs": balanced[:effective_top_k],
-                "seen_chunks": merged_seen,
+            final_docs = _apply_scope_filter_if_strict(balanced[:effective_top_k], merged_scope)
+            final_seen = _apply_scope_filter_if_strict(merged_seen, merged_scope)
+            result_payload: dict[str, Any] = {
+                "retrieved_docs": final_docs,
+                "seen_chunks": final_seen,
                 "no_new_evidence": no_new_ev,
             }
+            if merged_scope is not None:
+                result_payload["retrieval_scope"] = merged_scope.to_state_dict()
+            if merged_obs:
+                result_payload["document_schema"] = {"retrieval_scope": merged_obs}
+            return result_payload
 
         d_path = path_by_task[task.id]
         return await run_in_thread_cancellable(retrieve_document, d_path)
@@ -1177,6 +1405,7 @@ def execute_document_fanout_dag(
     budget: ResearchDAGBudget | None = None,
     round_index: int = 0,
     previous_seen_chunks: Sequence[Mapping[str, Any]] | None = None,
+    retrieval_scope: Any = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Synchronous wrapper for per-document parallel fan-out retrieval with lineage preservation."""
     return run_coro_sync(
@@ -1187,6 +1416,7 @@ def execute_document_fanout_dag(
             budget=budget,
             round_index=round_index,
             previous_seen_chunks=previous_seen_chunks,
+            retrieval_scope=retrieval_scope,
         )
     )
 

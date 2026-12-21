@@ -5,6 +5,7 @@ from copy import deepcopy
 import re
 import unicodedata
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from typing import Any, Callable, Iterator
 
 from core.claim_semantics import (
@@ -19,6 +20,7 @@ from core.claim_semantics import (
     strip_refuted_contrastive_clause,
     verify_derived_claim,
 )
+from core.retrieval_scope import RetrievalScope
 from core.schemas import (
     VerificationStatus,
     collect_extraction_caveats,
@@ -48,18 +50,40 @@ def evidence_quote(item: dict[str, Any]) -> str:
     return quote if isinstance(quote, str) else ""
 
 
-def claim_text(item: dict[str, Any]) -> str:
+def claim_text(item: Mapping[str, Any]) -> str:
     text = item.get("claim_text") or item.get("claim") or item.get("text")
     return text if isinstance(text, str) else ""
 
 
-def published_claim_id(item: dict[str, Any], position: int) -> str:
-    claim_id = item.get("claim_id") or item.get("id")
-    return claim_id if isinstance(claim_id, str) and claim_id else f"claim_{position}"
+def has_ambiguous_claim_identity(item: Mapping[str, Any]) -> bool:
+    """Return True when a claim record specifies both `claim_id` and `id` with different non-empty values."""
+    raw_cid = item.get("claim_id")
+    raw_id = item.get("id")
+    s_cid = raw_cid.strip() if isinstance(raw_cid, str) else ""
+    s_id = raw_id.strip() if isinstance(raw_id, str) else ""
+    return bool(s_cid and s_id and s_cid != s_id)
+
+
+def published_claim_id(item: Mapping[str, Any], position: int) -> str:
+    raw_cid = item.get("claim_id")
+    raw_id = item.get("id")
+    s_cid = raw_cid.strip() if isinstance(raw_cid, str) else ""
+    s_id = raw_id.strip() if isinstance(raw_id, str) else ""
+    claim_id = s_cid or s_id
+    return claim_id if claim_id else f"claim_{position}"
 
 
 def _normalized(text: str) -> str:
     return " ".join(unicodedata.normalize("NFC", text).split())
+
+
+def _conflicting_claim_text(item: Mapping[str, Any], normalized_text: str) -> bool:
+    """All populated aliases must describe the same claim before it can be published or saved."""
+    return any(
+        not isinstance(value, str) or _normalized(value) != normalized_text
+        for key in ("claim_text", "claim", "text")
+        if (value := item.get(key))
+    )
 
 
 def _math_normalized(text: str) -> str:
@@ -464,9 +488,17 @@ def _numeric_literals(text: str, *, for_source: bool = False) -> set[str]:
 
 
 def _span_source_matches(state: AgentState) -> Iterator[tuple[dict[str, Any], list[dict[str, Any]]]]:
+    active_scope = RetrievalScope.from_state(state.get("retrieval_scope"))
+    enforce_scope = active_scope is not None and (
+        (not active_scope.scope_valid)
+        or active_scope.strict_page_scope
+        or bool(active_scope.document_ids or active_scope.document_hashes)
+    )
     source_index = defaultdict(list)
     for unit in state.get("source_units") or []:
         if isinstance(unit, dict) and isinstance(unit.get("id"), str):
+            if enforce_scope and active_scope is not None and not active_scope.matches(unit):
+                continue
             text = _normalized(evidence_quote(unit))
             source_index[unit["id"], citation_location(unit)].append((text, unit))
 
@@ -474,6 +506,8 @@ def _span_source_matches(state: AgentState) -> Iterator[tuple[dict[str, Any], li
     counts = Counter(span["id"] for span in candidates if isinstance(span, dict) and isinstance(span.get("id"), str))
     for span in candidates:
         if not isinstance(span, dict):
+            continue
+        if enforce_scope and active_scope is not None and not active_scope.matches(span):
             continue
         evidence_id = span.get("id")
         unit_id = span.get("source_unit_id") or span.get("unit_id")
@@ -538,21 +572,44 @@ def audit_claim_citations(state: AgentState) -> dict[str, Any]:
             claims_by_text[_normalized(claim_text(claim))].append(claim)
 
     verified = [
-        (published_claim_id(claim, position), claim)
+        (position, published_claim_id(claim, position), claim)
         for position, claim in enumerate(state.get("verified_claims") or [], start=1)
         if isinstance(claim, dict)
     ]
-    counts = Counter(claim_id for claim_id, _ in verified)
+    counts = Counter(claim_id for _, claim_id, _ in verified)
+    alias_owners: dict[str, set[int]] = defaultdict(set)
+    for pos, pub_id, clm in verified:
+        alias_owners[pub_id].add(pos)
+        for k in ("claim_id", "id"):
+            v = clm.get(k)
+            if isinstance(v, str) and v.strip():
+                alias_owners[v.strip()].add(pos)
     claims = {}
-    for claim_id, check in verified:
+    for pos, claim_id, check in verified:
         text = _normalized(claim_text(check))
         status_raw = str(check.get("status", "")).lower()
         if not text or counts[claim_id] != 1 or status_raw not in {"", "support", "supported"}:
             continue
+        if has_ambiguous_claim_identity(check) or len(alias_owners.get(claim_id, ())) > 1:
+            claims[claim_id] = {
+                "status": "ambiguous_claim_identity",
+                "evidence_ids": [],
+                "missing_values": [],
+                "reason": "conflicting_or_crossed_claim_id",
+            }
+            continue
+        if _conflicting_claim_text(check, text):
+            claims[claim_id] = {
+                "status": "ambiguous_claim_text",
+                "evidence_ids": [],
+                "missing_values": [],
+                "reason": "conflicting_claim_text",
+            }
+            continue
         links = _link_ids(check)
         matched_summary_claim: dict[str, Any] | None = None
         matches = claims_by_text.get(text, [])
-        exact_ids = [claim for claim in matches if (claim.get("id") or claim.get("claim_id")) == claim_id]
+        exact_ids = [claim for claim in matches if published_claim_id(claim, 0) == claim_id]
         matching_claims = exact_ids or matches
         if len(matching_claims) == 1:
             matched_summary_claim = matching_claims[0]

@@ -64,12 +64,16 @@ DOCUMENT_EXTENSIONS = {".pdf", ".txt", ".md"}
 CHECKPOINT_STATE_KEYS = (
     "run_id",
     "source_run_id",
+    "owner_id",
+    "workspace_id",
+    "session_id",
     "query",
     "query_with_context",
     "resolved_query",
     "inherited_entities",
     "chat_history",
     "document_scope",
+    "retrieval_scope",
     "query_language",
     "answer_language",
     "source_language",
@@ -295,6 +299,7 @@ class ResearchRequest:
     resumed_from_node: str | None = None
     resume_start_at_node: str | None = None
     owner_id: str | None = None
+    workspace_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1732,9 +1737,10 @@ class ResearchRunService:
         *,
         config: RunConfig | None = None,
         mode: str | None = None,
+        owner_id: str | None = None,
     ) -> ResearchRun:
         """Creates a recovered run initialized from the latest persisted SQLite checkpoint."""
-        record = await asyncio.to_thread(db.get_run, source_run_id)
+        record = await asyncio.to_thread(db.get_run, source_run_id, owner_id=owner_id)
         if not record:
             raise KeyError(f"Run '{source_run_id}' not found.")
         checkpoint = await asyncio.to_thread(db.get_latest_run_checkpoint, source_run_id)
@@ -1824,6 +1830,18 @@ class ResearchRunService:
             supervisor_mode=saved_supervisor_mode,
         )
 
+        saved_owner_id = (
+            str(record.get("owner_id") or "").strip()
+            or str(ckpt_state.get("owner_id") or "").strip()
+            or (owner_id.strip() if isinstance(owner_id, str) and owner_id.strip() else None)
+        )
+        saved_workspace_id = str(ckpt_state.get("workspace_id") or "").strip() or None
+        saved_session_id = (
+            str(record.get("session_id") or "").strip()
+            or str(ckpt_state.get("session_id") or "").strip()
+            or None
+        )
+
         request = ResearchRequest(
             query=str(ckpt_state.get("query") or record.get("question") or ""),
             config=run_cfg,
@@ -1841,7 +1859,9 @@ class ResearchRunService:
             answer_language=saved_answer_lang,
             supervisor_mode=saved_supervisor_mode,
             enable_retrieval_strategy_switch=saved_strategy_switch,
-            session_id=record.get("session_id"),
+            session_id=saved_session_id,
+            owner_id=saved_owner_id,
+            workspace_id=saved_workspace_id,
             resume_state=ckpt_state,
             resume_integrity=integrity,
             resumed_from_run_id=source_run_id,
@@ -1970,7 +1990,19 @@ class ResearchRunService:
         ):
             self._token_ledgers[record["id"]] = ledger
             self._record_live_progress(record["id"], _build_initial_live_progress(record["id"], request.query, sources))
-            task = asyncio.create_task(self._execute(record["id"], request, sources, traces, steps, execution, ledger))
+            task = asyncio.create_task(
+                self._execute(
+                    record["id"],
+                    request,
+                    sources,
+                    traces,
+                    steps,
+                    execution,
+                    ledger,
+                    persisted_session_id=record.get("session_id"),
+                    persisted_owner_id=record.get("owner_id"),
+                )
+            )
         self.tasks[record["id"]] = task
         return ResearchRun(record, task, steps)
 
@@ -1983,6 +2015,9 @@ class ResearchRunService:
         steps: asyncio.Queue[RunStep | None] | None,
         execution: _ComparisonExecution | None,
         ledger: RunTokenLedger,
+        *,
+        persisted_session_id: str | None = None,
+        persisted_owner_id: str | None = None,
     ) -> ResearchResult:
         run_started_monotonic = time.monotonic()
         paths = [source["path"] for source in sources]
@@ -1998,8 +2033,20 @@ class ResearchRunService:
         effective_supervisor_mode = (
             raw_sup_mode if raw_sup_mode in {"pipeline", "hub", "hybrid_p2p"} else "hub"
         )
+        effective_owner_id = (
+            str(persisted_owner_id or request.owner_id or "shared").strip() or "shared"
+        )
+        effective_workspace_id = (
+            str(request.workspace_id or "default").strip() or "default"
+        )
+        effective_session_id = (
+            str(persisted_session_id or request.session_id or "").strip() or None
+        )
         state: dict[str, Any] = {
             "run_id": run_id,
+            "owner_id": effective_owner_id,
+            "workspace_id": effective_workspace_id,
+            "session_id": effective_session_id,
             "query": request.query,
             "query_language": lang_bundle["query_language"],
             "answer_language": lang_bundle["answer_language"],
@@ -2030,8 +2077,13 @@ class ResearchRunService:
             if paths:
                 state["pdf_path"] = paths[0]
                 state["pdf_paths"] = paths
-        # Always bind the active executing `run_id` (and preserve `source_run_id` lineage when resuming).
+        # Always bind the active executing `run_id`, authenticated `owner_id`/`workspace_id`,
+        # and SQLite-accepted `session_id` (distinct from `run_id` so resume never overwrites conversation ID).
         state["run_id"] = run_id
+        state["owner_id"] = effective_owner_id
+        state["workspace_id"] = effective_workspace_id
+        if effective_session_id:
+            state["session_id"] = effective_session_id
         if request.resumed_from_run_id:
             state["source_run_id"] = request.resumed_from_run_id
             if isinstance(state.get("pending_tasks"), list):

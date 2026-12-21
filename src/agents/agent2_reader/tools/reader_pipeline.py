@@ -769,7 +769,8 @@ def build_source_units_from_docs(
             for k in (
                 "document_scope_id", "latex", "equation", "equation_number", "variable_definitions",
                 "domain_constraints", "equation_components", "equation_metadata",
-                "table_metadata", "diagram_metadata", "chart_metadata",
+                "table_metadata", "diagram_metadata", "chart_metadata", "figure_metadata",
+                "needs_vision_verification", "vision_verification",
                 "figure_id", "ocr_engine", "ocr_confidence",
             )
             if k in doc and doc[k] is not None

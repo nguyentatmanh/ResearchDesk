@@ -433,6 +433,10 @@ def _next_default_role(
         return "retrieval"
 
     if last_role == "retrieval":
+        from core.retrieval_scope import is_invalid_retrieval_scope
+
+        if is_invalid_retrieval_scope(state) and not (state.get("retrieved_docs") or []):
+            return "writer"
         if comparison_plan:
             schedule = comparison_schedule(state.get("reasoning_trace") or [])
             if schedule is not None:
@@ -668,6 +672,64 @@ def supervisor_hub_step(
             "agent_messages": messages,
             "reasoning_trace": trace,
         }
+
+    # Case 0.5: Invalid RetrievalScope (e.g. Page 99 out of range or blank/OCR-failed target page)
+    # Short-circuit directly to Writer so no downstream Reader/Summarizer/Fact-Checker/Escalation
+    # mutates the exact scope answer_status or specific user-facing explanation.
+    if last_role == "retrieval" and not (state.get("retrieved_docs") or []):
+        from core.retrieval_scope import RetrievalScope, is_invalid_retrieval_scope
+
+        if is_invalid_retrieval_scope(state):
+            r_sc = RetrievalScope.from_state(state.get("retrieval_scope"))
+            sc_reason = (r_sc.scope_error_code if r_sc else "") or "invalid_retrieval_scope"
+            writer_task = AgentTask(
+                role="writer",
+                objective=_ROLE_OBJECTIVES["writer"],
+                sender="retrieval",
+                reason=sc_reason,
+                round_index=round_idx,
+                parent_task_id=parent_task_id,
+                correlation_id=correlation_id,
+                run_id=run_id,
+            )
+            trace.append({
+                "node": "SupervisorHub",
+                "action": "supervisor_hub_dispatched",
+                "next_role": "writer",
+                "next_node": "writer_node",
+                "reason": sc_reason,
+                "policy_source": "invalid_retrieval_scope_short_circuit",
+                "task_id": writer_task.task_id,
+                "parent_task_id": writer_task.parent_task_id,
+                "correlation_id": writer_task.correlation_id,
+                "round_index": round_idx,
+            })
+            messages.append(make_agent_message(
+                sender="supervisor",
+                recipient="writer",
+                kind="task_assigned",
+                action="invalid_retrieval_scope_short_circuit",
+                reason=sc_reason,
+                task_id=writer_task.task_id,
+                parent_task_id=writer_task.parent_task_id,
+                correlation_id=writer_task.correlation_id,
+                run_id=run_id,
+                round_index=round_idx,
+            ))
+            short_out: dict[str, Any] = {
+                "pending_tasks": [writer_task.to_dict()],
+                "agent_messages": messages,
+                "reasoning_trace": trace,
+            }
+            if r_sc is not None:
+                exp_status = r_sc.expected_answer_status()
+                if exp_status:
+                    short_out["answer_status"] = exp_status
+                if not str(state.get("answer") or "").strip():
+                    short_out["answer"] = r_sc.format_user_message(
+                        language=str(state.get("answer_language") or "vi")
+                    )
+            return short_out
 
     # Case 1: Evaluate specialist's explicit decision when present
     approved_handoff = None

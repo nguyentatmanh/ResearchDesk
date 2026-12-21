@@ -353,6 +353,9 @@ ORCHESTRATION_STRIP_KEYS: frozenset[str] = frozenset({
 COMMON_TASK_STATE_KEYS: frozenset[str] = frozenset({
     "run_id",
     "source_run_id",
+    "owner_id",
+    "workspace_id",
+    "session_id",
     "query",
     "question",
     "resolved_query",
@@ -372,6 +375,7 @@ COMMON_TASK_STATE_KEYS: frozenset[str] = frozenset({
     "supervisor_mode",
     "publication_policy",
     "processing_status",
+    "retrieval_scope",
 })
 
 # Explicit minimal per-role working-set allowlists (audited across all 6 modes + core helpers).
@@ -679,6 +683,45 @@ def _compute_task_depths(tasks: Iterable[AgentTask]) -> dict[str, int]:
     return memo
 
 
+def _merge_schema_retrieval_scope_observations(
+    existing: Mapping[str, Any] | None,
+    incoming: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Order-independently merge observed `document_schema['retrieval_scope']` telemetry across branches."""
+    a = dict(existing) if isinstance(existing, Mapping) else {}
+    b = dict(incoming) if isinstance(incoming, Mapping) else {}
+    if not a:
+        return b
+    if not b:
+        return a
+
+    merged: dict[str, Any] = {**a, **b}
+    for list_key in ("selected_pdfs", "scoped_doc_ids", "document_ids", "document_hashes", "requested_pages"):
+        vals_a = a.get(list_key)
+        vals_b = b.get(list_key)
+        if isinstance(vals_a, (list, tuple, set)) or isinstance(vals_b, (list, tuple, set)):
+            combined = list(vals_a or []) + list(vals_b or [])
+            try:
+                merged[list_key] = sorted(set(combined))
+            except TypeError:
+                merged[list_key] = list(dict.fromkeys(combined))
+
+    if isinstance(a.get("allowed_pages"), Mapping) or isinstance(b.get("allowed_pages"), Mapping):
+        pages_map: dict[str, set[int]] = {}
+        for src in (a.get("allowed_pages"), b.get("allowed_pages")):
+            if isinstance(src, Mapping):
+                for k, pv in src.items():
+                    if isinstance(pv, (list, tuple, set)):
+                        pages_map.setdefault(str(k), set()).update(
+                            int(x) for x in pv if isinstance(x, int) and not isinstance(x, bool)
+                        )
+        merged["allowed_pages"] = {k: sorted(v) for k, v in sorted(pages_map.items())}
+
+    if "is_pdf_scoped" in a or "is_pdf_scoped" in b:
+        merged["is_pdf_scoped"] = bool(a.get("is_pdf_scoped") or b.get("is_pdf_scoped"))
+    return merged
+
+
 def _merge_role_outputs(
     base_state: Mapping[str, Any],
     ordered_pairs: list[tuple[AgentTask, dict[str, Any]]],
@@ -686,6 +729,8 @@ def _merge_role_outputs(
     round_index: int,
 ) -> dict[str, Any]:
     """Merge validated outputs from one or more completed specialist tasks in topological order."""
+    from core.retrieval_scope import RetrievalScope, merge_parallel_retrieval_scopes
+
     merged: dict[str, Any] = {}
     retrieval_branches: list[tuple[str, dict[str, Any]]] = []
     doc_path_by_branch: dict[str, str | None] = {}
@@ -697,16 +742,29 @@ def _merge_role_outputs(
         else {}
     )
     schema_touched = False
+    root_scope = RetrievalScope.from_state(base_state.get("retrieval_scope"))
+    branch_scopes: list[RetrievalScope] = []
 
+    retrieval_statuses: list[str] = []
+    retrieval_answers: dict[str, str] = {}
     for task, payload in ordered_pairs:
         if not isinstance(payload, Mapping):
             continue
+        if payload.get("retrieval_scope") is not None:
+            parsed_bscope = RetrievalScope.from_state(payload.get("retrieval_scope"))
+            if parsed_bscope is not None:
+                branch_scopes.append(parsed_bscope)
         if task.role == "retrieval":
             retrieval_branches.append((task.task_id, dict(payload)))
             meta = task.metadata or {}
             doc_path_by_branch[task.task_id] = (
                 str(meta.get("target_doc_id") or meta.get("target_pdf") or "").strip() or None
             )
+            st_val = str(payload.get("answer_status") or "").strip().upper()
+            if st_val:
+                retrieval_statuses.append(st_val)
+                if payload.get("answer"):
+                    retrieval_answers.setdefault(st_val, str(payload["answer"]))
         if task.role == "reader" and isinstance(payload.get("source_units"), list):
             for u in payload["source_units"]:
                 if isinstance(u, dict):
@@ -715,7 +773,14 @@ def _merge_role_outputs(
                         seen_unit_keys.add(uk)
                         new_units.append(u)
         if isinstance(payload.get("document_schema"), Mapping):
-            merged_schema.update(dict(payload["document_schema"]))
+            incoming_schema = dict(payload["document_schema"])
+            inc_obs_scope = incoming_schema.pop("retrieval_scope", None)
+            merged_schema.update(incoming_schema)
+            if isinstance(inc_obs_scope, Mapping):
+                merged_schema["retrieval_scope"] = _merge_schema_retrieval_scope_observations(
+                    merged_schema.get("retrieval_scope") if isinstance(merged_schema.get("retrieval_scope"), Mapping) else None,
+                    inc_obs_scope,
+                )
             schema_touched = True
 
         # Propagate role-specific state fields cleanly in topological order
@@ -773,6 +838,19 @@ def _merge_role_outputs(
                 if k in payload:
                     merged[k] = payload[k]
 
+    effective_scope = merge_parallel_retrieval_scopes(root_scope, branch_scopes)
+    scope_constrains = bool(
+        effective_scope is not None
+        and (
+            not effective_scope.scope_valid
+            or effective_scope.strict_page_scope
+            or effective_scope.document_ids
+            or effective_scope.document_hashes
+        )
+    )
+    if effective_scope is not None:
+        merged["retrieval_scope"] = effective_scope.to_state_dict()
+
     if retrieval_branches:
         top_k = max(4, int(base_state.get("top_k") or 10), len(retrieval_branches) * 2)
         prev_seen = list(base_state.get("seen_chunks") or [])
@@ -783,19 +861,49 @@ def _merge_role_outputs(
             previous_seen_chunks=prev_seen,
             round_index=round_index,
             doc_path_by_branch=doc_path_by_branch,
+            retrieval_scope=effective_scope if scope_constrains else None,
         )
+        if scope_constrains and effective_scope is not None:
+            merged_docs = effective_scope.filter_chunks(merged_docs)
+            merged_seen = effective_scope.filter_chunks(merged_seen)
         merged["retrieved_docs"] = merged_docs
         merged["seen_chunks"] = merged_seen
         merged["no_new_evidence"] = bool(no_new_ev and prev_seen)
+        if not merged_docs:
+            if effective_scope is not None and not effective_scope.scope_valid:
+                exp_st = effective_scope.expected_answer_status()
+                if exp_st:
+                    merged["answer_status"] = exp_st
+                merged["answer"] = retrieval_answers.get(exp_st or "") or effective_scope.format_user_message(
+                    language=str(base_state.get("answer_language") or "vi")
+                )
+            elif retrieval_statuses:
+                chosen_st = (
+                    "INSUFFICIENT_EVIDENCE"
+                    if "INSUFFICIENT_EVIDENCE" in retrieval_statuses
+                    else retrieval_statuses[0]
+                )
+                merged["answer_status"] = chosen_st
+                if chosen_st in retrieval_answers:
+                    merged["answer"] = retrieval_answers[chosen_st]
 
     if new_units:
         for eu in base_state.get("source_units") or []:
             if isinstance(eu, dict):
+                if scope_constrains and effective_scope is not None and not effective_scope.matches(eu):
+                    continue
                 uk = (eu.get("doc_id"), eu.get("page_no"), eu.get("id") or eu.get("text"))
                 if uk not in seen_unit_keys:
                     seen_unit_keys.add(uk)
                     new_units.append(eu)
+        if scope_constrains and effective_scope is not None:
+            new_units = effective_scope.filter_chunks(new_units)
         merged["source_units"] = new_units
+    elif scope_constrains and effective_scope is not None and base_state.get("source_units"):
+        existing_units = [u for u in (base_state.get("source_units") or []) if isinstance(u, dict)]
+        filtered_existing = effective_scope.filter_chunks(existing_units)
+        if len(filtered_existing) != len(existing_units):
+            merged["source_units"] = filtered_existing
 
     if schema_touched:
         merged["document_schema"] = merged_schema
@@ -902,6 +1010,14 @@ class AgentTaskExecutor:
             scoped["sub_queries"] = [target_query]
         elif task.focus and role == "retrieval":
             scoped["sub_queries"] = list(task.focus)
+
+        # Optional PR-07 advisory per-agent memory injection (strictly scoped by owner & document_hashes)
+        try:
+            from core.memory_retriever import inject_role_memories
+
+            scoped, _mem_tel = inject_role_memories(role, scoped)
+        except Exception:
+            pass
         return deepcopy(scoped)
 
     @staticmethod
@@ -1356,8 +1472,16 @@ class AgentTaskExecutor:
                 if isinstance(validated.get("document_schema"), Mapping)
                 else None
             )
+            from core.retrieval_scope import is_invalid_retrieval_scope
+
             is_ocr_fallback = ret_scope_status == "NO_TEXT_CHUNKS_NEED_READER_FALLBACK"
-            if atask.role == "retrieval" and a_result.status == "insufficient" and not is_ocr_fallback:
+            is_invalid_scope_terminal = is_invalid_retrieval_scope(validated)
+            if (
+                atask.role == "retrieval"
+                and a_result.status == "insufficient"
+                and not is_ocr_fallback
+                and not is_invalid_scope_terminal
+            ):
                 with commit_lock:
                     batch_result.agent_results[atask.task_id] = a_result
                 reason_str = str(validated.get("reason") or "no_retrieval_matches")

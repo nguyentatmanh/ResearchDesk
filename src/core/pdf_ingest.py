@@ -24,7 +24,7 @@ import fitz
 from core.config import get_run_settings
 from utils.logger import logger
 
-EXTRACTOR_VERSION = "m2b-2tier-v1"
+EXTRACTOR_VERSION = "m2b-2tier-v2"
 MAX_TABLE_SHARD_TOKENS = 380  # Strictly below worker 512-token ceiling for BGE-M3 & reranker
 
 _SCAN_OCR_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -642,6 +642,102 @@ def _extract_horizontal_fraction_bars(page: fitz.Page, derot: fitz.Matrix) -> li
     return bars
 
 
+_MATH_FUNC_RE = re.compile(
+    r"\b(?:sin|cos|tan|log|ln|exp|sqrt|softmax|arg(?:max|min)|min|max|det|tr|var|cov|std|lim|sup|inf)\s*[\(\[]",
+    re.IGNORECASE,
+)
+_SINGLE_VAR_TOKEN_RE = re.compile(r"^[A-Za-zΑ-Ωα-ω](?:[_^][A-Za-z0-9{}\(\)+-]+)?['′*]*$")
+_PLAIN_MULTIWORD_PROSE_RE = re.compile(r"^[A-Za-zÀ-ỹ]{3,}(?:\s+[A-Za-zÀ-ỹ]{3,})+$")
+_GREEK_OR_MATH_SYM_RE = re.compile(r"[=≈≤≥≠∈←→⇒∑∏∫√∂∇±×⋅÷^_+\-−*/()\[\]{}Α-Ωα-ω\\]")
+
+
+def _bar_inside_bbox(
+    bar: tuple[float, float, float, float],
+    bbox: list[float],
+    *,
+    margin: float = 2.5,
+) -> bool:
+    if not bbox or len(bbox) < 4:
+        return False
+    bx0, by0, bx1, by1 = bar
+    mid_x = 0.5 * (bx0 + bx1)
+    mid_y = 0.5 * (by0 + by1)
+    x0, y0, x1, y1 = float(bbox[0]) - margin, float(bbox[1]) - margin, float(bbox[2]) + margin, float(bbox[3]) + margin
+    if x0 <= mid_x <= x1 and y0 <= mid_y <= y1:
+        return True
+    overlap_w = _horizontal_overlap(bx0, bx1, x0, x1)
+    bar_w = max(bx1 - bx0, 1.0)
+    return (y0 <= mid_y <= y1) and (overlap_w / bar_w >= 0.5)
+
+
+_CALENDAR_DATE_RE = re.compile(
+    r"\b(?:\d{1,2}/\d{1,2}/\d{2,4}|(?:mon|tue|wed|thu|fri|sat|sun|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\.?,?\s+\d{1,2}|w/e\b)",
+    re.IGNORECASE,
+)
+_PRICE_RANGE_OR_CURRENCY_RE = re.compile(
+    r"(?:\$/[a-z]+|cents/[a-z]+|\$\s*\d|\b\d+\.\d+\s*[-–]\s*\d+\.\d+\b)",
+    re.IGNORECASE,
+)
+_TABLE_HEADER_NOISE_RE = re.compile(
+    r"\b(?:last\s+week|year\s+ago|internet\s+report|week\s+ending|report\s+link)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_plausible_fraction_expression(
+    lhs_text: str,
+    num_text: str,
+    den_text: str,
+    rhs_text: str,
+    eq_num: str,
+) -> bool:
+    """
+    Validates that a candidate stacked fraction (numerator / denominator) is mathematically plausible
+    rather than table row headers, calendar dates, price ranges, or prose labels separated by a
+    horizontal border/grid rule (e.g. `Iowa Ethanol / Minnesota Ethanol`, `Fri, Feb 24, 2017 / 1.27 - 1.35`).
+    """
+    num = (num_text or "").strip()
+    den = (den_text or "").strip()
+    lhs = (lhs_text or "").strip()
+    rhs = (rhs_text or "").strip()
+    if not num or not den:
+        return False
+
+    # Reject calendar dates, price ranges, currency units, and table-header boilerplate
+    for side in (num, den):
+        if _CALENDAR_DATE_RE.search(side) or _TABLE_HEADER_NOISE_RE.search(side):
+            return False
+        if _PRICE_RANGE_OR_CURRENCY_RE.search(side) and not re.search(r"[=≈≤≥≠∑∏∫√∂∇Α-Ωα-ω\\]", side):
+            return False
+    if _TABLE_HEADER_NOISE_RE.search(f"{lhs} {rhs}") and not re.search(r"[=≈≤≥≠∑∏∫√∂∇Α-Ωα-ω\\]", f"{lhs} {num} {den} {rhs}"):
+        return False
+
+    # Reject pure multi-word prose / proper-noun phrases in numerator or denominator when no math syntax exists
+    for side in (num, den):
+        if _PLAIN_MULTIWORD_PROSE_RE.match(side) and not _MATH_FUNC_RE.search(side):
+            return False
+        words = side.split()
+        alpha_long = [w for w in words if len(w) >= 3 and w.isalpha()]
+        has_side_math = bool(_GREEK_OR_MATH_SYM_RE.search(side) or re.search(r"\d", side) or _MATH_FUNC_RE.search(side))
+        if len(alpha_long) >= 2 and not has_side_math:
+            return False
+
+    combined = f"{lhs} {num} {den} {rhs}".strip()
+    has_operator = bool(
+        re.search(r"[=≈≤≥≠∈←→⇒∑∏∫√∂∇±×⋅÷^_+\-−*]|\\", combined)
+        or _MATH_FUNC_RE.search(combined)
+    )
+    has_greek = bool(re.search(r"[Α-Ωα-ω]", combined))
+    num_is_var_or_num = bool(_SINGLE_VAR_TOKEN_RE.match(num) or re.fullmatch(r"[−+-]?\d+(?:\.\d+)?%?", num))
+    den_is_var_or_num = bool(_SINGLE_VAR_TOKEN_RE.match(den) or re.fullmatch(r"[−+-]?\d+(?:\.\d+)?%?", den))
+
+    if has_operator or has_greek or (num_is_var_or_num and den_is_var_or_num):
+        return True
+    if eq_num and (num_is_var_or_num or den_is_var_or_num or bool(re.search(r"\d", f"{num} {den}"))):
+        return True
+    return False
+
+
 def extract_page_equations_2d(
     page: fitz.Page,
     *,
@@ -650,6 +746,8 @@ def extract_page_equations_2d(
     page_no: int,
     resolved: str,
     section_title: str,
+    excluded_bboxes: Optional[list[list[float]]] = None,
+    table_bboxes: Optional[list[list[float]]] = None,
 ) -> list[dict[str, Any]]:
     """
     Reconstructs both:
@@ -749,16 +847,43 @@ def extract_page_equations_2d(
             it["col_zone"] = "span"
 
     raw_bars = _extract_horizontal_fraction_bars(page, derot)
-    # Exclude booktabs / table horizontal rules: clusters of 2+ wide bars (>= 70pt) sharing aligned x0..x1.
+    excl_non_table = [b for b in (excluded_bboxes or []) if isinstance(b, (list, tuple)) and len(b) >= 4]
+    tbl_boxes = [b for b in (table_bboxes or []) if isinstance(b, (list, tuple)) and len(b) >= 4]
+
+    # Exclude booktabs / table horizontal rules: outer table borders, wide dividers (>=72% table width),
+    # diagram/chart horizontal segments, and aligned multi-rule booktabs headers — while preserving
+    # genuine math fraction bars nested cleanly inside table cells (including multiple fractions stacked
+    # in the same table column or a wider fraction inside a wide cell).
     table_rule_idxs: set[int] = set()
-    for i, (ax0, _ay0, ax1, _ay1) in enumerate(raw_bars):
-        if (ax1 - ax0) < 70.0:
+    for i, (ax0, ay0, ax1, ay1) in enumerate(raw_bars):
+        aw = ax1 - ax0
+        if any(_bar_inside_bbox((ax0, ay0, ax1, ay1), ex) for ex in excl_non_table):
+            table_rule_idxs.add(i)
+            continue
+        in_any_table = False
+        for tb in tbl_boxes:
+            if _bar_inside_bbox((ax0, ay0, ax1, ay1), tb):
+                in_any_table = True
+                tb_x0, tb_y0, tb_x1, tb_y1 = float(tb[0]), float(tb[1]), float(tb[2]), float(tb[3])
+                tb_w = max(tb_x1 - tb_x0, 1.0)
+                touches_outer_border = (
+                    abs(ax0 - tb_x0) <= 6.0
+                    or abs(ax1 - tb_x1) <= 6.0
+                    or abs(ay0 - tb_y0) <= 4.0
+                    or abs(ay1 - tb_y1) <= 4.0
+                )
+                if aw >= 0.72 * tb_w or touches_outer_border:
+                    table_rule_idxs.add(i)
+                    break
+        if i in table_rule_idxs or in_any_table:
+            continue
+        if aw < 70.0:
             continue
         aligned = [
             j for j, (bx0, _by0, bx1, _by1) in enumerate(raw_bars)
             if (bx1 - bx0) >= 70.0 and abs(ax0 - bx0) <= 10.0 and abs(ax1 - bx1) <= 10.0
         ]
-        if len(aligned) >= 2:
+        if len(aligned) >= (2 if aw >= 110.0 else 3):
             table_rule_idxs.update(aligned)
     bars = [b for i, b in enumerate(raw_bars) if i not in table_rule_idxs]
 
@@ -860,6 +985,9 @@ def extract_page_equations_2d(
             continue
         if (len(num_text.split()) >= 7 or len(den_text.split()) >= 7) and not any(op in f"{num_text} {den_text}" for op in ("=", "+", "−", "√", "∑", "∏")):
             continue
+        if not _is_plausible_fraction_expression(lhs_text, num_text, den_text, rhs_text, eq_num):
+            continue
+        in_table_cell = any(_bar_inside_bbox((bx0, by0, bx1, by1), tb) for tb in tbl_boxes)
 
         # Verify numerator and denominator tokens match raw spans
         latex_frac = f"\\frac{{{num_text}}}{{{den_text}}}"
@@ -889,7 +1017,8 @@ def extract_page_equations_2d(
         sig = re.sub(r"\s+", "", latex_expr.lower())
         seen_sigs.add(sig)
         cid = f"{doc_title}_p{page_no}_eq{len(eq_chunks) + 1}"
-        eq_conf = 0.94 if eq_num else 0.90
+        has_eq_sign = "=" in f"{lhs_text} {rhs_text}"
+        eq_conf = 0.94 if eq_num else (0.90 if has_eq_sign else 0.85)
         eq_chunks.append({
             "id": cid,
             "chunk_id": cid,
@@ -914,7 +1043,8 @@ def extract_page_equations_2d(
             "equation_components": {
                 "numerator": num_text,
                 "denominator": den_text,
-                "verified_fraction": bool(num_text and den_text),
+                "verified_fraction": True,
+                "in_table_cell": in_table_cell,
             },
             "equation_metadata": {
                 "extraction_method": "equation_2d_vector",
@@ -923,7 +1053,8 @@ def extract_page_equations_2d(
                 "latex": latex_expr,
                 "numerator": num_text,
                 "denominator": den_text,
-                "verified_fraction": bool(num_text and den_text),
+                "verified_fraction": True,
+                "in_table_cell": in_table_cell,
                 "variable_definitions": var_defs,
                 "domain_constraints": dom_constraints,
             },
@@ -1160,8 +1291,11 @@ def _collect_equation_context(
     domains: list[str] = []
 
     if first_idx > 0:
-        prev_txt = line_items[first_idx - 1]["text"].strip()
-        if prev_txt and len(prev_txt) >= 12 and not _EQ_NUM_TAG_RE.match(prev_txt):
+        prev_item = line_items[first_idx - 1]
+        curr_item = line_items[first_idx]
+        gap_above = float(curr_item["bbox"][1]) - float(prev_item["bbox"][3])
+        prev_txt = prev_item["text"].strip()
+        if prev_txt and len(prev_txt) >= 12 and gap_above <= 42.0 and not _EQ_NUM_TAG_RE.match(prev_txt):
             ctx.append(prev_txt)
 
     for offset in (1, 2):
@@ -1169,6 +1303,9 @@ def _collect_equation_context(
         if nxt_i >= len(line_items):
             break
         nxt_item = line_items[nxt_i]
+        anchor_item = line_items[last_idx if offset == 1 else nxt_i - 1]
+        if (float(nxt_item["bbox"][1]) - float(anchor_item["bbox"][3])) > 48.0:
+            break
         nxt_txt = nxt_item["text"].strip()
         if not nxt_txt:
             continue

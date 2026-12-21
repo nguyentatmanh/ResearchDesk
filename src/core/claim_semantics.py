@@ -520,8 +520,15 @@ _MATRIX_NEGATION_RE = re.compile(
 )
 _CONTRASTIVE_CLAUSE_SPLIT_RE = re.compile(
     r";\s*"
-    r"|\s*,\s*(?=(?:tuy\s+nhiên|nhưng|song|mà|còn|trong\s+khi|trái\s+lại|ngược\s+lại|however|whereas|while|but|yet)\b)"
-    r"|\s+(?=(?:tuy\s+nhiên|nhưng|song|trong\s+khi|whereas|while|however)\b)",
+    r"|\s*,\s*(?=(?:tuy\s+nhiên|nhưng|song|mà|còn|trong\s+khi|trái\s+lại|ngược\s+lại|"
+    r"however|whereas|while|but|yet|not|never|không|chưa|chẳng|rather\s+than|instead\s+of)\b)"
+    r"|\s+(?=(?:tuy\s+nhiên|nhưng|song|trong\s+khi|whereas|while|however|rather\s+than|instead\s+of|"
+    r"(?:but|and|yet|mà|còn)\s+(?:not|never|no|cannot|did\s+not|does\s+not|do\s+not|was\s+not|were\s+not|"
+    r"is\s+not|are\s+not|has\s+not|have\s+not|had\s+not|didn't|doesn't|don't|wasn't|weren't|isn't|aren't|"
+    r"không|chưa|chẳng)|"
+    r"but\s+[A-Za-zÀ-ỹ0-9_-]+(?:\s+[A-Za-zÀ-ỹ0-9_-]+){0,3}\s+(?:did\s+not|does\s+not|do\s+not|"
+    r"was\s+not|were\s+not|is\s+not|are\s+not|has\s+not|have\s+not|had\s+not|cannot|not|never|"
+    r"didn't|doesn't|don't|không|chưa|chẳng))\b)",
     re.IGNORECASE,
 )
 
@@ -710,7 +717,7 @@ def _resolve_sentence_polarity_for_claim(
     clause_tok_sets: list[set[str]] = []
     token_df: dict[str, int] = {}
     for cl in clauses:
-        toks = _with_plural_stems({
+        toks = _with_predicate_stems({
             w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", cl.lower())
             if len(w) >= 3 and w not in pol_stop
         })
@@ -718,10 +725,11 @@ def _resolve_sentence_polarity_for_claim(
         for t in toks:
             token_df[t] = token_df.get(t, 0) + 1
 
+    c_pred_exp = _with_predicate_stems(c_exp)
     best_idx = 0
     best_score = -1.0
     for idx, (cl, toks) in enumerate(zip(clauses, clause_tok_sets)):
-        shared = c_exp & toks
+        shared = c_pred_exp & toks
         raw_score = sum(3.0 if token_df.get(t, 0) == 1 else 0.5 for t in shared)
         if c_nums:
             cl_nums = {n.replace(",", ".") for n in re.findall(r"\b\d+(?:[.,]\d+)?\b", cl)}
@@ -737,6 +745,100 @@ def _resolve_sentence_polarity_for_claim(
         return has_clause_negation(sent), sent
     chosen = clauses[best_idx]
     return has_clause_negation(chosen), chosen
+
+
+_CLAIM_CONTRASTIVE_SPLIT_RE = _CONTRASTIVE_CLAUSE_SPLIT_RE
+
+
+def _split_claim_contrastive_clauses(claim: str) -> list[str]:
+    """
+    Splits a claim ONLY on explicit contrastive/negation connectors (`, not ...`, `but not ...`,
+    `, không ...`, `, whereas ...`, `, tuy nhiên ...`, `; ...`) — never on bare framing commas
+    (`"Trên mô hình GPT-3 175B, ..."`).
+    Returns multiple clauses ONLY when they genuinely mix affirmative and negated polarity.
+    """
+    if not claim or _MATRIX_NEGATION_RE.search(claim):
+        return [claim] if claim else []
+    parts = [p.strip(" ,;") for p in _CLAIM_CONTRASTIVE_SPLIT_RE.split(claim) if p and len(p.strip(" ,;")) >= 8]
+    if len(parts) >= 2 and len({has_clause_negation(p) for p in parts}) == 2:
+        return parts
+    return [claim]
+
+
+_CONTRASTIVE_GLUE_STOP = frozenset({
+    "but", "and", "yet", "while", "whereas", "however", "though", "although", "despite",
+    "than", "rather", "instead", "the", "for", "with", "from", "into", "onto", "that",
+    "this", "these", "those", "của", "cho", "với", "trên", "trong", "khi", "còn", "mà",
+    "song", "hay", "hoặc", "các", "những", "làm", "tuy", "nhiên",
+})
+
+
+def _mixed_polarity_claim_matches_sentence(
+    claim_clauses: list[str],
+    sent: str,
+    pol_stop: frozenset[str] | set[str],
+) -> tuple[bool, str]:
+    """
+    When BOTH the claim and the source sentence contain mixed-polarity sibling clauses
+    (e.g., `"91.2% on validation split, not test split"` or `"reduced latency, but did not reduce memory"`),
+    verifies both per-clause polarity alignment AND contrastive concept exclusivity so swapped
+    metrics, subjects, or splits are deterministically rejected as `CONTRADICT`.
+    Returns `(all_aligned, first_mismatched_source_clause)`.
+    """
+    sent_clauses = _split_mixed_polarity_clauses(sent)
+    if len(claim_clauses) < 2 or len(sent_clauses) < 2:
+        return False, sent
+
+    pol_stop_ext = set(pol_stop) | _CONTRASTIVE_GLUE_STOP
+
+    def _clause_stems(text: str) -> set[str]:
+        raw = {
+            w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", text.lower())
+            if len(w) >= 3 and w not in pol_stop_ext
+        }
+        return _with_predicate_stems(expand_bilingual_tokens(text, raw))
+
+    pos_src_clauses = [sc for sc in sent_clauses if not has_clause_negation(sc)]
+    neg_src_clauses = [sc for sc in sent_clauses if has_clause_negation(sc)]
+    if not pos_src_clauses or not neg_src_clauses:
+        return False, sent
+
+    pos_src_stems = set().union(*(_clause_stems(sc) for sc in pos_src_clauses))
+    neg_src_stems = set().union(*(_clause_stems(sc) for sc in neg_src_clauses))
+    pos_only_src = pos_src_stems - neg_src_stems
+    neg_only_src = neg_src_stems - pos_src_stems
+
+    claim_stems_list = [_clause_stems(cc) for cc in claim_clauses]
+    shared_claim_stems = set.intersection(*claim_stems_list) if claim_stems_list else set()
+
+    for c_cl, c_stems in zip(claim_clauses, claim_stems_list):
+        c_cl_neg = has_clause_negation(c_cl)
+        c_distinctive = c_stems - shared_claim_stems
+        if not c_cl_neg:
+            # Affirmative claim clause MUST NOT claim a distinctive target that exists ONLY in negated source clauses
+            if c_distinctive and (c_distinctive & neg_only_src):
+                return False, neg_src_clauses[0]
+            if c_distinctive and not (c_distinctive & pos_src_stems):
+                return False, neg_src_clauses[0]
+        else:
+            # Negated claim clause MUST match negated source content and MUST NOT invert a positive-only target
+            if c_distinctive:
+                if not (c_distinctive & neg_src_stems):
+                    return False, pos_src_clauses[0]
+                if (c_distinctive & pos_only_src) and not (c_distinctive & neg_only_src):
+                    return False, pos_src_clauses[0]
+
+        c_cl_low = c_cl.lower()
+        c_cl_toks = {w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", c_cl_low) if len(w) >= 3}
+        c_cl_exp = _with_predicate_stems(expand_bilingual_tokens(c_cl, c_cl_toks))
+        c_cl_nums = {n.replace(",", ".") for n in re.findall(r"\b\d+(?:[.,]\d+)?\b", c_cl_low)}
+        s_cl_neg, s_cl = _resolve_sentence_polarity_for_claim(sent, c_cl_exp, c_cl_nums, pol_stop)
+        if s_cl_neg != c_cl_neg:
+            return False, s_cl
+        s_cl_toks = _with_predicate_stems({w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", s_cl.lower()) if len(w) >= 3})
+        if not (c_cl_exp & s_cl_toks) and c_cl_low.strip(" .!?") not in s_cl.lower():
+            return False, s_cl
+    return True, ""
 
 
 def _extract_clause_markers(text: str) -> set[str]:
@@ -760,6 +862,33 @@ def _with_plural_stems(words: set[str]) -> set[str]:
             if w.endswith("ies") and len(w) >= 5:
                 out.add(w[:-3] + "y")
             elif w.endswith("s") and not w.endswith("ss"):
+                out.add(w[:-1])
+    return out
+
+
+def _with_predicate_stems(words: set[str]) -> set[str]:
+    """Normalize regular English noun plurals and verb tense inflections (`improved`/`improve` -> `improv`)."""
+    base = _with_plural_stems(words)
+    out = set(base)
+    for w in base:
+        if len(w) >= 5 and w.isascii() and w.isalpha():
+            if w.endswith("ied") and len(w) >= 6:
+                out.add(w[:-3] + "y")
+            elif w.endswith("ed"):
+                stem = w[:-2]
+                if len(stem) >= 3:
+                    out.add(stem)
+                    out.add(w[:-1])
+                    if len(stem) >= 4 and stem[-1] == stem[-2]:
+                        out.add(stem[:-1])
+            elif w.endswith("ing") and len(w) >= 6:
+                stem = w[:-3]
+                if len(stem) >= 3:
+                    out.add(stem)
+                    out.add(stem + "e")
+                    if len(stem) >= 4 and stem[-1] == stem[-2]:
+                        out.add(stem[:-1])
+            elif w.endswith("e") and len(w) >= 5:
                 out.add(w[:-1])
     return out
 
@@ -800,6 +929,8 @@ def _find_matching_sentences(claim_text: str, source_text: str) -> list[str]:
 
 _SPLIT_CONTEXT = re.compile(
     r"\b(?:tập|bộ|dữ liệu)\s+(?:dữ liệu\s+)?(?:huấn luyện|kiểm thử|kiểm tra|xác thực|thẩm định|train|dev|test|validation)"
+    r"|\(\s*(?:validation|test|training|train|dev|holdout|huấn luyện|kiểm thử|xác thực)\s*\)"
+    r"|\|\s*(?:validation|test|training|train|dev|holdout|huấn luyện|kiểm thử|xác thực)\s*(?:\(%\)\s*)?(?=\|)"
     r"|\b(?:test(?:ing)?|train(?:ing)?|validation|valid|dev(?:elopment)?|val|holdout)(?=[ -]+(?:set|split|data(?:set)?|samples?|accuracy|performance|results?|score|loss|f1|bleu|precision|recall)\b)"
     r"|\b(?:test(?:ing)?|train(?:ing)?|validation|valid|dev(?:elopment)?|val|holdout)\s*:"
     r"|\b(?:on|for|in)\s+(?:the\s+)?(?:test|train|dev|validation|holdout)\b", re.I)
@@ -885,18 +1016,137 @@ def _prepare_source_for_split_validation(source: str) -> str:
     return "\n".join(out_lines)
 
 
+_COORD_QUANTITY_CLAUSE_SPLIT_RE = re.compile(
+    r"(?<=[.!?;])\s+|\n+|;\s*"
+    r"|\s*,\s*(?:and|but|while|whereas|versus|vs\.?|và|còn|nhưng|trong\s+khi)\s+"
+    r"|\s+(?:and|but|while|whereas|versus|vs\.?|và|còn|nhưng|trong\s+khi)\s+"
+    r"|,\s+(?=[^,\d]{2,48}\d)",
+    re.IGNORECASE,
+)
+_BINDING_METRICS = {
+    **_METRIC,
+    "loss": r"loss|mất mát",
+    "auc": r"auroc|auc",
+    "latency": r"latency|độ trễ",
+    "memory": r"memory|vram|bộ nhớ",
+    "ndcg": r"ndcg(?:@\d+)?",
+    "mrr": r"mrr(?:@\d+)?",
+}
+_AGG_OR_DELTA_EXEMPT_RE = re.compile(
+    r"\b(?:difference|delta|higher|lower|chênh\s+lệch|percentage\s+points?|điểm\s+phần\s+trăm|"
+    r"between|ranged?|from\s+\d+\S*\s+to\s+\d+|average|mean|total|sum|trung\s+bình|tổng)\b",
+    re.IGNORECASE,
+)
+
+
+_BINDING_SUBJECT_RE = re.compile(r"\b(?:model|mô\s+hình|method|phương\s+pháp)\s+([A-Za-z0-9][\w-]*)\b", re.I)
+
+
+def _quantity_segments(prepared: str, raw: str = "") -> list[str]:
+    """Keep table rows independent. Never assign a multi-value row to a single column."""
+    if raw and raw.count("|") >= 2:
+        rows = []
+        for line in raw.splitlines():
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if len(cells) < 2 or not re.search(r"\d", line):
+                continue
+            # A standalone split label needs context after the separators are removed.
+            if _SPLIT_TAG_RE.fullmatch(cells[0]):
+                cells[0] += " set"
+            rows.append(" ".join(cells))
+        return rows
+    segments = []
+    for line in prepared.splitlines():
+        row_split = re.match(r"^(?:train|test|valid|validation|dev)\s+set\s+", line, re.I)
+        for part in _COORD_QUANTITY_CLAUSE_SPLIT_RE.split(line):
+            if not re.search(r"\d", part):
+                continue
+            if row_split and not dataset_splits(part):
+                part = row_split.group() + part
+            segments.append(part.strip())
+    return segments
+
+
+def _quantity_bindings(segments: list[str]) -> list[tuple[dict[str, str], float, str]]:
+    bindings = []
+    for segment in segments:
+        quantities = extract_structured_quantities(segment)
+        # A locator, model size or year must not displace a single measured quantity.
+        measured = {(v, u) for v, u, _ in quantities if u}
+        if not measured:
+            measured = {(v, u) for v, u, token in quantities if "." in token}
+        if len(measured) != 1:
+            continue
+        # Flattened tables may end a row with the next column header, for example
+        # "Accuracy: 69,76% Precision" followed by the precision value on its own line.
+        labeled = re.match(r"^(.+?:\s*[+-]?\d+(?:[.,]\d+)?\s*%)\s+\D+$", segment)
+        labels = {
+            "split": dataset_splits(segment),
+            "metric": _tags(labeled[1] if labeled else segment, _BINDING_METRICS),
+            "subject": {s.casefold() for s in _BINDING_SUBJECT_RE.findall(segment)},
+        }
+        anchors = {k: next(iter(values)) for k, values in labels.items() if len(values) == 1}
+        if anchors:
+            value, unit = next(iter(measured))
+            bindings.append((anchors, value, unit))
+    return bindings
+
+
+def _verify_multi_anchor_quantity_bindings(claim: str, prepared_source: str, raw_source: str = "") -> tuple[bool, str, str]:
+    """Check the association of each value, even when a claim cites just one of several rows."""
+    if _AGG_OR_DELTA_EXEMPT_RE.search(claim) or claim.strip() == raw_source.strip():
+        return True, "SUPPORT", "ok"
+    source_segments = _quantity_segments(prepared_source, raw_source)
+    if len(source_segments) < 2:
+        return True, "SUPPORT", "ok"
+    claims = _quantity_bindings(_quantity_segments(claim, claim))
+    if not claims:
+        return True, "SUPPORT", "ok"
+    sources = _quantity_bindings(source_segments)
+    # Vertical PDF tables can contain orphan numeric cells. If the source names
+    # metrics, an unlabeled cell cannot contradict a claim about a specific metric.
+    has_metric_labels = any("metric" in labels for labels, _, _ in sources)
+    for key in ("split", "metric", "subject"):
+        # Avoid reading an isolated ID as an independent measurement.
+        if len({a[key] for a, _, _ in sources if key in a}) < 2 and len(
+            {a[key] for a, _, _ in claims if key in a}
+        ) < 2:
+            continue
+        for anchors, value, unit in claims:
+            if key not in anchors:
+                continue
+            matches = {
+                v for labels, v, u in sources
+                if u == unit and labels.get(key) == anchors[key]
+                and (not has_metric_labels or "metric" not in anchors or "metric" in labels)
+                and all(labels.get(k, label) == label for k, label in anchors.items())
+            }
+            if matches and value not in matches:
+                return False, "CONTRADICT", f"different_value_for_{key}"
+    return True, "SUPPORT", "ok"
+
+
 def validate_support(claim: str, source: str) -> tuple[bool, str, str]:
     """Necessary conditions for support. Word overlap alone cannot establish these relations."""
     if not claim.strip() or not source.strip():
         return False, "NOT_ENOUGH_INFO", "missing_source"
     splits = dataset_splits(claim)
-    metrics = _tags(claim, _METRIC)
+    metrics = _tags(claim, _BINDING_METRICS)
     changes = _tags(claim, _CHANGE)
     causal = _CAUSE.search(claim) and not has_clause_negation(claim)
-    if not (splits or metrics or changes or causal):
+    has_named_subj = bool(re.search(r"\b(?:model|mô\s+hình|method|phương\s+pháp)\s+[A-Za-z0-9][\w-]*\b", claim, re.I))
+    if not (splits or metrics or changes or causal or has_named_subj):
         return True, "SUPPORT", "ok"
     # Associate standalone split row labels with their metric lines and unwrap soft PDF prose line breaks.
+    raw_source = source
     source = _prepare_source_for_split_validation(source)
+    if re.search(r"\d", claim):
+        multi_ok = _verify_multi_anchor_quantity_bindings(claim, source, raw_source=raw_source)
+        if not multi_ok[0]:
+            return multi_ok
+    metrics = _tags(claim, _METRIC)
+    if not (splits or metrics or changes or causal):
+        return True, "SUPPORT", "ok"
     clauses = re.split(r"(?<=[.!?;])\s+|\n+|,\s*(?:whereas|while|but|còn|nhưng|trong khi)\s+", source, flags=re.I)
     if causal and not any(_CAUSE.search(s) and not has_clause_negation(s) for s in clauses):
         return False, "NOT_ENOUGH_INFO", "causality_not_established"
@@ -1011,8 +1261,12 @@ def check_sentence_entailment_guards(
 
     # Check if the top-matching sentence (or any tied top sentence, OR another sentence in source_text
     # sharing >= 2 non-stopword content tokens with the claim) has aligned polarity.
+    claim_clauses = _split_claim_contrastive_clauses(effective_claim)
     has_aligned_polarity_sent = any(
-        _resolve_sentence_polarity_for_claim(s, c_exp, c_nums, _pol_stop)[0] == claim_neg
+        (
+            _resolve_sentence_polarity_for_claim(s, c_exp, c_nums, _pol_stop)[0] == claim_neg
+            or (len(claim_clauses) >= 2 and _mixed_polarity_claim_matches_sentence(claim_clauses, s, _pol_stop)[0])
+        )
         and (
             len(
                 c_exp
@@ -1033,8 +1287,14 @@ def check_sentence_entailment_guards(
         if matching_sents
         else (claim_neg, "")
     )
+    top_sent_mixed_aligned = bool(
+        matching_sents
+        and len(claim_clauses) >= 2
+        and _mixed_polarity_claim_matches_sentence(claim_clauses, matching_sents[0], _pol_stop)[0]
+    )
     direct_row_or_clause_contradiction = bool(
         matching_sents
+        and not top_sent_mixed_aligned
         and top_sent_resolved_neg != claim_neg
         and (
             _BINARY_VERDICT_INLINE_RE.search(matching_sents[0])
@@ -1150,12 +1410,17 @@ def check_sentence_entailment_guards(
         has_aligned_polarity_sent = True
 
     for sent in matching_sents:
-        sent_neg, matched_clause = _resolve_sentence_polarity_for_claim(sent, c_exp, c_nums, _pol_stop)
-        if claim_neg != sent_neg and not has_aligned_polarity_sent:
-            # Verify they actually share the core predicate/subject tokens (not two unrelated clauses)
-            s_toks = _with_plural_stems({w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", matched_clause.lower()) if len(w) >= 3})
-            if len(c_exp & s_toks) >= 1 or c_low.strip(" .!?") in sent.lower():
-                return False, "CONTRADICT", f"polarity_mismatch: source sentence negates/inverts claim ({matched_clause[:120]})"
+        if len(claim_clauses) >= 2 and len(_split_mixed_polarity_clauses(sent)) >= 2:
+            aligned_mp, bad_clause = _mixed_polarity_claim_matches_sentence(claim_clauses, sent, _pol_stop)
+            if not aligned_mp and not has_aligned_polarity_sent:
+                return False, "CONTRADICT", f"polarity_mismatch: source sentence negates/inverts claim ({bad_clause[:120]})"
+        else:
+            sent_neg, matched_clause = _resolve_sentence_polarity_for_claim(sent, c_exp, c_nums, _pol_stop)
+            if claim_neg != sent_neg and not has_aligned_polarity_sent:
+                # Verify they actually share the core predicate/subject tokens (not two unrelated clauses)
+                s_toks = _with_plural_stems({w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", matched_clause.lower()) if len(w) >= 3})
+                if len(c_exp & s_toks) >= 1 or c_low.strip(" .!?") in sent.lower():
+                    return False, "CONTRADICT", f"polarity_mismatch: source sentence negates/inverts claim ({matched_clause[:120]})"
 
         if not claim_cond and _CONDITIONAL_FRAMING_RE.search(sent):
             # If the claim is an unconditional substring lifted out of an 'if/unless/whether/giả sử' clause
@@ -1184,6 +1449,7 @@ def check_sentence_entailment_guards(
             re.search(r"\b(?:latency|delay|error|loss|perplexity|wer|cer|độ\s+trễ|lỗi|mất\s+mát|thời\s+gian\s+chạy)\b", claim_text, re.I)
         )
         claim_split_hint = _normalize_split_name(claim_text)
+        claim_metric_hint = _single_metric(claim_text)
         claim_qs = extract_structured_quantities(claim_text)
         claim_unit_hints = {
             ("%" if qu == "pp" else qu)
@@ -1193,16 +1459,18 @@ def check_sentence_entailment_guards(
         filtered_bindings = [
             b for b in bindings
             if (not claim_split_hint or not b["split"] or b["split"] == claim_split_hint)
+            and (not claim_metric_hint or not b.get("metric") or b["metric"] == claim_metric_hint)
             and (not claim_unit_hints or not b["unit"] or b["unit"] in claim_unit_hints)
         ]
         active_bindings = filtered_bindings if len(filtered_bindings) >= 2 else bindings
         for i in range(len(active_bindings)):
             for j in range(i + 1, len(active_bindings)):
                 b1, b2 = active_bindings[i], active_bindings[j]
-                if b1["unit"] == b2["unit"] and b1["split"] == b2["split"] and b1["entity_key"] != b2["entity_key"]:
+                if (b1["unit"] == b2["unit"] and b1["split"] == b2["split"]
+                        and b1.get("metric") == b2.get("metric") and b1["entity_key"] != b2["entity_key"]):
                     if not math.isclose(b1["value"], b2["value"], abs_tol=1e-9):
                         col_is_lower_better = bool(
-                            re.search(r"\b(?:latency|delay|error|loss|perplexity|wer|cer|độ\s+trễ|lỗi|mất\s+mát|thời\s+gian\s+chạy)\b", str(b1.get("split") or ""), re.I)
+                            re.search(r"\b(?:latency|delay|error|loss|perplexity|wer|cer|độ\s+trễ|lỗi|mất\s+mát|thời\s+gian\s+chạy)\b", str(b1.get("metric") or b1.get("split") or ""), re.I)
                         )
                         use_lower_is_better = is_qualitative_superiority and (claim_mentions_lower_better or col_is_lower_better)
                         if not use_lower_is_better:
@@ -1306,7 +1574,9 @@ def extract_structured_quantities(text: str) -> list[tuple[float, str, str]]:
     out: list[tuple[float, str, str]] = []
     for m in _QUANTITY_WITH_UNIT_RE.finditer(cleaned):
         raw_tok = m.group(1).replace("−", "-")
-        if re.match(r"^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$", raw_tok):
+        if re.fullmatch(r"[+-]?0,\d+", raw_tok):
+            raw_num = raw_tok.replace(",", ".")
+        elif re.match(r"^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$", raw_tok):
             raw_num = raw_tok.replace(",", "")
         elif re.match(r"^[+-]?\d{1,3}(?:\.\d{3})+,\d+$", raw_tok):
             raw_num = raw_tok.replace(".", "").replace(",", ".")
@@ -1339,11 +1609,92 @@ def _normalize_split_name(text: str) -> str:
 
 
 _ENTITY_BINDING_RE = re.compile(
-    rf"(?P<ent>{_ENTITY_PHRASE})\s*(?:=|:|\bis\b|\bwas\b|\bachieved\b|\breached\b|\bscored\b|\byielded\b|"
+    rf"(?P<ent>{_ENTITY_PHRASE})\s*(?:=|:|\bis\b|\bwas\b|\bachieve[ds]\b|\breache[ds]\b|\bscore[ds]\b|\byield(?:ed|s)\b|"
     rf"\bđạt\b|\blà\b|\bcó\s+độ\s+chính\s+xác\b|\bcó\s+giá\s+trị\b)\s*"
     rf"(?P<num>[−+-]?\d+(?:[.,]\d+)?)\s*(?P<unit>điểm\s+phần\s+trăm|percentage\s+points?|pp|%|phần\s+trăm|percent|ms|s|gb|mb|days?|ngày|lít|liters?)?",
     re.IGNORECASE,
 )
+
+
+def _single_metric(label: str) -> str:
+    metrics = _tags(label, _BINDING_METRICS)
+    return next(iter(metrics)) if len(metrics) == 1 else ""
+
+
+_PDF_PERCENT_HEADER = re.compile(
+    r"\s*(validation|test|train(?:ing)?|dev|holdout|kiểm thử|huấn luyện|xác thực)\s+"
+    r"(accuracy|recall|precision|f1|độ chính xác|độ bao phủ)\b(?:\s*\(%\))?", re.I,
+)
+_PDF_METHOD = re.compile(r"^(?:model|method|mô hình|phương pháp)\s+", re.I)
+_PDF_PERCENT_CELL = re.compile(r"\s*(\d+(?:[.,]\d+)?)\s*%(?=\s|$)")
+
+
+def _pdf_percent_bindings(text: str, source_id: str) -> list[dict[str, Any]]:
+    """Read consecutive, explicitly labelled percentage columns in whitespace PDF tables."""
+    result = []
+    columns = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        prefix = _PDF_METHOD.match(line)
+        if prefix:
+            pos = prefix.end()
+            headers = []
+            while match := _PDF_PERCENT_HEADER.match(line, pos):
+                headers.append((_normalize_split_name(match[1]), _single_metric(match[2])))
+                pos = match.end()
+            if headers:
+                columns = headers if len(set(headers)) == len(headers) else []
+                continue
+        if not columns:
+            continue
+        row = re.match(r"^((?:(?:model|method|mô hình|phương pháp)\s+)?[\w.-]+)\s+", line, re.I)
+        if not row or line.count("%") != len(columns):
+            columns = []
+            continue
+        pos = row.end()
+        values = []
+        for _ in columns:
+            cell = _PDF_PERCENT_CELL.match(line, pos)
+            if not cell:
+                break
+            values.append(float(cell[1].replace(",", ".")))
+            pos = cell.end()
+        if len(values) != len(columns):
+            columns = []
+            continue
+        for (split, metric), value in zip(columns, values):
+            result.append(dict(entity=row[1], entity_key=normalize_entity_key(row[1]), value=value,
+                               split=split, metric=metric, unit="%", source_id=source_id))
+    return result
+
+
+def select_comparison_bindings(
+    text: str, bindings: Sequence[dict[str, Any]], keys: tuple[str, str],
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Select only unambiguous operands for the requested dataset and measurement."""
+    splits = dataset_splits(text)
+    metrics = _tags(text, _BINDING_METRICS)
+    requires_pct = bool(re.search(r"\b(?:pp|percentage points?|điểm phần trăm)\b", text, re.I))
+    if len(splits) > 1 or len(metrics) > 1 or keys[0] == keys[1]:
+        return None
+    selected = []
+    for key in keys:
+        candidates = {}
+        for b in bindings:
+            if b["entity_key"] != key or (splits and b["split"] not in splits):
+                continue
+            if metrics and b.get("metric") not in metrics:
+                continue
+            if requires_pct and b["unit"] != "%":
+                continue
+            signature = (b["split"], b.get("metric"), b["unit"], b["value"])
+            candidates.setdefault(signature, b)
+        if len(candidates) != 1:
+            return None
+        selected.append(next(iter(candidates.values())))
+    if any(selected[0].get(k) != selected[1].get(k) for k in ("split", "metric", "unit")):
+        return None
+    return selected[0], selected[1]
 
 
 def extract_entity_quantity_bindings(
@@ -1351,10 +1702,10 @@ def extract_entity_quantity_bindings(
     *,
     source_id: str = "",
 ) -> list[dict[str, Any]]:
-    """Extracts `(entity, entity_key, value, unit, split, source_id)` bindings from prose and Markdown pipe tables."""
+    """Bind measurements to entities, units, dataset splits and metrics in prose and tables."""
     if not text:
         return []
-    bindings: list[dict[str, Any]] = []
+    bindings = _pdf_percent_bindings(text, source_id)
 
     # 1. Parse Markdown pipe tables (`| Entity | Col1 | Col2 |`) preserving column split/unit headers
     pipe_rows: list[list[str]] = []
@@ -1373,7 +1724,7 @@ def extract_entity_quantity_bindings(
         for h in headers:
             um = re.search(r"\(([^()]{1,24})\)|\[([^\[\]]{1,24})\]", h)
             header_units.append(canonicalize_unit_strict((um.group(1) or um.group(2)).strip()) if um else "")
-            header_splits.append(_normalize_split_name(h) or re.sub(r"\s*[\(\[].*?[\)\]]", "", h).strip().lower())
+            header_splits.append(_normalize_split_name(h))
         headers_low = [h.lower() for h in headers]
         for drow in pipe_rows[1:]:
             if [c.lower() for c in drow] == headers_low:
@@ -1385,7 +1736,7 @@ def extract_entity_quantity_bindings(
             for c_idx in range(1, min(len(drow), len(headers))):
                 cell_str = drow[c_idx].strip()
                 qs = extract_structured_quantities(cell_str)
-                if qs:
+                if len(qs) == 1:
                     val, c_unit, _ = qs[0]
                     eff_unit = c_unit or header_units[c_idx]
                     bindings.append({
@@ -1394,6 +1745,7 @@ def extract_entity_quantity_bindings(
                         "value": val,
                         "unit": eff_unit,
                         "split": header_splits[c_idx],
+                        "metric": _single_metric(headers[c_idx]),
                         "source_id": source_id,
                     })
 
@@ -1421,9 +1773,43 @@ def extract_entity_quantity_bindings(
                     "value": val,
                     "unit": unit,
                     "split": local_split,
+                    "metric": _single_metric(sub) or _single_metric(clause),
                     "source_id": source_id,
                 })
     return bindings
+
+
+def caption_percentage_point_difference(query: str, span: Mapping[str, Any], *, english: bool) -> str | None:
+    """Derive a requested difference only from two unambiguous percentages in a single caption."""
+    if not re.search(r"\b(?:percentage points?|điểm phần trăm|which (?:method|model).{0,40}higher|"
+                     r"(?:phương pháp|mô hình) nào.{0,40}cao hơn)\b", query, re.I):
+        return None
+    quote = str(span.get("quote") or "")
+    if has_clause_negation(quote) or has_clause_negation(query) or quote.count("%") != 2:
+        return None
+    metrics = _tags(quote, _BINDING_METRICS)
+    if len(metrics) != 1 or not _tags(query, _BINDING_METRICS).issubset(metrics):
+        return None
+    if len(dataset_splits(quote)) > 1 or not dataset_splits(query).issubset(dataset_splits(quote)):
+        return None
+    entries = [b for b in extract_entity_quantity_bindings(quote) if b["unit"] == "%"]
+    if len(entries) != 2 or entries[0]["split"] != entries[1]["split"]:
+        return None
+    hi, lo = sorted(entries, key=lambda b: b["value"], reverse=True)
+    if hi["value"] == lo["value"] or hi["entity_key"] == lo["entity_key"]:
+        return None
+    for entry in entries:
+        if not re.search(rf"(?<!\w){re.escape(entry['entity_key'])}(?!\w)", query, re.I):
+            return None
+    difference = round(hi["value"] - lo["value"], 8)
+    if english:
+        claim = f"{hi['entity']} exceeds {lo['entity']} by {difference:g} percentage points ({hi['value']:g}% vs {lo['value']:g}%)."
+    else:
+        claim = f"{hi['entity']} cao hơn {lo['entity']} {difference:g} điểm phần trăm ({hi['value']:g}% so với {lo['value']:g}%)."
+    spec = infer_and_bind_derived_claim(claim, [span])
+    if spec and verify_derived_claim(claim, spec, [span]).get("passed"):
+        return claim
+    return None
 
 
 def _infer_ratio_derivation(
@@ -1735,27 +2121,9 @@ def infer_and_bind_derived_claim(
         hi_matches = [b for b in all_bindings if b["entity_key"] == hi_key]
         lo_matches = [b for b in all_bindings if b["entity_key"] == lo_key]
         if hi_matches and lo_matches:
-            # Prefer operand pair matching claim's explicit split first, otherwise sharing the same split
-            preferred_split = _normalize_split_name(claim_text)
-            chosen_pair: tuple[dict[str, Any], dict[str, Any]] | None = None
-            if preferred_split:
-                for hm in hi_matches:
-                    for lm in lo_matches:
-                        if hm["split"] == preferred_split and lm["split"] == preferred_split and hm["unit"] == lm["unit"]:
-                            chosen_pair = (hm, lm)
-                            break
-                    if chosen_pair:
-                        break
+            chosen_pair = select_comparison_bindings(claim_text, all_bindings, (hi_key, lo_key))
             if chosen_pair is None:
-                for hm in hi_matches:
-                    for lm in lo_matches:
-                        if hm["split"] == lm["split"] and hm["unit"] == lm["unit"]:
-                            chosen_pair = (hm, lm)
-                            break
-                    if chosen_pair:
-                        break
-            if chosen_pair is None:
-                chosen_pair = (hi_matches[0], lo_matches[0])
+                return None
 
             op_hi, op_lo = chosen_pair
             is_rel_pct = bool(
@@ -1777,6 +2145,7 @@ def infer_and_bind_derived_claim(
                     {
                         "entity": op_hi["entity"],
                         "split": op_hi["split"],
+                        "metric": op_hi.get("metric", ""),
                         "value": op_hi["value"],
                         "unit": op_hi["unit"],
                         "evidence_id": op_hi["source_id"],
@@ -1784,6 +2153,7 @@ def infer_and_bind_derived_claim(
                     {
                         "entity": op_lo["entity"],
                         "split": op_lo["split"],
+                        "metric": op_lo.get("metric", ""),
                         "value": op_lo["value"],
                         "unit": op_lo["unit"],
                         "evidence_id": op_lo["source_id"],
@@ -1819,7 +2189,10 @@ def verify_derived_claim(
     operands = [o for o in (derivation.get("operands") or []) if isinstance(o, Mapping)]
     allow_cross_split = bool(derivation.get("allow_cross_split", False))
     allow_cross_split = allow_cross_split and len(dataset_splits(claim_text)) >= 2
-    tolerance = float(derivation.get("tolerance", 0.05))
+    try:
+        tolerance = float(derivation.get("tolerance", 0.05))
+    except (ValueError, TypeError):
+        return {"passed": False, "reason": "invalid_tolerance"}
     max_tol = 0.05
     if op == "ratio" and len(operands) == 2:
         try:
@@ -1879,7 +2252,13 @@ def verify_derived_claim(
                 return {"passed": False, "reason": "split_mismatch"}
             sub_comp = abs(v0 - v1)
             sub_unit = "pp" if u0 == "%" else u0
-            sub_tol = float(sub.get("tolerance", max(0.05, sub_comp * 1e-3)))
+            max_sub_tol = max(0.05, sub_comp * 1e-3)
+            try:
+                sub_tol = float(sub.get("tolerance", max_sub_tol))
+            except (ValueError, TypeError):
+                return {"passed": False, "reason": "invalid_tolerance"}
+            if not 0 <= sub_tol <= max_sub_tol:
+                return {"passed": False, "reason": "invalid_tolerance"}
             verified_targets.append((sub_comp, sub_unit, sub_tol))
             grounded_pairs_m.append((v0, v1))
 
@@ -1924,16 +2303,23 @@ def verify_derived_claim(
             "used_source_ids": list(dict.fromkeys(used_sids_m)),
         }
 
-    if len(operands) < 2 and op != "mean":
+    if not operands or (len(operands) < 2 and op != "mean"):
         return {"passed": False, "reason": "insufficient_operands"}
 
-    splits = {str(item.get("split") or "").strip().lower() for item in operands if item.get("split")}
+    splits = {_normalize_split_name(str(item["split"])) or str(item["split"]).strip().lower()
+              for item in operands if item.get("split")}
     if len(splits) > 1 and not allow_cross_split:
         return {"passed": False, "reason": f"split_mismatch:{sorted(splits)}"}
 
     metrics = {str(item.get("metric") or "").strip().lower() for item in operands if item.get("metric")}
     if len(metrics) > 1:
         return {"passed": False, "reason": f"metric_mismatch:{sorted(metrics)}"}
+    claim_splits = dataset_splits(claim_text)
+    claim_metrics = _tags(claim_text, _BINDING_METRICS)
+    if not allow_cross_split and len(claim_splits) > 1:
+        return {"passed": False, "reason": "split_mismatch"}
+    if metrics and claim_metrics and not metrics.issubset(claim_metrics):
+        return {"passed": False, "reason": "metric_mismatch"}
 
     by_id: dict[str, Mapping[str, Any]] = {}
     for src in sources:
@@ -1976,21 +2362,36 @@ def verify_derived_claim(
         )
 
         requested = _normalize_split_name(str(item.get("split") or ""))
+        if claim_splits and requested and requested not in claim_splits:
+            return {"passed": False, "reason": "split_mismatch"}
+        if not requested and len(claim_splits) == 1:
+            requested = next(iter(claim_splits))
         available = dataset_splits(target_text)
         if requested and available and requested not in available:
             return {"passed": False, "reason": "split_mismatch"}
-        # Also check if source text mentions a conflicting split for this operand
-        if not allow_cross_split and not item.get("split"):
-            inferred_bindings = extract_entity_quantity_bindings(target_text)
-            ent_key = normalize_entity_key(ent)
-            for b in inferred_bindings:
-                if b["entity_key"] == ent_key and math.isclose(b["value"], val, abs_tol=1e-4) and b["split"]:
-                    splits.add(b["split"])
-            if len(splits) > 1:
-                return {"passed": False, "reason": f"split_mismatch:{sorted(splits)}"}
-
+        # Match the complete cell. A value elsewhere in the same source cannot
+        # establish that this entity achieved it on the selected split and metric.
+        matched = []
         if ent:
             ent_key = normalize_entity_key(ent)
+            bound = [b for b in extract_entity_quantity_bindings(target_text) if b["entity_key"] == ent_key]
+            if bound:
+                wanted_metrics = metrics or claim_metrics
+                matched = [
+                    b for b in bound if math.isclose(b["value"], val, abs_tol=1e-4)
+                    and (not unit or b["unit"] == unit)
+                    and (not requested or b["split"] == requested)
+                    and (not wanted_metrics or b.get("metric") in wanted_metrics)
+                ]
+                if not matched:
+                    return {"passed": False, "reason": "operand_binding_mismatch"}
+                if not allow_cross_split:
+                    splits.update(b["split"] for b in matched if b["split"])
+                    if len(splits) > 1:
+                        return {"passed": False, "reason": "split_mismatch"}
+                metrics.update(b["metric"] for b in matched if b.get("metric"))
+                if len(metrics) > 1:
+                    return {"passed": False, "reason": "metric_mismatch"}
             t_low = target_text.lower()
             if ent.lower() not in t_low and (not ent_key or not re.search(rf"(?<!\w){re.escape(ent_key)}(?!\w)", t_low)):
                 ent_toks = {w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", ent.lower()) if len(w) >= 2}
@@ -1999,7 +2400,7 @@ def verify_derived_claim(
                     return {"passed": False, "reason": f"operand_entity_missing:{ent}"}
 
         src_quantities = extract_structured_quantities(target_text)
-        if not any(
+        if not matched and not any(
             math.isclose(qv, val, abs_tol=1e-4) and (qu == unit if unit else True)
             for qv, qu, _ in src_quantities
         ):
@@ -2056,13 +2457,17 @@ def verify_derived_claim(
     claim_quantities = extract_structured_quantities(claim_text)
     matched_derived = False
     allowed_source_quantities = extract_structured_quantities(all_text)
+    # Bare numbers can inherit a percent unit from a verified table header.
+    allowed_source_quantities.extend((v, u, str(v)) for v, u in zip(operand_vals, operand_units))
 
     expected_cmp = abs(computed) if computed < 0 and _LESS_REL_RE.search(claim_text) else computed
     for qv, qu, raw_str in claim_quantities:
         q_cands = [qv]
         if re.match(r"^[1-9]\d{0,2}\.\d{3}$", raw_str):
             q_cands.append(float(raw_str.replace(".", "")))
-        if any(math.isclose(qc, expected_cmp, abs_tol=tolerance) for qc in q_cands):
+        if any(math.isclose(qc, expected_cmp, abs_tol=tolerance) for qc in q_cands) and (
+            not matched_derived or not expected_unit or qu == expected_unit
+        ):
             if expected_unit and qu != expected_unit:
                 return {"passed": False, "reason": f"derived_unit_mismatch:{qu or 'none'}_expected_{expected_unit}"}
             matched_derived = True
@@ -2081,11 +2486,21 @@ def verify_derived_claim(
     if op in {"diff_pp", "pp_diff", "sub", "diff", "rel_change_pct"} and len(operands) >= 2:
         ent0 = normalize_entity_key(str(operands[0].get("entity") or ""))
         ent1 = normalize_entity_key(str(operands[1].get("entity") or ""))
+        claim_pairs = extract_directed_entity_pairs(claim_text)
+        if claim_pairs and (not ent0 or not ent1 or math.isclose(operand_vals[0], operand_vals[1], abs_tol=1e-9)):
+            return {"passed": False, "reason": "unresolved_directed_relation"}
         if ent0 and ent1 and not math.isclose(operand_vals[0], operand_vals[1], abs_tol=1e-9):
             true_hi, true_lo = (ent0, ent1) if operand_vals[0] > operand_vals[1] else (ent1, ent0)
-            claim_pairs = extract_directed_entity_pairs(claim_text)
             if (true_lo, true_hi) in claim_pairs:
                 return {"passed": False, "reason": f"directed_relation_reversed:{true_lo}>{true_hi}"}
+            if claim_pairs and any(pair != (true_hi, true_lo) for pair in claim_pairs):
+                return {"passed": False, "reason": "directed_entity_mismatch"}
+            shown_pair = re.search(r"(\d+(?:[.,]\d+)?)\s*%\s*(?:vs\.?|so với)\s*(\d+(?:[.,]\d+)?)\s*%", claim_text, re.I)
+            if claim_pairs and shown_pair and op in {"diff_pp", "pp_diff", "rel_change_pct"}:
+                expected = sorted(operand_vals[:2], reverse=not bool(_LESS_REL_RE.search(claim_text)))
+                if not all(math.isclose(float(s.replace(",", ".")), v, abs_tol=1e-4)
+                           for s, v in zip(shown_pair.groups(), expected)):
+                    return {"passed": False, "reason": "displayed_operand_mismatch"}
             if has_clause_negation(claim_text):
                 return {"passed": False, "reason": "polarity_mismatch_on_derived_claim"}
 

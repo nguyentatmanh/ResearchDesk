@@ -3619,6 +3619,13 @@ def _review_claims_impl(state, reviewer: Optional[Callable] = None):
         return abstention
     units = state.get("source_units") or state.get("retrieved_docs") or []
     answer = state.get("answer") or ""
+    if state.get("answer_status") == "CLARIFICATION_NEEDED" and not state.get("claims") and answer:
+        from core.answerability import accuracy_split_question
+
+        # Only the exact, reproducible question is a control message. An added
+        # assertion must still pass through ordinary evidence verification.
+        if answer == accuracy_split_question(state.get("query") or "", units, state.get("answer_language") or ""):
+            answer = ""
     claims = split_answer_into_atomic_claims(answer, units, state.get("claims")) if answer.strip() else []
     if not claims and answer.strip():
         claims = [{"id": "claim_1", "text": answer.strip()}]
@@ -3896,6 +3903,8 @@ def _review_claims_impl(state, reviewer: Optional[Callable] = None):
             if unit is None:
                 checked = _result(claim, "NOT_ENOUGH_INFO", "unresolved_evidence_id")
             elif not valid:
+                if failure == "different_value_for_subject":
+                    failure = "Cổng gắn kết thực thể–giá trị phát hiện số liệu thuộc về đối tượng khác."
                 checked = _result(claim, verdict, failure)
             elif rows is None:
                 local = dict(claim, evidence_ids=[u["id"] for u in scoped])

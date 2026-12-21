@@ -20,9 +20,8 @@ src/data/**/*.sqlite*
 src/*.db
 *.zip
 
-# Files strictly exceeding GitHub's 100MB single-file limit (Base Embedding & LayoutLMv3 480MB)
-src/models/multilingual-e5-small/model.safetensors
-
+# Local model weights
+src/models/**/*.safetensors
 
 training_lab/
 

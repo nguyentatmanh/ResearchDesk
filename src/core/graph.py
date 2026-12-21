@@ -63,6 +63,7 @@ from core.research_dag import (
     sync_dag_manifest_from_retrieval,
 )
 from core.research_tasks import ResearchTask, TaskStatus
+from core.retrieval_scope import RetrievalScope
 from core.task_scheduler import (
     GLOBAL_PROCESS_CONCURRENCY_LIMITER,
     MAX_PER_RUN_CONCURRENT_TASKS,
@@ -99,6 +100,19 @@ _TERMINAL_TASK_STATUS_MAP: dict[str, TaskStatus] = {
     "SKIPPED": TaskStatus.SKIPPED,
     "CANCELLED": TaskStatus.CANCELLED,
 }
+
+
+def _enforce_scope_on_items(items: Any, scope_raw: Any) -> list[dict[str, Any]]:
+    """Enforce authoritative PR-03 RetrievalScope on chunk/source_unit lists when strict or invalid."""
+    rows = [x for x in (items or []) if isinstance(x, dict)]
+    scope = RetrievalScope.from_state(scope_raw)
+    if scope is None:
+        return rows
+    if not scope.scope_valid:
+        return []
+    if scope.strict_page_scope or scope.document_ids or scope.document_hashes:
+        return scope.filter_chunks(rows)
+    return rows
 
 
 def _collect_run_task_statuses(state: AgentState) -> dict[str, TaskStatus]:
@@ -364,7 +378,49 @@ def orchestrator_router_node(
             if isinstance(rp, str) and rp.strip():
                 doc_scope.append({"path": rp.strip()})
 
-    return {
+    sup_traces: list[dict[str, Any]] = [trace]
+    sup_memories: list[dict[str, Any]] = []
+    try:
+        from core.memory_retriever import inject_role_memories
+
+        sup_enriched, sup_mem_tel = inject_role_memories(
+            "supervisor",
+            {**dict(state), "document_scope": doc_scope, "resolved_query": resolved_query},
+        )
+        if sup_mem_tel.get("enabled"):
+            sup_memories = list(sup_enriched.get("agent_memories") or [])
+            if isinstance(sup_enriched.get("document_schema"), dict):
+                existing_schema["agent_memories_by_role"] = dict(
+                    sup_enriched["document_schema"].get("agent_memories_by_role") or {}
+                )
+            sup_traces.append(
+                {
+                    "agent": "supervisor",
+                    "action": "agent_memory_lifecycle",
+                    "memories_read": int(sup_mem_tel.get("memories_read") or 0),
+                    "memories_applied": int(sup_mem_tel.get("memories_applied") or 0),
+                    "memories_written": 0,
+                    "memory_ids_read": list(sup_mem_tel.get("memory_ids_read") or []),
+                    "memory_ids_applied": list(sup_mem_tel.get("memory_ids_applied") or []),
+                    "memory_ids_written": [],
+                }
+            )
+    except Exception:
+        pass
+
+    root_scope_dict: dict[str, Any] | None = None
+    try:
+        from core.retrieval_scope import build_root_retrieval_scope_from_state
+
+        root_scope = build_root_retrieval_scope_from_state(
+            state, doc_scope=doc_scope, query=resolved_query
+        )
+        if root_scope is not None:
+            root_scope_dict = root_scope.to_state_dict()
+    except Exception:
+        pass
+
+    router_out: dict[str, Any] = {
         "query_language": lang_bundle["query_language"],
         "answer_language": lang_bundle["answer_language"],
         "source_language": lang_bundle["source_language"],
@@ -385,8 +441,12 @@ def orchestrator_router_node(
         "handoff_budgets": dict(state.get("handoff_budgets") or {}),
         "draft_revision_needed": bool(state.get("draft_revision_needed", False)),
         "document_schema": existing_schema,
-        "reasoning_trace": [trace],
+        "agent_memories": sup_memories,
+        "reasoning_trace": sup_traces,
     }
+    if root_scope_dict is not None:
+        router_out["retrieval_scope"] = root_scope_dict
+    return router_out
 
 
 def _get_fallback_agents():
@@ -821,6 +881,10 @@ def dispatch_next_node(
         request = _handoff_for(state, "scout", "sender")
         return f"{request['recipient']}_node" if request else "retrieval_node"
     if node == "retrieval_node":
+        from core.retrieval_scope import is_invalid_retrieval_scope
+
+        if is_invalid_retrieval_scope(state) and not (state.get("retrieved_docs") or []):
+            return "writer_node"
         request = _handoff_for(state, "retrieval", "sender")
         if request:
             return f"{request['recipient']}_node"
@@ -1017,6 +1081,12 @@ def build_research_rag_graph(
             return False
 
     def run_comparison_step(role, inputs, plan, previous):
+        from core.retrieval_scope import (
+            RetrievalScope,
+            is_invalid_retrieval_scope,
+            merge_parallel_retrieval_scopes,
+        )
+
         use_cpu_min_reader = is_cpu_min_team and _accepts_kwarg(run_agents["reader"], "allow_pdf_fallback")
         reader = (
             partial(read_comparison_document, run_agents["reader"], inputs.get("query", ""))
@@ -1029,6 +1099,8 @@ def build_research_rag_graph(
                 update = run_agents[role](inputs, comparison=plan, comparison_reader=reader)
             else:
                 per_doc_k = max(2, min(top_k, 8))
+                branch_scopes: list[RetrievalScope] = []
+                branch_traces: list[dict[str, Any]] = []
 
                 def rank_single_doc(path: str) -> list[dict[str, Any]]:
                     res = run_agents["retrieval"]({
@@ -1037,12 +1109,46 @@ def build_research_rag_graph(
                         "pdf_paths": [path],
                         "top_k": per_doc_k,
                     })
-                    return list(res.get("retrieved_docs") or [])
+                    sc = RetrievalScope.from_state(res.get("retrieval_scope"))
+                    if sc is not None:
+                        branch_scopes.append(sc)
+                    for ev in (res.get("reasoning_trace") or []):
+                        if isinstance(ev, dict):
+                            branch_traces.append(ev)
+                    ranking = _enforce_scope_on_items(res.get("retrieved_docs"), inputs.get("retrieval_scope"))
+                    return _enforce_scope_on_items(ranking, sc)
 
                 update = run_coro_sync(compare_documents(
                     plan, rank_single_doc, reader, top_k,
                     retry_count=inputs.get("retry_count", 0), read_only=False,
                 ))
+                if branch_scopes:
+                    merged_comp_scope = merge_parallel_retrieval_scopes(
+                        RetrievalScope.from_state(inputs.get("retrieval_scope")),
+                        branch_scopes,
+                    )
+                    update["retrieval_scope"] = merged_comp_scope.to_state_dict()
+                    if not merged_comp_scope.scope_valid:
+                        return {
+                            "retrieved_docs": [],
+                            "source_units": [],
+                            "seen_chunks": [],
+                            "no_new_evidence": True,
+                            "tools_used": ["retrieval_scope_guard"],
+                            "retrieval_scope": merged_comp_scope.to_state_dict(),
+                            "answer_status": merged_comp_scope.expected_answer_status(),
+                            "answer": merged_comp_scope.format_user_message(
+                                language=str(inputs.get("answer_language") or "")
+                            ),
+                            "reasoning_trace": [
+                                *branch_traces,
+                                {
+                                    "agent": role,
+                                    "action": "comparison_retrieval_scope_invalid",
+                                    "reason": merged_comp_scope.scope_error_code,
+                                },
+                            ],
+                        }
         else:
             source_by_path = dict(zip(plan.paths, previous["required_sources"], strict=True))
 
@@ -1053,7 +1159,21 @@ def build_research_rag_graph(
                 plan, reuse_ranking, reader, top_k,
                 retry_count=inputs.get("retry_count", 0), read_only=True,
             ))
-        if comparison_schedule(update["reasoning_trace"])["status"] == "COMPLETED":
+        if is_invalid_retrieval_scope(update) and not (update.get("retrieved_docs") or []):
+            if not isinstance(update.get("reasoning_trace"), list) or not update["reasoning_trace"]:
+                update = {
+                    **update,
+                    "reasoning_trace": [
+                        {
+                            "agent": role,
+                            "action": "comparison_retrieval_scope_invalid",
+                            "status": update.get("answer_status"),
+                        }
+                    ],
+                }
+            return update
+        sched = comparison_schedule(update.get("reasoning_trace") or [])
+        if isinstance(sched, dict) and sched.get("status") == "COMPLETED":
             budget = get_comparison_budget()
             if budget:
                 budget.remaining()
@@ -1287,6 +1407,16 @@ def build_research_rag_graph(
         request = (task.to_handoff_request() if task else None) or _handoff_for(state, "scout", "recipient")
         if not request:
             base_out = scout.run(state)
+            if state.get("retrieval_scope") and (base_out.get("pdf_paths") or base_out.get("pdf_path") or base_out.get("document_scope") or base_out.get("discovered_documents")):
+                from core.retrieval_scope import expand_scope_for_scout_documents
+
+                widened = expand_scope_for_scout_documents(
+                    state.get("retrieval_scope"),
+                    new_paths=[*(base_out.get("pdf_paths") or []), base_out.get("pdf_path")],
+                    new_documents=[*(base_out.get("document_scope") or []), *(base_out.get("discovered_documents") or [])],
+                )
+                if widened is not None:
+                    base_out = {**base_out, "retrieval_scope": widened}
             return _attach_protocol_envelope("scout", state, base_out, task)
         existing_paths = list(dict.fromkeys(
             state.get("pdf_paths") or ([state["pdf_path"]] if state.get("pdf_path") else [])
@@ -1356,6 +1486,16 @@ def build_research_rag_graph(
                 "agent_decision": None,
                 "reasoning_trace": trace,
             }
+            if state.get("retrieval_scope"):
+                from core.retrieval_scope import expand_scope_for_scout_documents
+
+                widened = expand_scope_for_scout_documents(
+                    state.get("retrieval_scope"),
+                    new_paths=merged_paths,
+                    new_documents=[*(update.get("document_scope") or []), *(update.get("discovered_documents") or [])],
+                )
+                if widened is not None:
+                    out["retrieval_scope"] = widened
             return _attach_protocol_envelope("scout", state, out, task)
         if not existing_paths and update.get("answer_status"):
             out = {
@@ -1405,6 +1545,13 @@ def build_research_rag_graph(
                     return cached_out
         request = (task.to_handoff_request() if task else None) or _handoff_for(state, role, "recipient")
         inputs = prepare_handoff_input(state, request) if request else deepcopy(state)
+        role_mem_tel: dict[str, Any] = {"enabled": False}
+        try:
+            from core.memory_retriever import inject_role_memories
+
+            inputs, role_mem_tel = inject_role_memories(role, inputs)
+        except Exception:
+            role_mem_tel = {"enabled": False}
         if task is not None and isinstance(task.metadata, dict):
             shard_paths = _resolve_doc_shard_paths(task.metadata, inputs)
             if shard_paths is not None:
@@ -1425,8 +1572,17 @@ def build_research_rag_graph(
                     "query": t_query,
                     "sub_queries": list(dict.fromkeys([t_query, *existing_subs])),
                 }
-        if role == "reader" and (not enable_reader_handoff or state.get("enable_reader_handoff") is False):
-            inputs = {**inputs, "enable_reader_handoff": False}
+        if role == "reader":
+            active_scope_in = inputs.get("retrieval_scope") or state.get("retrieval_scope")
+            if active_scope_in:
+                inputs = {
+                    **inputs,
+                    "retrieved_docs": _enforce_scope_on_items(inputs.get("retrieved_docs"), active_scope_in),
+                    "seen_chunks": _enforce_scope_on_items(inputs.get("seen_chunks"), active_scope_in),
+                    "source_units": _enforce_scope_on_items(inputs.get("source_units"), active_scope_in),
+                }
+            if not enable_reader_handoff or state.get("enable_reader_handoff") is False:
+                inputs = {**inputs, "enable_reader_handoff": False}
         existing_schema = dict(inputs.get("document_schema") or state.get("document_schema") or {})
         dag_manifest = existing_schema.get("research_dag") if isinstance(existing_schema.get("research_dag"), dict) else None
         current_dag_round = int(
@@ -1553,6 +1709,7 @@ def build_research_rag_graph(
                         round_index=current_dag_round,
                         dag_manifest=dag_manifest,
                         previous_seen_chunks=prev_seen,
+                        retrieval_scope=inputs.get("retrieval_scope") or state.get("retrieval_scope"),
                     )
                 except Exception as exc:
                     logger.warning(
@@ -1596,6 +1753,7 @@ def build_research_rag_graph(
                         top_k=int(inputs.get("top_k") or 10),
                         round_index=current_dag_round,
                         previous_seen_chunks=prev_seen,
+                        retrieval_scope=inputs.get("retrieval_scope") or state.get("retrieval_scope"),
                     )
                 except Exception as exc:
                     logger.warning(
@@ -1628,8 +1786,21 @@ def build_research_rag_graph(
             work_order = task or AgentTask(role=role, objective=state.get("query") or role)
             update = AgentTaskExecutor.validate_specialist_result(work_order, update, inputs)
         if role == "retrieval":
+            # Enforce active PR-03 RetrievalScope before merging seen_chunks so prior-turn out-of-scope pages never leak.
+            active_scope_out = update.get("retrieval_scope") or inputs.get("retrieval_scope") or state.get("retrieval_scope")
+            if active_scope_out:
+                update = dict(update)
+                for field in ("retrieved_docs", "seen_chunks", "source_units"):
+                    if field in update:
+                        update[field] = _enforce_scope_on_items(update[field], active_scope_out)
+                if "source_units" not in update and state.get("source_units"):
+                    update["source_units"] = _enforce_scope_on_items(state["source_units"], active_scope_out)
+                if "retrieval_scope" not in update:
+                    parsed_sc = RetrievalScope.from_state(active_scope_out)
+                    if parsed_sc is not None:
+                        update = {**update, "retrieval_scope": parsed_sc.to_state_dict()}
             # Track cumulative seen_chunks & truthful evidence growth across retries for ALL retrieval modes
-            prev_seen_list = list(state.get("seen_chunks") or [])
+            prev_seen_list = _enforce_scope_on_items(state.get("seen_chunks") or [], active_scope_out)
             new_docs = [d for d in (update.get("retrieved_docs") or []) if isinstance(d, dict)]
             prev_ids = {
                 (d.get("id") or d.get("chunk_id") or (d.get("doc_id"), d.get("page_no"), str(d.get("text") or "")[:80]))
@@ -1711,11 +1882,20 @@ def build_research_rag_graph(
             update = add_figure_evidence(inputs, update, reader_mode)
             update = add_vision_scanned_page_evidence(inputs, update, reader_mode)
             update = add_vision_equation_evidence(inputs, update, reader_mode)
+        if role == "reader":
+            active_scope_reader = inputs.get("retrieval_scope") or state.get("retrieval_scope")
+            if active_scope_reader and "source_units" in update:
+                update = {
+                    **update,
+                    "source_units": _enforce_scope_on_items(update.get("source_units"), active_scope_reader),
+                }
         if role == "reader" and comparison is None and state.get("retry_count") and state.get("source_units"):
-            # A corrective read supplements the evidence already gathered for this question.
+            # A corrective read supplements the evidence already gathered for this question (within active scope).
+            active_scope_retry = inputs.get("retrieval_scope") or state.get("retrieval_scope")
+            prior_units = _enforce_scope_on_items(state["source_units"], active_scope_retry)
             units = []
             seen = set()
-            for unit in [*(update.get("source_units") or []), *state["source_units"]]:
+            for unit in [*(update.get("source_units") or []), *prior_units]:
                 key = (unit.get("doc_id"), unit.get("page_no"), unit.get("id") or unit.get("text"))
                 if key not in seen:
                     seen.add(key)
@@ -1977,6 +2157,40 @@ def build_research_rag_graph(
                     if role in {"summarizer", "fact_checker", "writer"}:
                         update["draft_revision_needed"] = True
 
+        if role == "fact_checker" and role_mem_tel.get("enabled"):
+            try:
+                from core.memory_retriever import apply_fact_checker_memories
+
+                update, fc_applied_ids = apply_fact_checker_memories(inputs, update)
+                if fc_applied_ids:
+                    merged_app = list(
+                        dict.fromkeys([*(role_mem_tel.get("memory_ids_applied") or []), *fc_applied_ids])
+                    )
+                    role_mem_tel["memory_ids_applied"] = merged_app
+                    role_mem_tel["memories_applied"] = len(merged_app)
+            except Exception:
+                pass
+
+        if role_mem_tel.get("enabled"):
+            try:
+                from core.memory_retriever import record_verified_role_memories
+
+                written_mem_ids = record_verified_role_memories(role, inputs, update)
+            except Exception:
+                written_mem_ids = []
+            trace.append(
+                {
+                    "agent": role,
+                    "action": "agent_memory_lifecycle",
+                    "memories_read": int(role_mem_tel.get("memories_read") or 0),
+                    "memories_applied": int(role_mem_tel.get("memories_applied") or 0),
+                    "memories_written": len(written_mem_ids),
+                    "memory_ids_read": list(role_mem_tel.get("memory_ids_read") or []),
+                    "memory_ids_applied": list(role_mem_tel.get("memory_ids_applied") or []),
+                    "memory_ids_written": written_mem_ids,
+                }
+            )
+
         update["agent_decision"] = None
         update["reasoning_trace"] = trace
         wrapped = _attach_protocol_envelope(role, state, update, task, explicit_decision=role_decision)
@@ -2037,6 +2251,35 @@ def build_research_rag_graph(
                 },
             )
             result = {**result, "document_schema": schema}
+        try:
+            from core.memory_retriever import record_verified_role_memories
+
+            if bool(getattr(get_run_settings(), "AGENT_MEMORY_ENABLED", False)):
+                w_written = record_verified_role_memories("writer", state, result)
+                s_written = record_verified_role_memories(
+                    "supervisor",
+                    {**dict(state), "supervisor_mode": effective_supervisor_mode},
+                    result,
+                )
+                if w_written or s_written:
+                    result = {
+                        **result,
+                        "reasoning_trace": [
+                            *(result.get("reasoning_trace") or []),
+                            {
+                                "agent": "supervisor",
+                                "action": "agent_memory_lifecycle",
+                                "memories_read": 0,
+                                "memories_applied": 0,
+                                "memories_written": len(w_written) + len(s_written),
+                                "memory_ids_read": [],
+                                "memory_ids_applied": [],
+                                "memory_ids_written": [*w_written, *s_written],
+                            },
+                        ],
+                    }
+        except Exception:
+            pass
         return result
 
     def _writer_node(state: AgentState, *, inline_handoff: bool | None = None) -> dict[str, Any]:
@@ -2055,7 +2298,13 @@ def build_research_rag_graph(
         result["reasoning_trace"] = [*(result.get("reasoning_trace") or []), gate_audit]
         if audit_failed:
             return _attach_protocol_envelope("writer", state, result, task)
-        comparison = comparison_schedule(state.get("reasoning_trace") or []) if comparison_enabled else None
+        from core.retrieval_scope import is_invalid_retrieval_scope as _is_inv_scope
+
+        comparison = (
+            comparison_schedule(state.get("reasoning_trace") or [])
+            if (comparison_enabled and not _is_inv_scope(state))
+            else None
+        )
         if comparison:
             references = get_citation_audit(result["reasoning_trace"]).get("references", [])
             cited = {location[0] for ref in references if (location := citation_location(ref))}
@@ -2255,14 +2504,21 @@ def build_research_rag_graph(
 
         def _exec_reader_runner(branch_state: dict[str, Any]) -> dict[str, Any]:
             with use_run_config(run_config):
-                scoped_in = branch_state
+                scoped_in = dict(branch_state)
+                active_sc = scoped_in.get("retrieval_scope")
+                if active_sc:
+                    scoped_in["retrieved_docs"] = _enforce_scope_on_items(scoped_in.get("retrieved_docs"), active_sc)
+                    scoped_in["seen_chunks"] = _enforce_scope_on_items(scoped_in.get("seen_chunks"), active_sc)
+                    scoped_in["source_units"] = _enforce_scope_on_items(scoped_in.get("source_units"), active_sc)
                 if not enable_reader_handoff or branch_state.get("enable_reader_handoff") is False:
-                    scoped_in = {**branch_state, "enable_reader_handoff": False}
+                    scoped_in["enable_reader_handoff"] = False
                 out = run_agents["reader"](scoped_in)
                 if not comparison_enabled:
                     out = add_figure_evidence(scoped_in, out, reader_mode)
                     out = add_vision_scanned_page_evidence(scoped_in, out, reader_mode)
                     out = add_vision_equation_evidence(scoped_in, out, reader_mode)
+                if active_sc and "source_units" in out:
+                    out = {**out, "source_units": _enforce_scope_on_items(out.get("source_units"), active_sc)}
                 schema = {
                     **(scoped_in.get("document_schema") or {}),
                     **(out.get("document_schema") or {}),
@@ -2285,6 +2541,27 @@ def build_research_rag_graph(
         def _exec_fact_checker_runner(branch_state: dict[str, Any]) -> dict[str, Any]:
             with use_run_config(run_config):
                 out = run_agents["fact_checker"](branch_state)
+                try:
+                    from core.memory_retriever import apply_fact_checker_memories, record_verified_role_memories
+
+                    if bool(getattr(get_run_settings(), "AGENT_MEMORY_ENABLED", False)):
+                        out, fc_applied = apply_fact_checker_memories(branch_state, out)
+                        fc_written = record_verified_role_memories("fact_checker", branch_state, out)
+                        out["reasoning_trace"] = [
+                            *(out.get("reasoning_trace") or []),
+                            {
+                                "agent": "fact_checker",
+                                "action": "agent_memory_lifecycle",
+                                "memories_read": len(branch_state.get("agent_memories") or []),
+                                "memories_applied": len(fc_applied),
+                                "memories_written": len(fc_written),
+                                "memory_ids_read": [str(m.get("memory_id") or "") for m in (branch_state.get("agent_memories") or []) if isinstance(m, dict)],
+                                "memory_ids_applied": fc_applied,
+                                "memory_ids_written": fc_written,
+                            },
+                        ]
+                except Exception:
+                    pass
                 snap = {**branch_state, **out}
                 schema = dict(out.get("document_schema") or branch_state.get("document_schema") or {})
                 schema["evidence_store"] = EvidenceStore.from_state(snap).to_dict()
@@ -2544,6 +2821,7 @@ def build_research_rag_graph(
                 previous_seen_chunks=prev_seen_list,
                 round_index=round_idx,
                 doc_path_by_branch=doc_path_by_branch,
+                retrieval_scope=state.get("retrieval_scope"),
             )
             # Defense-in-depth post-merge PDF scope filter: never allow out-of-scope documents
             # to survive merge when the user explicitly selected a PDF list.
@@ -2967,7 +3245,7 @@ def build_research_rag_graph(
         workflow.add_conditional_edges(
             "retrieval_node",
             _after_retrieval,
-            ["reader_node", "retrieval_node", "scout_node", "comparison_review_node", END],
+            ["reader_node", "retrieval_node", "scout_node", "comparison_review_node", "writer_node", END],
         )
         workflow.add_conditional_edges(
             "reader_node",
@@ -2982,7 +3260,7 @@ def build_research_rag_graph(
         workflow.add_conditional_edges(
             "retrieval_node",
             route_after_retrieval,
-            ["reader_node", "retrieval_node", "scout_node"],
+            ["reader_node", "retrieval_node", "scout_node", "writer_node"],
         )
         workflow.add_conditional_edges(
             "reader_node",

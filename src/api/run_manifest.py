@@ -26,13 +26,14 @@ def manifest_event(
     with use_run_config(config):
         limit = reflection_limit({} if reflection_loops is None else {"max_reflection_loops": reflection_loops})
 
+    raw_supervisor_mode = str(
+        supervisor_mode
+        if supervisor_mode is not None
+        else getattr(config, "SUPERVISOR_MODE", "hub")
+    ).strip().lower()
     resolved_supervisor_mode = (
-        "pipeline"
-        if str(
-            supervisor_mode
-            if supervisor_mode is not None
-            else getattr(config, "SUPERVISOR_MODE", "hub")
-        ).strip().lower() == "pipeline"
+        raw_supervisor_mode
+        if raw_supervisor_mode in {"pipeline", "hub", "hybrid_p2p"}
         else "hub"
     )
     resolved_policy = resolve_parallel_policy(parallel_retrieval, parallel_policy)
@@ -41,6 +42,37 @@ def manifest_event(
         or (resolved_policy == ParallelPolicy.AUTO and int(independent_task_count) >= 2)
     )
     agent_modes = resolve_agent_modes(config, mode)
+    retrieval_mode = str(agent_modes.get("retrieval") or config.EXECUTION_MODE or "").strip().lower()
+    if retrieval_mode == "hybrid":
+        manifest_dense = bool(config.HYBRID_DENSE_ENABLED)
+        manifest_page_div = True
+        manifest_rerank = bool(config.HYBRID_RERANK_ENABLED)
+        manifest_keep_prefix = int(config.HYBRID_RERANK_KEEP_PREFIX)
+    elif retrieval_mode == "gpu_max":
+        manifest_dense = bool(config.GPU_MAX_DENSE_ENABLED)
+        manifest_page_div = True
+        manifest_rerank = bool(config.GPU_MAX_RERANK_ENABLED)
+        manifest_keep_prefix = int(config.GPU_MAX_RERANK_KEEP_PREFIX)
+    elif retrieval_mode == "gpu_finetune":
+        manifest_dense = bool(config.GPU_FINETUNE_DENSE_ENABLED)
+        manifest_page_div = bool(config.GPU_FINETUNE_PAGE_DIVERSITY_ENABLED)
+        manifest_rerank = bool(config.GPU_FINETUNE_RERANK_ENABLED)
+        manifest_keep_prefix = int(config.GPU_FINETUNE_RERANK_KEEP_PREFIX)
+    elif retrieval_mode == "cpu_max":
+        manifest_dense = bool(config.CPU_MAX_DENSE_ENABLED)
+        manifest_page_div = True
+        manifest_rerank = False
+        manifest_keep_prefix = 0
+    elif retrieval_mode == "gemini":
+        manifest_dense = bool(config.GEMINI_DENSE_ENABLED)
+        manifest_page_div = True
+        manifest_rerank = False
+        manifest_keep_prefix = 0
+    else:
+        manifest_dense = False
+        manifest_page_div = False
+        manifest_rerank = False
+        manifest_keep_prefix = 0
     parallel_pilot_enabled = bool(effective_parallel and agent_modes["retrieval"] == "cpu_min")
     parallel_mode = (
         "cpu_min_pilot"
@@ -77,10 +109,10 @@ def manifest_event(
                 "parallel_enabled": bool(effective_parallel),
                 "parallel_mode": parallel_mode,
                 "parallel_pilot_cpu_min": parallel_pilot_enabled,
-                "dense_enabled": config.GPU_FINETUNE_DENSE_ENABLED,
-                "page_diversity_enabled": config.GPU_FINETUNE_PAGE_DIVERSITY_ENABLED,
-                "rerank_enabled": config.GPU_FINETUNE_RERANK_ENABLED,
-                "rerank_keep_prefix": config.GPU_FINETUNE_RERANK_KEEP_PREFIX,
+                "dense_enabled": manifest_dense,
+                "page_diversity_enabled": manifest_page_div,
+                "rerank_enabled": manifest_rerank,
+                "rerank_keep_prefix": manifest_keep_prefix,
             },
             "figures": {
                 "vision_provider": config.FIGURE_VISION_PROVIDER,
@@ -126,7 +158,7 @@ def _retrieval_attempts(trace: list[dict[str, Any]]) -> list[dict[str, Any]]:
         attempt: dict[str, Any] = {
             "top_k": details.get("top_k"),
             "retrieved_count": details.get("retrieved_count"),
-            "dense": _component(details.get("dense"), {"status", "backend", "reason", "model", "revision", "admitted_passages"}),
+            "dense": _component(details.get("dense"), {"status", "backend", "reason", "model", "revision", "dimension", "admitted_passages"}),
             "rerank": _component(details.get("rerank"), {"status", "reason", "model", "revision", "changed", "kept_prefix"}),
         }
         if action != "gpu_finetune_retrieval_completed":

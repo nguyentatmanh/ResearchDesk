@@ -20,12 +20,14 @@ import unicodedata
 from typing import Any
 
 from agents.agent1_retrieval.tools.bm25 import SimpleBM25
+from core.answerability import accuracy_split_question
 from core.document_identity import physical_page
 from core.base_agent import BaseAgent
 from core.claim_semantics import (
     detect_cross_document_metric_conflicts,
     extract_entity_quantity_bindings,
     has_clause_negation,
+    select_comparison_bindings,
     strip_html_tags_preserve_math,
     verify_derived_claim,
 )
@@ -767,6 +769,84 @@ def _sentence_negates_query_target(
     return False
 
 
+_NUMBERED_EQUATION = re.compile(
+    r"\b(?:equation|eq\.?|phương\s+trình|công\s+thức)\s*\(?(\d+(?:\.\d+)*)(?!\w|\.\d)\)?", re.I
+)
+
+
+_STUDY_LABELS = {
+    "treatment": r"treatment|(?:phương pháp )?điều trị|liệu pháp",
+    "group": r"group|nhóm",
+    "cohort": r"cohort|đoàn hệ",
+    "arm": r"study arm|treatment arm|nhánh điều trị",
+}
+
+
+def _study_subject(query: str) -> re.Pattern[str] | None:
+    """Resolve an explicit, single study-arm label in either supported language."""
+    if re.search(r"\b(?:compare|versus|vs|so sánh|giữa|between)\b|\b(?:and|và|or|hoặc)\s+[A-Z]\b", query, re.I):
+        return None
+    matches = [
+        (label, m[1]) for label in _STUDY_LABELS.values()
+        for m in re.finditer(rf"\b(?i:{label})\s+([A-Z]\d*|\d+)\b", query)
+    ]
+    if len(matches) != 1:
+        return None
+    label, code = matches[0]
+    return re.compile(rf"\b(?:{label})\s+{re.escape(code)}\b", re.I)
+
+
+def _numbered_equation_candidate(query: str, units: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Separate a numbered formula from neighboring equations in the same context window."""
+    labels = _NUMBERED_EQUATION.findall(query)
+    if len(labels) != 1 or re.search(
+        r"\b(?:compare|derive|prove|solve|difference|explain|why|meaning|value of|define the variable|"
+        r"so sánh|chứng minh|suy ra|giải|chênh lệch|tại sao|vì sao|giá trị|ý nghĩa)\b"
+        r"|\b(?:and|và|to|đến)\s*\(?\d", query, re.I
+    ):
+        return None
+    matches = {}
+    for unit in units:
+        text = str(unit.get("text") or "")
+        if unit.get("unit_type") == "equation":
+            meta = unit.get("metadata") or {}
+            quote = str(meta.get("equation") or unit.get("equation") or "").strip()
+        elif unit.get("unit_type") == "text":
+            # Some inequalities survive only in the page text. A numbered heading
+            # followed by a colon keeps a bare reference from becoming a formula.
+            sections = [
+                part.strip() for part in re.split(
+                    r"(?<=[.!?])\s+(?=(?:Equation|Eq\.|Phương trình|Công thức)\s*\(?\d)|\n+", text, flags=re.I
+                )
+                if (tag := _NUMBERED_EQUATION.match(part.strip())) and tag[1] == labels[0]
+                and part.strip()[tag.end():].lstrip().startswith(":")
+            ]
+            if len(sections) != 1:
+                continue
+            quote = sections[0]
+        else:
+            continue
+        match = _NUMBERED_EQUATION.match(quote)
+        if not match or match.group(1) != labels[0] or quote not in text:
+            continue
+        # Preserve the complete expression, including conditions, as an exact substring.
+        body = quote[match.end():].lstrip(" \t:").strip()
+        if not re.search(r"[=<>≤≥≠≈]", body) or _NUMBERED_EQUATION.search(body):
+            continue
+        if re.search(r"\b(?:domain|constraint|điều kiện|xác định)\b", query, re.I) and not re.search(
+            r"!=|≠|[<>≤≥]|\\ne[q]?\b|\b(?:for|where|provided|with|khi|với)\b", body, re.I
+        ):
+            continue
+        key = (unit.get("document_sha256") or unit.get("doc_id"), unit.get("page_no"), quote)
+        if key in matches and unit.get("unit_type") == "text":
+            continue
+        matches[key] = {
+            "sentence": body, "passage": body, "verbatim_quote": quote,
+            "unit": unit, "page_no": unit.get("page_no"), "has_num": True,
+        }
+    return next(iter(matches.values())) if len(matches) == 1 else None
+
+
 class CPUMinSummarizerAgent(BaseAgent):
     """Agentic Summarizer for CPU Min & CPU Max: Complete, comprehensive multi-aspect synthesis + Zero Hallucination."""
 
@@ -799,6 +879,13 @@ class CPUMinSummarizerAgent(BaseAgent):
 
         ans_lang = normalize_language_code(state.get("answer_language")) or detect_language(clean_q, default="vi")
         is_ood, ood_reason = check_out_of_domain(clean_q, source_units)
+        if is_ood and ood_reason.startswith("no_core_subject_matched"):
+            # Symbolic questions can have no lexical bigrams. Require the requested
+            # label and a literal mathematical expression in the same source.
+            equation = _numbered_equation_candidate(clean_q, source_units)
+            expression = re.search(r"\b[\w.]+\s*(?:/|\^|!=|≠|=)\s*[\w]+", clean_q)
+            if equation and expression and expression[0] in equation["sentence"]:
+                is_ood = False
         if is_ood:
             self.logger.info(f"[CPU Summarizer] Zero-Hallucination Guard triggered: {ood_reason}")
             res = build_out_of_domain_response(clean_q, model_family="cpu_min_guard", answer_language=ans_lang)
@@ -812,6 +899,27 @@ class CPUMinSummarizerAgent(BaseAgent):
             res["reasoning_trace"] = [self.log_action("cpu_min_summarization_completed", {"status": "out_of_domain"})]
             return res
 
+        requested_eq = set(_NUMBERED_EQUATION.findall(clean_q))
+        if requested_eq:
+            available_eq = set()
+            for unit in source_units:
+                available_eq.update(_NUMBERED_EQUATION.findall(str(unit.get("text") or "")))
+                meta = unit.get("metadata") or {}
+                number = str(unit.get("equation_number") or meta.get("equation_number") or "").strip("() ")
+                if number:
+                    available_eq.add(number)
+            if available_eq and requested_eq.isdisjoint(available_eq):
+                message = (
+                    "The retrieved evidence does not contain the requested equation."
+                    if ans_lang == "en" else "Chưa tìm thấy phương trình được hỏi trong các đoạn đã truy hồi."
+                )
+                return {
+                    "answer": message, "short_answer": message, "answer_status": "INSUFFICIENT_EVIDENCE",
+                    "claims": [], "evidence_spans": [], "critic_action": "request_more_context",
+                    "evidence_gaps": [{"missing_aspect": message, "suggested_query": clean_q}],
+                    "reasoning_trace": [self.log_action("missing_requested_equation", {"labels": sorted(requested_eq)})],
+                }
+
         # 0b. Deterministic Derived Percentage-Point / Difference Synthesis (when user asks comparative difference)
         is_pp_diff_q = bool(
             re.search(
@@ -821,55 +929,80 @@ class CPUMinSummarizerAgent(BaseAgent):
                 re.IGNORECASE,
             )
         )
-        if is_pp_diff_q:
+        asks_winner = bool(re.search(
+            r"\b(?:which (?:method|model).{0,40}higher|(?:phương pháp|mô hình) nào.{0,40}cao hơn)\b", clean_q, re.I
+        ))
+        relative = re.search(
+            r"\brelative (?:percentage )?(?:improvement|increase|gain) of "
+            r"(?:(?:method|model) )?([\w-]+) over (?:(?:method|model) )?([\w-]+)\b", clean_q, re.I,
+        )
+        clarification = accuracy_split_question(clean_q, source_units, ans_lang)
+        if clarification:
+            return {
+                "answer": clarification, "answer_status": "CLARIFICATION_NEEDED", "answer_language": ans_lang,
+                "claims": [], "evidence_spans": [], "generator_model_family": "cpu_min_extractive",
+                "reasoning_trace": [self.log_action("ambiguous_measurement_split", {})],
+            }
+        if is_pp_diff_q or asks_winner or relative:
             all_bindings: list[tuple[dict[str, Any], dict[str, Any]]] = []
             for u in source_units:
                 for b in extract_entity_quantity_bindings(str(u.get("text") or ""), source_id=str(u.get("id") or "doc_1")):
                     if b["unit"] == "%":
                         all_bindings.append((b, u))
             # Match two distinct entities mentioned in the query sharing the same evaluation split
-            q_low = clean_q.lower()
-            matched_b = [
-                (b, u)
-                for b, u in all_bindings
-                if re.search(rf"(?<!\w){re.escape(b['entity_key'])}(?!\w)", q_low)
-            ]
-            if len(matched_b) >= 2:
-                chosen_pair = None
-                for i in range(len(matched_b)):
-                    for j in range(i + 1, len(matched_b)):
-                        b1, u1 = matched_b[i]
-                        b2, u2 = matched_b[j]
-                        if b1["entity_key"] != b2["entity_key"] and b1["split"] == b2["split"]:
-                            chosen_pair = ((b1, u1), (b2, u2))
-                            break
-                    if chosen_pair:
-                        break
-                if chosen_pair is not None:
-                    (b1, u1), (b2, u2) = chosen_pair
+            def mentions_entity(key: str) -> bool:
+                if not key:
+                    return False
+                # A lowercase article alone is not a reference to method A.
+                if len(key) == 1:
+                    return bool(re.search(
+                        rf"\b{re.escape(key.upper())}\b|(?i:\b(?:method|model|phương pháp|mô hình) {re.escape(key)}\b)", clean_q
+                    ))
+                return bool(re.search(rf"(?<!\w){re.escape(key)}(?!\w)", clean_q, re.I))
+
+            matched_b = [(b, u) for b, u in all_bindings if asks_winner or mentions_entity(b["entity_key"])]
+            keys = sorted({b["entity_key"] for b, _ in matched_b})
+            if len(keys) == 2 and not has_clause_negation(clean_q):
+                pair = select_comparison_bindings(clean_q, [b for b, _ in matched_b], (keys[0], keys[1]))
+                if relative and pair:
+                    ordered = sorted(pair, key=lambda b: b["value"], reverse=True)
+                    if ordered[1]["value"] <= 0 or [b["entity_key"] for b in ordered] != [s.lower() for s in relative.groups()]:
+                        pair = None
+                if pair and pair[0]["value"] != pair[1]["value"]:
+                    b1, b2 = pair
+                    u1, u2 = (next(u for b, u in matched_b if b is chosen) for chosen in pair)
                     (hi_b, hi_u), (lo_b, lo_u) = ((b1, u1), (b2, u2)) if b1["value"] >= b2["value"] else ((b2, u2), (b1, u1))
-                    diff_val = round(hi_b["value"] - lo_b["value"], 4)
+                    diff_val = hi_b["value"] - lo_b["value"]
+                    diff_val = round(diff_val / lo_b["value"] * 100 if relative else diff_val, 4)
                     diff_str = str(int(diff_val)) if float(diff_val).is_integer() else f"{diff_val:g}"
                     hi_val_str = str(int(hi_b["value"])) if float(hi_b["value"]).is_integer() else f"{hi_b['value']:g}"
                     lo_val_str = str(int(lo_b["value"])) if float(lo_b["value"]).is_integer() else f"{lo_b['value']:g}"
+                    split = str(hi_b["split"] or "").title()
+                    metric = hi_b.get("metric") or ""
                     if ans_lang == "en":
+                        context = (f" in {metric}" if metric else "") + (f" on the {split} split" if split else "")
+                        magnitude = f"{diff_str}% (relative increase)" if relative else f"{diff_str} percentage points"
                         claim_txt = (
-                            f"{hi_b['entity']} exceeds {lo_b['entity']} by {diff_str} percentage points "
+                            f"{hi_b['entity']} exceeds {lo_b['entity']} by {magnitude}{context} "
                             f"({hi_val_str}% vs {lo_val_str}%)."
                         )
                     else:
+                        label = {"accuracy": "độ chính xác", "recall": "Recall", "precision": "Precision"}.get(metric, metric)
+                        context = (f" về {label}" if label else "") + (f" trên tập {split}" if split else "")
+                        magnitude = f"{diff_str}% (tăng tương đối)" if relative else f"{diff_str} điểm phần trăm"
                         claim_txt = (
-                            f"{hi_b['entity']} cao hơn {lo_b['entity']} {diff_str} điểm phần trăm "
+                            f"{hi_b['entity']} cao hơn {lo_b['entity']} {magnitude}{context} "
                             f"({hi_val_str}% so với {lo_val_str}%)."
                         )
                     deriv_spec = {
-                        "op": "diff_pp",
+                        "op": "rel_change_pct" if relative else "diff_pp",
                         "result": diff_val,
-                        "unit": "pp",
+                        "unit": "%" if relative else "pp",
                         "operands": [
                             {
                                 "entity": hi_b["entity"],
                                 "split": hi_b["split"],
+                                "metric": metric,
                                 "value": hi_b["value"],
                                 "unit": "%",
                                 "evidence_id": "ev_1",
@@ -877,6 +1010,7 @@ class CPUMinSummarizerAgent(BaseAgent):
                             {
                                 "entity": lo_b["entity"],
                                 "split": lo_b["split"],
+                                "metric": metric,
                                 "value": lo_b["value"],
                                 "unit": "%",
                                 "evidence_id": "ev_1" if lo_u.get("id") == hi_u.get("id") else "ev_2",
@@ -928,7 +1062,7 @@ class CPUMinSummarizerAgent(BaseAgent):
                             "critic_feedback": {"action": "approve", "confidence": 1.0, "is_supported": True},
                             "generator_model_family": "cpu_min_derived_calc",
                             "answer_language": ans_lang,
-                            "reasoning_trace": [self.log_action("cpu_min_derived_claim_synthesized", {"diff_pp": diff_val})],
+                            "reasoning_trace": [self.log_action("cpu_min_derived_claim_synthesized", {deriv_spec["op"]: diff_val})],
                         }
 
         # 1. Intent analysis (supporting both accented and unaccented Vietnamese)
@@ -1371,6 +1505,7 @@ class CPUMinSummarizerAgent(BaseAgent):
             re.IGNORECASE,
         )
         all_candidates: list[dict[str, Any]] = []
+        study_subject = _study_subject(clean_q)
 
         for u_idx, u in enumerate(source_units):
             u_text = str(u.get("text", ""))
@@ -1390,6 +1525,8 @@ class CPUMinSummarizerAgent(BaseAgent):
                 )
             for idx_s, s in enumerate(sents):
                 is_pipe_row = s.startswith("|") and s.endswith("|") and s.count("|") >= 3
+                if study_subject and not study_subject.search(s):
+                    continue
                 eval_text = f"{u_caption} {u_pipe_header} {s}".strip() if is_pipe_row else s
                 s_lower = eval_text.lower()
                 s_lower_unaccent = strip_accents(s_lower)
@@ -1402,6 +1539,8 @@ class CPUMinSummarizerAgent(BaseAgent):
                 ent_hits = sum(
                     1 for e in entities if _has_phrase(e, s_lower, s_lower_unaccent, has_vietnamese_diacritics(e))
                 )
+                if study_subject:
+                    ent_hits += 1
                 req_ent_hits = sum(
                     1
                     for r_ent in required_entities
@@ -1524,7 +1663,7 @@ class CPUMinSummarizerAgent(BaseAgent):
                         passage = " | ".join(table_ctx_parts) if len(table_ctx_parts) > 1 else s
                         verbatim_quote = "\n".join(part for part in (u_pipe_header, s) if part)
                         consumed_indices = [idx_s]
-                    elif is_plain_measure_row:
+                    elif is_plain_measure_row or study_subject:
                         passage = s
                         verbatim_quote = s
                         consumed_indices = [idx_s]
@@ -1824,6 +1963,11 @@ class CPUMinSummarizerAgent(BaseAgent):
             for c_i in c.get("consumed_indices", [s_idx]):
                 used_unit_sents.add((u_idx, c_i))
             selected_candidates.append(c)
+
+        if len(docs_map) == 1:
+            targeted = _numbered_equation_candidate(clean_q, source_units)
+            if targeted is not None:
+                selected_candidates = [targeted]
 
         is_strict_group_q = bool(re.search(r"\b(\d+\s+nhóm|mấy\s+nhóm|các\s+nhóm)\b", clean_q, re.I))
         if not selected_candidates or (is_strict_group_q and not any(c.get("has_list") for c in selected_candidates)):

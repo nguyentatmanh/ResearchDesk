@@ -8,9 +8,11 @@ from pathlib import Path
 
 from agents.agent5_writer.components.report_builder import build_citation_references
 from core.claim_semantics import (
+    caption_percentage_point_difference,
     extract_directed_entity_pairs,
     extract_entity_quantity_bindings,
 )
+from core.config import get_run_settings
 from core.figure_reader import (
     _resolve_vision_provider,
     read_figure,
@@ -314,12 +316,187 @@ def cross_check_figure_reading(fig: dict) -> dict:
     }
 
 
+def _render_bbox_crop_png(source_path: str, page_no: int, bbox: list[float], *, dpi: int = 180) -> bytes:
+    import fitz
+
+    with fitz.open(source_path) as doc:
+        idx = max(0, min(len(doc) - 1, int(page_no) - 1))
+        page = doc[idx]
+        rect = fitz.Rect([float(v) for v in bbox[:4]])
+        rect = rect & page.rect
+        if rect.is_empty or rect.width < 4.0 or rect.height < 4.0:
+            rect = page.rect
+        pix = page.get_pixmap(clip=rect, dpi=dpi)
+        return pix.tobytes("png")
+
+
+def verify_flagged_visual_units(
+    state: AgentState,
+    update: dict,
+    mode: str,
+    *,
+    max_units: int = 3,
+) -> dict:
+    """
+    End-to-end PR-04 handoff: inspects `source_units` / `retrieved_docs` carrying
+    `needs_vision_verification=True` (axis-estimated charts, unparsed visual regions,
+    low-confidence tables), crops the exact PDF `bbox`, invokes `read_figure(png, query, mode)`,
+    cross-checks Vision vs geometry, and attaches attributed `vision_verification` metadata
+    without overwriting verbatim PDF text.
+    """
+    query = str(state.get("query") or "")
+    units = list(update.get("source_units") or [])
+    if not units:
+        return update
+
+    flagged_indices: list[int] = []
+    for idx, u in enumerate(units):
+        if not isinstance(u, dict):
+            continue
+        meta = u.get("metadata") if isinstance(u.get("metadata"), dict) else {}
+        chart_meta = (
+            u.get("chart_metadata")
+            if isinstance(u.get("chart_metadata"), dict)
+            else (meta.get("chart_metadata") if isinstance(meta.get("chart_metadata"), dict) else {})
+        )
+        table_meta = (
+            u.get("table_metadata")
+            if isinstance(u.get("table_metadata"), dict)
+            else (meta.get("table_metadata") if isinstance(meta.get("table_metadata"), dict) else {})
+        )
+        fig_meta = (
+            u.get("figure_metadata")
+            if isinstance(u.get("figure_metadata"), dict)
+            else (meta.get("figure_metadata") if isinstance(meta.get("figure_metadata"), dict) else {})
+        )
+        needs_vis = bool(
+            u.get("needs_vision_verification")
+            or meta.get("needs_vision_verification")
+            or chart_meta.get("needs_vision_verification")
+            or table_meta.get("needs_vision_verification")
+            or fig_meta.get("needs_vision_verification")
+        )
+        if not needs_vis:
+            continue
+        if isinstance(u.get("vision_verification"), dict) and u["vision_verification"].get("checked"):
+            continue
+        sp = str(u.get("source_path") or state.get("pdf_path") or "").strip()
+        bbox = u.get("bbox")
+        if sp and Path(sp).is_file() and isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+            flagged_indices.append(idx)
+
+    if not flagged_indices:
+        return update
+
+    # Trigger when Vision provider is configured & permitted for this mode
+    configured_provider = str(getattr(get_run_settings(), "FIGURE_VISION_PROVIDER", "") or "").strip()
+    provider = _resolve_vision_provider(configured_provider, mode)
+    if not provider:
+        return update
+
+    enriched_units = [dict(u) if isinstance(u, dict) else u for u in units]
+    trace_entries: list[dict] = []
+
+    for idx in flagged_indices[:max_units]:
+        u = enriched_units[idx]
+        sp = str(u.get("source_path") or state.get("pdf_path") or "").strip()
+        pno = int(u.get("page_no") or u.get("page") or 1)
+        bbox = [float(v) for v in u["bbox"][:4]]
+        try:
+            png = _render_bbox_crop_png(sp, pno, bbox)
+            reading = read_figure(png, query, mode)
+        except Exception as exc:
+            logger.warning("Flagged visual unit Vision verification unavailable (%s)", type(exc).__name__)
+            reading = {"method": "unavailable", "text": ""}
+
+        vis_text = str((reading or {}).get("text") or "").strip()
+        vis_method = str((reading or {}).get("method") or "unavailable")
+        orig_txt = str(u.get("text") or "").strip()
+        cc = cross_check_figure_reading({
+            "caption": str(u.get("section_title") or ""),
+            "embedded_text": orig_txt,
+            "ocr_text": "",
+            "reading": reading,
+        })
+        cc_status = str(cc.get("status") or "not_applicable")
+        is_conflict = (
+            cc_status == "entity_value_conflict"
+            or "conflict" in cc_status.lower()
+        )
+        # If the unit already carries printed/extracted PDF numbers and Vision returns non-matching numbers,
+        # treat it as uncorroborated/conflicting rather than verified.
+        pdf_has_numbers = bool(extract_numbers_and_years(orig_txt))
+        is_unparsed_region = str(u.get("extraction_method") or "").lower() in {
+            "visual_region_unparsed", "figure_raster", ""
+        } or not pdf_has_numbers
+        vis_verified = bool(
+            vis_text
+            and vis_method in {"vision", "ocr"}
+            and not is_conflict
+            and (
+                cc_status in {"corroborated", "no_numeric_claims"}
+                or (cc_status == "visual_only_numbers" and is_unparsed_region)
+            )
+        )
+        vis_record = {
+            "checked": True,
+            "verified": vis_verified,
+            "conflict": is_conflict,
+            "provider": provider,
+            "method": vis_method,
+            "cross_check_status": cc_status,
+            "value_source": cc.get("value_source", ""),
+            "vision_text": vis_text[:1200],
+            "unverified_numbers": list(cc.get("unverified_numbers") or []),
+            "conflicts": list(cc.get("conflicts") or []),
+        }
+        # NEVER mutate verbatim `u["text"]` or `u["context_hash"]` — store Vision observation separately
+        # so CitationAudit preserves verbatim PDF evidence integrity.
+        u["vision_verification"] = vis_record
+        if isinstance(u.get("metadata"), dict):
+            u["metadata"] = {**u["metadata"], "vision_verification": vis_record}
+        if is_conflict:
+            u["needs_vision_verification"] = True
+        elif vis_verified and cc_status == "corroborated":
+            u["needs_vision_verification"] = False
+            u["confidence"] = max(float(u.get("confidence") or 0.72), 0.88)
+        enriched_units[idx] = u
+        trace_entries.append({
+            "unit_id": u.get("id"),
+            "page_no": pno,
+            "unit_type": u.get("unit_type"),
+            "method": vis_method,
+            "verified": vis_verified,
+            "conflict": is_conflict,
+            "cross_check": cc_status,
+        })
+
+    if not trace_entries:
+        return update
+
+    verified_ok = sum(1 for te in trace_entries if te.get("verified"))
+    return {
+        **update,
+        "source_units": enriched_units,
+        "reasoning_trace": [
+            *(update.get("reasoning_trace") or []),
+            {
+                "agent": "reader",
+                "action": "vision_verification_completed",
+                "attempted_count": len(trace_entries),
+                "verified_count": verified_ok,
+                "units": trace_entries,
+            },
+        ],
+    }
+
+
 def add_figure_evidence(state: AgentState, update: dict, mode: str) -> dict:
     query = state.get("query", "")
     paths = state.get("pdf_paths") or [state.get("pdf_path")]
     paths = list(dict.fromkeys(str(p) for p in paths if p and Path(p).suffix.lower() == ".pdf" and Path(p).is_file()))
     if not paths:
-        return update
+        return verify_flagged_visual_units(state, update, mode)
 
     context = figure_context(state)
     if not context:
@@ -340,7 +517,7 @@ def add_figure_evidence(state: AgentState, update: dict, mode: str) -> dict:
             # Text-only agent citations identify the PDF by title. Duplicate titles need an exact figure-unit link.
             fig["unique_title"] = len({f["source_path"] for f in catalog if f["doc_id"] == fig["doc_id"]}) == 1
         if not context["explicit"] and not context["figures"]:
-            return update
+            return verify_flagged_visual_units(state, update, mode)
         # If the PDF has zero embedded raster/vector figures (`not catalog`) AND the retrieved text
         # units already contain the requested figure label/caption in plain text (e.g. text-rendered
         # "Figure 2: ..."), fall through to standard text-grounded synthesis instead of blocking.
@@ -425,7 +602,7 @@ def add_figure_evidence(state: AgentState, update: dict, mode: str) -> dict:
         and u.get("id") not in canon_unit_ids
         and u.get("figure_id") not in selected_fig_ids
     ]
-    return {
+    result = {
         **update,
         "document_schema": {**(update.get("document_schema") or {}), "figure_evidence": context},
         "source_units": [*units, *deduped_existing],
@@ -439,6 +616,7 @@ def add_figure_evidence(state: AgentState, update: dict, mode: str) -> dict:
             } for f in context["figures"]],
         }],
     }
+    return verify_flagged_visual_units(state, result, mode)
 
 
 def _plain(text: str) -> str:
@@ -615,6 +793,26 @@ def draft_visual_answer(state: AgentState, mode: str | None = None) -> dict:
         )
 
     seen_unit_ids: set[str] = set()
+    if context.get("status") == "matched" and len(context["figures"]) == 1:
+        fig = context["figures"][0]
+        named = re.compile(r"\b(?i:method|model|phương pháp|mô hình)\s+([A-Z]\d*)\b")
+        requested = set(named.findall(_query_str))
+        if requested:
+            native_text = "\n".join(
+                str(u.get("text") or "") for u in state.get("source_units") or []
+                if u.get("figure_id") == fig["figure_id"]
+            )
+            available = set(named.findall(native_text))
+            if available and requested - available:
+                message = (
+                    "The figure text does not identify all requested methods. The comparison cannot be verified."
+                    if is_en else "Phần chữ trong hình không nêu đủ các phương pháp được hỏi nên chưa thể xác minh kết quả."
+                )
+                return {
+                    "answer": message, "claims": [], "evidence_spans": [], "critic_action": "approve",
+                    "answer_status": "INSUFFICIENT_EVIDENCE",
+                    "reasoning_trace": [{"agent": "summarizer", "action": "missing_figure_subject"}],
+                }
     for fig in context["figures"]:
         if is_en:
             label = fig.get("label") or ("Scanned page" if fig.get("kind") == "scan" else "Figure in PDF")
@@ -905,8 +1103,21 @@ def write_visual_answer(state: AgentState) -> dict:
             "cross_check": cc.get("status") or "not_applicable",
         })
 
+    # A pixel estimate cannot supply either operand. Use only the verified native caption.
+    if (len(figures_meta) == 1 and context.get("status") == "matched"
+            and not state.get("rejected_claims") and "conflict" not in str(figures_meta[0]["cross_check"])):
+        caption_id = f"{figures_meta[0]['figure_id']}:caption"
+        captions = [s for s in linked_spans if s.get("source_unit_id") == caption_id]
+        if len(captions) == 1:
+            caption = captions[0]
+            ref = next((r["ref_id"] for r in refs if r.get("evidence_id") == caption["id"]), None)
+            delta = caption_percentage_point_difference(str(state.get("query") or ""), caption, english=is_en)
+            if delta and ref:
+                answer_body = f"{delta} [{ref}]\n\n{answer_body}"
+
     parts: list[str] = []
-    if figures_meta and context.get("status") == "matched" and not answer_body.lstrip().startswith("**"):
+    if (figures_meta and context.get("status") == "matched" and not answer_body.lstrip().startswith("**")
+            and state.get("answer_status") != "INSUFFICIENT_EVIDENCE"):
         banner_lines: list[str] = []
         for fm in figures_meta:
             lbl = _plain(str(fm.get("label") or "Figure"))

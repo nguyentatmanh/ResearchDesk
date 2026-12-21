@@ -56,6 +56,7 @@ jobs:
       - name: Run core regression & MLOps/BYOK test suites
         run: |
           python -m pytest -q \
+            src/tests/test_researchdesk_audit.py \
             src/tests/test_mlops_byok_quota_and_feedback.py \
             src/tests/test_api_auth.py \
             src/tests/test_run_config.py \
@@ -92,8 +93,11 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install Modal CLI
-        run: python -m pip install --upgrade pip modal
+      - name: Install Modal CLI & ASGI schema dependencies
+        run: python -m pip install --upgrade pip modal fastapi pydantic
+
+      - name: Verify Modal modules import cleanly on Python 3.11
+        run: python -c "import modal_deploy.modal_server; import modal_deploy.modal_web; print('Modal modules imported OK')"
 
       - name: Deploy GPU Server (Container 1 & 2)
         if: ${{ github.event_name == 'push' || inputs.target == 'both' || inputs.target == 'gpu_only' }}

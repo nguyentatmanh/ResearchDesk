@@ -24,6 +24,24 @@ def test_scout_stops_before_search(monkeypatch, query, decision):
     assert state["final_report"]
 
 
+def test_scout_keyword_ranking_does_not_load_an_embedding_model(monkeypatch):
+    from agents.agent0_scout import paper_ranker
+
+    monkeypatch.delenv("ALLOW_ONLINE_EMBEDDING_DOWNLOAD", raising=False)
+    monkeypatch.setattr(paper_ranker, "_EMBED_MODEL", None)
+    monkeypatch.setitem(sys.modules, "sentence_transformers", SimpleNamespace(
+        SentenceTransformer=lambda *args, **kwargs: pytest.fail("Unexpected model load")
+    ))
+    papers = [
+        {"id": "a", "title": "Graph retrieval"},
+        {"id": "b", "title": "Overview", "abstract": "Graph retrieval"},
+        {"id": "c", "title": "Unrelated"},
+    ]
+    ranked = paper_ranker.rank_and_select_papers(papers, "graph retrieval", min_threshold=2.0)
+    assert [(p["id"], p["relevance_score"]) for p in ranked] == [("a", 6.0), ("b", 2.0)]
+    assert all(p["semantic_similarity"] == 0 for p in ranked)
+
+
 def test_scout_routes_humanities_and_recent_search(monkeypatch):
     from agents.agent0_scout.arxiv_client import search_arxiv_papers
 

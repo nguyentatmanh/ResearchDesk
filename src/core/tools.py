@@ -604,7 +604,7 @@ def _parse_and_cache_selected_pdf_locked(
 
     try:
         import fitz  # PyMuPDF
-        from core.pdf_charts import extract_page_charts_structured
+        from core.pdf_charts import detect_unparsed_visual_regions, extract_page_charts_structured
 
         pdf_doc = fitz.open(resolved)
         current_section = ""
@@ -635,7 +635,24 @@ def _parse_and_cache_selected_pdf_locked(
                         page_diagrams = []
                         page_charts = []
                         page_equations = []
+                        page_visual_suspects = []
                     else:
+                        # 1. Extract structured vector charts FIRST so outer page borders around
+                        #    mixed table+chart layouts (e.g. USDA weekly reports) never blind chart detection.
+                        page_charts = extract_page_charts_structured(
+                            page,
+                            doc_title=doc_title,
+                            doc_sha256=doc_sha256,
+                            page_no=page_no,
+                            resolved=resolved,
+                            section_title=current_section,
+                            excluded_bboxes=[],
+                        )
+                        chart_bboxes_on_page = [
+                            list(cc.get("bbox") or [])
+                            for cc in page_charts
+                            if cc.get("bbox")
+                        ]
                         page_tables = extract_page_tables_sharded(
                             page,
                             doc_title=doc_title,
@@ -644,6 +661,25 @@ def _parse_and_cache_selected_pdf_locked(
                             resolved=resolved,
                             section_title=current_section,
                         )
+                        # Flag low-confidence tables or tables whose outer bbox collides with detected charts
+                        for tc in page_tables:
+                            t_box = list((tc.get("table_metadata") or {}).get("table_bbox_on_page") or tc.get("bbox") or [])
+                            collides_chart = False
+                            if t_box and len(t_box) == 4 and chart_bboxes_on_page:
+                                for cb in chart_bboxes_on_page:
+                                    if len(cb) == 4:
+                                        ix = max(0.0, min(t_box[2], cb[2]) - max(t_box[0], cb[0]))
+                                        iy = max(0.0, min(t_box[3], cb[3]) - max(t_box[1], cb[1]))
+                                        c_area = max((cb[2] - cb[0]) * (cb[3] - cb[1]), 1.0)
+                                        if (ix * iy) / c_area >= 0.40:
+                                            collides_chart = True
+                                            break
+                            if float(tc.get("confidence") or 1.0) < 0.80 or collides_chart:
+                                tc["needs_vision_verification"] = True
+                                if isinstance(tc.get("table_metadata"), dict):
+                                    tc["table_metadata"]["needs_vision_verification"] = True
+                                    if collides_chart:
+                                        tc["table_metadata"]["overlaps_detected_chart"] = True
                         table_bboxes_on_page = [
                             list((tc.get("table_metadata") or {}).get("table_bbox_on_page") or tc.get("bbox") or [])
                             for tc in page_tables
@@ -663,14 +699,16 @@ def _parse_and_cache_selected_pdf_locked(
                             for dc in page_diagrams
                             if dc.get("bbox")
                         ]
-                        page_charts = extract_page_charts_structured(
+                        page_visual_suspects = detect_unparsed_visual_regions(
                             page,
                             doc_title=doc_title,
                             doc_sha256=doc_sha256,
                             page_no=page_no,
                             resolved=resolved,
                             section_title=current_section,
-                            excluded_bboxes=[*table_bboxes_on_page, *diagram_bboxes_on_page],
+                            parsed_tables=page_tables,
+                            parsed_diagrams=page_diagrams,
+                            parsed_charts=page_charts,
                         )
                         page_equations = extract_page_equations_2d(
                             page,
@@ -679,6 +717,8 @@ def _parse_and_cache_selected_pdf_locked(
                             page_no=page_no,
                             resolved=resolved,
                             section_title=current_section,
+                            excluded_bboxes=[*diagram_bboxes_on_page, *chart_bboxes_on_page],
+                            table_bboxes=table_bboxes_on_page,
                         )
                         if not page_equations and clean_text:
                             page_equations = _extract_page_equation_chunks(
@@ -865,11 +905,19 @@ def _parse_and_cache_selected_pdf_locked(
 
                     if clean_text and not (native_text_garbled and tier_used == "tier1_ocr"):
                         # Split into sentences first so chunks never cut mid-sentence; keep short math equations intact
-                        sentences = [
-                            s.strip()
-                            for s in re.split(r"(?<=[.!?।])\s+|\n{2,}", clean_text)
-                            if len(s.strip()) > 12 or _is_math_equation_line(s)
-                        ]
+                        sentences = []
+                        pending_label = ""
+                        for part in re.split(r"(?<=[.!?।])\s+|\n{2,}", clean_text):
+                            # "Table 1." belongs to the following caption even when it is short.
+                            if re.fullmatch(r"(?:Table|Tab\.?|Bảng|Figure|Fig\.?|Hình)\s*[A-Z]?\d+(?:[.-]\d+)*\.", part.strip(), re.I):
+                                pending_label = part.strip() + " "
+                                continue
+                            sentence = pending_label + part.strip()
+                            if pending_label or len(sentence) > 12 or _is_math_equation_line(sentence):
+                                sentences.append(sentence.strip())
+                            pending_label = ""
+                        if pending_label:
+                            sentences.append(pending_label.strip())
                         if not sentences:
                             sentences = [clean_text]
 
@@ -954,6 +1002,8 @@ def _parse_and_cache_selected_pdf_locked(
                         chunks.extend(page_charts)
                     if page_equations:
                         chunks.extend(page_equations)
+                    if page_visual_suspects:
+                        chunks.extend(page_visual_suspects)
 
                     added_on_page = len(chunks) - page_chunk_start
                     p_status = "ocr_completed" if tier_used == "tier1_ocr" else ("text_ready" if added_on_page > 0 else "empty_or_pending_ocr")

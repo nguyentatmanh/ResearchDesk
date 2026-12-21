@@ -535,6 +535,9 @@ class AgentState(TypedDict, total=False):
     Supports incremental state updates and reducer accumulation via Annotated[..., operator.add] (e.g. reasoning_trace).
     """
     # 1. User & Supervisor Planning Context
+    owner_id: Optional[str]
+    workspace_id: Optional[str]
+    session_id: Optional[str]
     query: str
     query_language: Optional[str]
     answer_language: Optional[str]
@@ -552,6 +555,8 @@ class AgentState(TypedDict, total=False):
     sub_queries: list[str]
     retrieved_docs: list[dict[str, Any]]
     seen_chunks: list[dict[str, Any]]
+    retrieval_scope: dict[str, Any]
+    agent_memories: list[dict[str, Any]]
     retrieval_strategy: str
     alpha: float
     top_k: int

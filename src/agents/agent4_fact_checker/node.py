@@ -228,7 +228,7 @@ class FactCheckerAgent(BaseAgent):
         if isinstance(trace.get("details"), dict):
             trace["details"]["verification_status"] = v_status.value
 
-        return {
+        out_payload = {
             "answer": answer,
             "claims": [{"id": f"claim_{i+1}", "text": c} for i, c in enumerate(claims_to_check)],
             "verified_claims": verified_claims,
@@ -243,3 +243,20 @@ class FactCheckerAgent(BaseAgent):
             "code_verification": code_verif,
             "reasoning_trace": [trace],
         }
+        try:
+            from core.memory_retriever import apply_fact_checker_memories
+
+            out_payload, mem_applied_ids = apply_fact_checker_memories(state, out_payload)
+            if mem_applied_ids:
+                out_payload["reasoning_trace"] = [
+                    *out_payload["reasoning_trace"],
+                    {
+                        "agent": "fact_checker",
+                        "action": "agent_memory_applied",
+                        "memories_applied": len(mem_applied_ids),
+                        "memory_ids_applied": mem_applied_ids,
+                    },
+                ]
+        except Exception:
+            pass
+        return out_payload

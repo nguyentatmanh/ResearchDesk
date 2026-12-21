@@ -78,7 +78,7 @@ def task_fingerprint(task, state: Mapping, config=None, mode=None) -> str:
         "fact_checker": ("source_units", "claims", "evidence_spans"),
         "writer": ("verified_claims", "rejected_claims", "evidence_spans"),
     }
-    keys = ("query", "resolved_query", "pdf_paths", "document_scope", "answer_language",
+    keys = ("query", "resolved_query", "pdf_paths", "document_scope", "retrieval_scope", "answer_language",
             *role_keys.get(task.role, ()))
     fields = ("role", "objective", "focus", "source_ids", "round_index", "dependencies",
               "depends_on_success", "depends_on_terminal")

@@ -123,11 +123,31 @@ def _collect_axis_segments(
     return v_segs, h_segs
 
 
+def _rect_iou(a: list[float], b: list[float]) -> float:
+    ix0 = max(a[0], b[0])
+    iy0 = max(a[1], b[1])
+    ix1 = min(a[2], b[2])
+    iy1 = min(a[3], b[3])
+    if ix1 <= ix0 or iy1 <= iy0:
+        return 0.0
+    inter = (ix1 - ix0) * (iy1 - iy0)
+    area_a = max((a[2] - a[0]) * (a[3] - a[1]), 1e-6)
+    area_b = max((b[2] - b[0]) * (b[3] - b[1]), 1e-6)
+    return inter / max(area_a + area_b - inter, 1e-6)
+
+
 def _detect_axis_frames(
     v_segs: list[tuple[float, float, float]],
     h_segs: list[tuple[float, float, float]],
+    *,
+    page_w: float = 0.0,
+    page_h: float = 0.0,
 ) -> list[dict[str, float]]:
-    """Pairs perpendicular Y-axis and X-axis segments meeting near bottom-left origin `(vx, hy)`."""
+    """Pairs perpendicular Y-axis and X-axis segments meeting near bottom-left origin `(vx, hy)`.
+
+    Ignores full-page outer page border frames and deduplicates via IoU (never letting an
+    enclosing outer container box suppress smaller inner plot frames).
+    """
     raw_frames: list[dict[str, float]] = []
     for vx, vy0, vy1 in v_segs:
         for hx0, hx1, hy in h_segs:
@@ -135,15 +155,18 @@ def _detect_axis_frames(
                 pw = hx1 - vx
                 ph = hy - vy0
                 if pw >= 70.0 and ph >= 45.0:
+                    # Reject outer page-border frames spanning almost the entire page
+                    if page_w > 0 and page_h > 0 and pw >= page_w * 0.82 and ph >= page_h * 0.72:
+                        continue
                     raw_frames.append({"x0": vx, "y0": vy0, "x1": hx1, "y1": hy})
     if not raw_frames:
         return []
-    # Keep largest non-overlapping frame per cluster
-    raw_frames.sort(key=lambda f: (f["x1"] - f["x0"]) * (f["y1"] - f["y0"]), reverse=True)
+    # Prefer tighter inner plot frames over giant enclosing container boxes; deduplicate only near-identical frames (IoU)
+    raw_frames.sort(key=lambda f: (f["x1"] - f["x0"]) * (f["y1"] - f["y0"]))
     frames: list[dict[str, float]] = []
     for f in raw_frames:
         fb = [f["x0"], f["y0"], f["x1"], f["y1"]]
-        if any(_rect_overlap(fb, [ef["x0"], ef["y0"], ef["x1"], ef["y1"]]) >= 0.45 for ef in frames):
+        if any(_rect_iou(fb, [ef["x0"], ef["y0"], ef["x1"], ef["y1"]]) >= 0.45 for ef in frames):
             continue
         frames.append(f)
     frames.sort(key=lambda f: (round(f["y0"], 1), f["x0"]))
@@ -186,15 +209,22 @@ def _calibrate_y_axis(y_ticks: list[dict[str, Any]]) -> Optional[tuple[float, fl
     return slope, intercept
 
 
+_YEAR_SERIES_RE = re.compile(r"^(?:19|20)\d{2}$")
+_STANDALONE_UNIT_RE = re.compile(
+    r"^(?:\$/[A-Za-z]+|cents/[A-Za-z]+|%|°[CF]|USD/[A-Za-z]+|MW|GW|kW|ms|s|Hz|MHz|GHz|GB|MB|kg|mg|tons?|bbl|gal)$",
+    re.IGNORECASE,
+)
+
+
 def _extract_legend(
     drawings: list[dict[str, Any]],
     text_items: list[dict[str, Any]],
     frame: dict[str, float],
     derot: fitz.Matrix,
 ) -> dict[tuple[int, int, int], str]:
-    """Maps chromatic legend swatch RGB color -> legend series name."""
+    """Maps legend swatch RGB color (including black line swatches in legend strip) -> series name."""
     fx0, fy0, fx1, fy1 = frame["x0"], frame["y0"], frame["x1"], frame["y1"]
-    search_box = [fx0 - 10.0, fy0 - 45.0, fx1 + 140.0, fy1 + 40.0]
+    search_box = [fx0 - 20.0, fy0 - 45.0, fx1 + 140.0, fy1 + 48.0]
     swatches: list[tuple[list[float], tuple[int, int, int]]] = []
     for d in drawings:
         rect_raw = d.get("rect")
@@ -203,13 +233,19 @@ def _extract_legend(
         r = fitz.Rect(rect_raw) * derot
         b = [float(r.x0), float(r.y0), float(r.x1), float(r.y1)]
         w, h = b[2] - b[0], b[3] - b[1]
-        if not (4.0 <= w <= 24.0 and 1.0 <= h <= 14.0):
+        is_line_swatch = (4.0 <= w <= 36.0 and 0.0 <= h <= 3.0)
+        is_box_swatch = (4.0 <= w <= 24.0 and 1.0 <= h <= 14.0)
+        if not (is_line_swatch or is_box_swatch):
             continue
         if b[0] < search_box[0] or b[2] > search_box[2] or b[1] < search_box[1] or b[3] > search_box[3]:
             continue
+        # Exclude lines inside the plot body itself unless chromatic legend box inside corner
+        outside_plot_strip = (b[1] > fy1 + 6.0) or (b[3] < fy0 - 4.0) or (b[0] > fx1 + 4.0)
         col = d.get("fill") if _is_chromatic(d.get("fill")) else d.get("color")
         if not _is_chromatic(col):
-            continue
+            # Allow non-white achromatic (e.g. black `(0,0,0)`) line swatches sitting cleanly in the legend strip
+            if not (outside_plot_strip and is_line_swatch and _is_non_white(col)):
+                continue
         ck = _color_key(col)
         if ck is not None:
             swatches.append((b, ck))
@@ -227,7 +263,13 @@ def _extract_legend(
             dx = tb[0] - sb[2]
             if -2.0 <= dx <= best_dx and abs(tmid_y - smid_y) <= 9.0:
                 txt = ti["text"].strip()
-                if txt and not _NUMERIC_TICK_RE.match(txt) and not _CHART_CAPTION_RE.match(txt) and len(txt) <= 40:
+                is_valid_lbl = (
+                    bool(txt)
+                    and len(txt) <= 40
+                    and not _CHART_CAPTION_RE.match(txt)
+                    and (not _NUMERIC_TICK_RE.match(txt) or bool(_YEAR_SERIES_RE.match(txt)))
+                )
+                if is_valid_lbl:
                     best_dx = max(0.0, dx)
                     best_lbl = txt
         if best_lbl:
@@ -265,10 +307,14 @@ def extract_page_charts_structured(
     if not drawings:
         return []
 
+    unrot_page = page.rect * derot
     v_segs, h_segs = _collect_axis_segments(drawings, derot, excluded)
-    frames = _detect_axis_frames(v_segs, h_segs)
-    if not frames:
-        return []
+    frames = _detect_axis_frames(
+        v_segs,
+        h_segs,
+        page_w=float(unrot_page.width),
+        page_h=float(unrot_page.height),
+    )
 
     # Collect span-level / line-level text items in upright coordinates
     text_items: list[dict[str, Any]] = []
@@ -308,6 +354,13 @@ def extract_page_charts_structured(
                     "y_mid": 0.5 * (box[1] + box[3]),
                 })
 
+    # Fallback for real-world Excel/USDA line charts that draw horizontal gridlines + Y-axis ticks
+    # without a solid vertical Y-axis spine.
+    if not frames and h_segs and text_items:
+        frames = _detect_gridline_axis_frames(h_segs, text_items, excluded)
+    if not frames:
+        return []
+
     chart_chunks: list[dict[str, Any]] = []
     for f_idx, frame in enumerate(frames, start=1):
         fx0, fy0, fx1, fy1 = frame["x0"], frame["y0"], frame["x1"], frame["y1"]
@@ -344,23 +397,31 @@ def extract_page_charts_structured(
         # 3. Axis titles, units, caption & legend
         y_axis_label = ""
         y_unit = ""
+        # Check rotated/side Y-axis label closest to the left of Y-ticks first (e.g. "$/gal", "cents/lb", "$/cwt")
+        side_y_cands: list[tuple[int, float, str]] = []
         for ti in text_items:
             tb = ti["bbox"]
-            if (fx0 - 75.0) <= tb[2] <= (fx0 + 55.0) and (fy0 - 30.0) <= tb[3] <= (fy0 + 4.0):
-                if not _NUMERIC_TICK_RE.match(ti["text"]) and not _CHART_CAPTION_RE.match(ti["text"]) and len(ti["text"]) <= 48:
-                    y_axis_label = ti["text"]
-                    break
+            if (fx0 - 52.0) <= tb[0] and tb[2] <= (fx0 - 14.0) and (fy0 - 4.0) <= ti["y_mid"] <= (fy1 + 4.0):
+                txt = ti["text"].strip()
+                if txt and not _NUMERIC_TICK_RE.match(txt) and len(txt) <= 40:
+                    is_unit = 0 if (_STANDALONE_UNIT_RE.match(txt) or _UNIT_PAREN_RE.search(txt)) else 1
+                    side_y_cands.append((is_unit, fx0 - tb[2], txt))
+        if side_y_cands:
+            side_y_cands.sort(key=lambda item: (item[0], item[1]))
+            y_axis_label = side_y_cands[0][2]
         if not y_axis_label:
             for ti in text_items:
                 tb = ti["bbox"]
-                if (fx0 - 80.0) <= tb[2] <= (fx0 - 14.0) and fy0 <= ti["y_mid"] <= fy1:
-                    if not _NUMERIC_TICK_RE.match(ti["text"]) and len(ti["text"]) <= 40:
+                if (fx0 - 52.0) <= tb[0] and tb[2] <= (fx0 + 25.0) and (fy0 - 30.0) <= tb[3] <= (fy0 + 4.0):
+                    if not _NUMERIC_TICK_RE.match(ti["text"]) and not _CHART_CAPTION_RE.match(ti["text"]) and len(ti["text"]) <= 48:
                         y_axis_label = ti["text"]
                         break
         if y_axis_label:
             um = _UNIT_PAREN_RE.search(y_axis_label)
             if um:
                 y_unit = um.group(1).strip()
+            elif _STANDALONE_UNIT_RE.match(y_axis_label.strip()):
+                y_unit = y_axis_label.strip()
 
         x_axis_label = ""
         for ti in text_items:
@@ -386,6 +447,18 @@ def extract_page_charts_structured(
             elif -6.0 <= d_below <= best_cap_dist:
                 best_cap_dist = max(0.0, d_below)
                 caption = ti["text"]
+        # Fallback: standalone chart title centered directly above plot top (e.g. "Iowa Ethanol")
+        if not caption:
+            best_title_dist = 30.0
+            for ti in text_items:
+                txt = ti["text"].strip()
+                tb = ti["bbox"]
+                if not txt or len(txt) > 64 or _NUMERIC_TICK_RE.match(txt) or _STANDALONE_UNIT_RE.match(txt):
+                    continue
+                d_above = fy0 - tb[3]
+                if 0.0 <= d_above <= best_title_dist and (fx0 - 25.0) <= ti["x_mid"] <= (fx1 + 25.0):
+                    best_title_dist = d_above
+                    caption = txt
         if not y_unit and caption:
             um = _UNIT_PAREN_RE.search(caption)
             if um:
@@ -394,6 +467,9 @@ def extract_page_charts_structured(
             y_unit = "%"
 
         legend_map = _extract_legend(drawings, text_items, frame, derot)
+        # Avoid mistaking legend labels directly below X-axis for x_axis_label
+        if x_axis_label and x_axis_label in set(legend_map.values()):
+            x_axis_label = ""
 
         # 4. Detect Bar Rectangles resting on X-axis baseline
         bars: list[dict[str, Any]] = []
@@ -519,6 +595,14 @@ def extract_page_charts_structured(
                 l_items = [it for it in items if it[0] == "l"]
                 if not l_items:
                     continue
+                # Exclude multi-segment horizontal/vertical gridline batches (e.g. Excel gray gridlines in one drawing)
+                all_grid_like = all(
+                    abs(float((it[1] if is_identity else it[1] * derot).y) - float((it[2] if is_identity else it[2] * derot).y)) <= 1.0
+                    or abs(float((it[1] if is_identity else it[1] * derot).x) - float((it[2] if is_identity else it[2] * derot).x)) <= 1.0
+                    for it in l_items
+                )
+                if all_grid_like:
+                    continue
                 # Downsample ultra-dense vector waveforms (e.g. 20k+ raw segments) since downstream
                 # X-binning merges points within 4pt anyway (max ~150 bins across a full page).
                 if len(l_items) > 1200:
@@ -558,7 +642,8 @@ def extract_page_charts_structured(
                 for px, py in raw_pts:
                     if not uniq_pts or abs(px - uniq_pts[-1][0]) >= 4.0:
                         uniq_pts.append((px, py))
-                if len(uniq_pts) >= 2 and (uniq_pts[-1][0] - uniq_pts[0][0]) >= plot_w * 0.25:
+                min_span = max(14.0, plot_w * 0.10) if (ck in legend_map or (ck is not None and _is_chromatic((ck[0] / 255.0, ck[1] / 255.0, ck[2] / 255.0)))) else plot_w * 0.25
+                if len(uniq_pts) >= 2 and (uniq_pts[-1][0] - uniq_pts[0][0]) >= min_span:
                     valid_series_polys.append((ck, uniq_pts))
 
             if valid_series_polys and (y_cal is not None or x_ticks):
@@ -648,6 +733,16 @@ def extract_page_charts_structured(
             round(fx1 + 20.0, 2),
             round(fy1 + 32.0, 2),
         ]
+        printed_points: list[dict[str, Any]] = []
+        estimated_points: list[dict[str, Any]] = []
+        for s in series_out:
+            for pt in s["points"]:
+                entry = {"series": s["name"], **pt}
+                if pt.get("estimated"):
+                    estimated_points.append(entry)
+                else:
+                    printed_points.append(entry)
+
         cid = f"{doc_title}_p{page_no}_chart{len(chart_chunks) + 1}"
         chart_chunks.append({
             "id": cid,
@@ -671,6 +766,7 @@ def extract_page_charts_structured(
             "unit_type": "chart",
             "extraction_method": ext_method,
             "confidence": conf,
+            "needs_vision_verification": bool(value_source == "axis_geometry" or not printed_points),
             "section_title": section_title,
             "chart_metadata": {
                 "chart_id": cid,
@@ -686,8 +782,233 @@ def extract_page_charts_structured(
                 "y_ticks": [t["label"] for t in y_ticks],
                 "legend": list(legend_map.values()),
                 "series": series_out,
+                "printed_points": printed_points,
+                "estimated_points": estimated_points,
+                "needs_vision_verification": bool(value_source == "axis_geometry" or not printed_points),
                 "plot_bbox": [round(fx0, 2), round(fy0, 2), round(fx1, 2), round(fy1, 2)],
             },
         })
 
     return chart_chunks
+
+
+def _detect_gridline_axis_frames(
+    h_segs: list[tuple[float, float, float]],
+    text_items: list[dict[str, Any]],
+    excluded: list[list[float]],
+) -> list[dict[str, float]]:
+    """
+    Infers plot frames for real-world Excel / USDA / Matplotlib line charts that draw
+    stacked horizontal gridlines + left-side numeric Y-ticks without a solid vertical Y-axis spine.
+    """
+    clusters: list[list[tuple[float, float, float]]] = []
+    for hx0, hx1, hy in sorted(h_segs, key=lambda s: (round(s[0] / 8), s[2])):
+        if (hx1 - hx0) < 90.0:
+            continue
+        placed = False
+        for cl in clusters:
+            ref_x0, ref_x1, _ = cl[0]
+            if abs(hx0 - ref_x0) <= 12.0 and abs(hx1 - ref_x1) <= 12.0:
+                cl.append((hx0, hx1, hy))
+                placed = True
+                break
+        if not placed:
+            clusters.append([(hx0, hx1, hy)])
+
+    frames: list[dict[str, float]] = []
+    for cl in clusters:
+        if len(cl) < 3:
+            continue
+        cl.sort(key=lambda s: s[2])
+        # Deduplicate nearly identical Y lines
+        uniq: list[tuple[float, float, float]] = []
+        for seg in cl:
+            if not uniq or abs(seg[2] - uniq[-1][2]) >= 6.0:
+                uniq.append(seg)
+        if len(uniq) < 3:
+            continue
+        fx0 = min(s[0] for s in uniq)
+        fx1 = max(s[1] for s in uniq)
+        fy0 = uniq[0][2]
+        fy1 = uniq[-1][2]
+        if (fy1 - fy0) < 45.0 or (fx1 - fx0) < 90.0:
+            continue
+        fb = [fx0, fy0, fx1, fy1]
+        if any(_rect_overlap(fb, ex) >= 0.45 for ex in excluded):
+            continue
+        # Require >= 2 aligned numeric Y-axis ticks along the left edge so tables are NEVER mistaken for charts
+        left_num_ticks = [
+            ti for ti in text_items
+            if _NUMERIC_TICK_RE.match(ti["text"])
+            and (fx0 - 58.0) <= ti["bbox"][2] <= (fx0 + 8.0)
+            and (fy0 - 10.0) <= ti["y_mid"] <= (fy1 + 10.0)
+        ]
+        if len(left_num_ticks) < 2:
+            continue
+        if any(_rect_overlap(fb, [ef["x0"], ef["y0"], ef["x1"], ef["y1"]]) >= 0.45 for ef in frames):
+            continue
+        frames.append({"x0": fx0, "y0": fy0, "x1": fx1, "y1": fy1})
+    frames.sort(key=lambda f: (round(f["y0"], 1), f["x0"]))
+    return frames
+
+
+def detect_unparsed_visual_regions(
+    page: fitz.Page,
+    *,
+    doc_title: str,
+    doc_sha256: str,
+    page_no: int,
+    resolved: str,
+    section_title: str,
+    parsed_tables: list[dict[str, Any]],
+    parsed_diagrams: list[dict[str, Any]],
+    parsed_charts: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """
+    Page-level independent suspect visual region detector for Vision fallback.
+    Solves the blind spot where a PDF contains real charts/plots (e.g. raster charts or complex
+    multi-series vector charts) yet geometric extractors return 0 structured chart objects.
+    Emits `unit_type="figure"`, `extraction_method="visual_region_unparsed"`, `confidence=0.35`,
+    and `needs_vision_verification=True` with tight region bboxes so A2 Reader can invoke Vision.
+    """
+    if not hasattr(page, "get_drawings") or not hasattr(page, "get_text"):
+        return []
+
+    derot = getattr(page, "derotation_matrix", fitz.Identity)
+    rotation = int(getattr(page, "rotation", 0) or 0)
+    covered_boxes: list[list[float]] = []
+    for group in (parsed_tables, parsed_diagrams, parsed_charts):
+        for item in group or []:
+            bx = item.get("bbox")
+            if isinstance(bx, (list, tuple)) and len(bx) >= 4:
+                covered_boxes.append([float(v) for v in bx[:4]])
+
+    def _is_covered(box: list[float]) -> bool:
+        return any(_rect_overlap(box, cb) >= 0.40 for cb in covered_boxes)
+
+    suspect_boxes: list[tuple[list[float], str]] = []
+
+    # 1. Uncovered large raster images (embedded chart PNG/JPEG/bitmap plots)
+    try:
+        for info in page.get_image_info(xrefs=True) or []:
+            raw_b = info.get("bbox")
+            if not raw_b or len(raw_b) < 4:
+                continue
+            r = fitz.Rect(raw_b) * derot
+            box = [round(float(r.x0), 2), round(float(r.y0), 2), round(float(r.x1), 2), round(float(r.y1), 2)]
+            w, h = box[2] - box[0], box[3] - box[1]
+            if w >= 110.0 and h >= 70.0 and not _is_covered(box):
+                suspect_boxes.append((box, "raster_figure_unparsed"))
+    except Exception:
+        pass
+
+    # 2. Dense chromatic vector drawing clusters not explained by tables/diagrams/charts
+    try:
+        drawings = page.get_drawings() or []
+        chromatic_rects: list[list[float]] = []
+        for d in drawings:
+            if not (_is_chromatic(d.get("color")) or _is_chromatic(d.get("fill"))):
+                continue
+            raw_r = d.get("rect")
+            if raw_r is None:
+                continue
+            r = fitz.Rect(raw_r) * derot
+            box = [float(r.x0), float(r.y0), float(r.x1), float(r.y1)]
+            if (box[2] - box[0]) < 3.0 and (box[3] - box[1]) < 3.0:
+                continue
+            if _is_covered(box):
+                continue
+            chromatic_rects.append(box)
+
+        # Merge spatially adjacent chromatic primitives into connected visual clusters
+        clusters: list[tuple[list[float], int]] = []
+        for cr in chromatic_rects:
+            merged_idx = None
+            for idx, (cb, cnt) in enumerate(clusters):
+                if (
+                    cr[0] <= cb[2] + 28.0
+                    and cr[2] >= cb[0] - 28.0
+                    and cr[1] <= cb[3] + 28.0
+                    and cr[3] >= cb[1] - 28.0
+                ):
+                    cb[0] = min(cb[0], cr[0])
+                    cb[1] = min(cb[1], cr[1])
+                    cb[2] = max(cb[2], cr[2])
+                    cb[3] = max(cb[3], cr[3])
+                    clusters[idx] = (cb, cnt + 1)
+                    merged_idx = idx
+                    break
+            if merged_idx is None:
+                clusters.append(([cr[0], cr[1], cr[2], cr[3]], 1))
+
+        for cb, cnt in clusters:
+            w, h = cb[2] - cb[0], cb[3] - cb[1]
+            if cnt >= 4 and w >= 100.0 and h >= 55.0:
+                padded = [round(max(0.0, cb[0] - 24.0), 2), round(max(0.0, cb[1] - 18.0), 2), round(cb[2] + 18.0, 2), round(cb[3] + 22.0, 2)]
+                if not _is_covered(padded) and not any(_rect_overlap(padded, sb) >= 0.45 for sb, _ in suspect_boxes):
+                    suspect_boxes.append((padded, "vector_visual_cluster_unparsed"))
+    except Exception:
+        pass
+
+    if not suspect_boxes:
+        return []
+
+    # Attach any nearby Figure/Chart/Graph caption text on the same page
+    caption_lines: list[tuple[list[float], str]] = []
+    try:
+        for b in page.get_text("blocks") or []:
+            if len(b) >= 7 and int(b[6]) == 0 and str(b[4]).strip():
+                txt = " ".join(str(b[4]).split())
+                if _CHART_CAPTION_RE.match(txt):
+                    rb = fitz.Rect(b[:4]) * derot
+                    caption_lines.append(([float(rb.x0), float(rb.y0), float(rb.x1), float(rb.y1)], txt[:240]))
+    except Exception:
+        pass
+
+    out: list[dict[str, Any]] = []
+    for idx, (box, reason) in enumerate(suspect_boxes[:4], start=1):
+        near_cap = ""
+        for cb, ctxt in caption_lines:
+            if cb[2] >= box[0] - 40.0 and cb[0] <= box[2] + 40.0:
+                if abs(cb[3] - box[1]) <= 65.0 or abs(cb[1] - box[3]) <= 65.0:
+                    near_cap = ctxt
+                    break
+        desc = (
+            f"{near_cap} [Unparsed visual chart/figure region on Page {page_no} — requires Vision verification]"
+            if near_cap
+            else f"[Unparsed visual chart/figure region {idx} on Page {page_no} — requires Vision verification]"
+        )
+        cid = f"{doc_title}_p{page_no}_visual_suspect{idx}"
+        out.append({
+            "id": cid,
+            "chunk_id": cid,
+            "doc_id": doc_title,
+            "document_sha256": doc_sha256,
+            "title": doc_title,
+            "page_no": page_no,
+            "page": page_no,
+            "page_rotation": rotation,
+            "coordinate_space": "pdf_points_top_left",
+            "extractor_version": EXTRACTOR_VERSION,
+            "bbox": box,
+            "text": desc,
+            "raw_text": desc,
+            "normalized_text": desc,
+            "content": desc,
+            "sentences": [desc],
+            "source_path": resolved,
+            "is_selected_pdf": True,
+            "unit_type": "figure",
+            "extraction_method": "visual_region_unparsed",
+            "confidence": 0.35,
+            "needs_vision_verification": True,
+            "section_title": section_title,
+            "figure_metadata": {
+                "extraction_method": "visual_region_unparsed",
+                "confidence": 0.35,
+                "reason": reason,
+                "caption": near_cap,
+                "needs_vision_verification": True,
+            },
+        })
+    return out
