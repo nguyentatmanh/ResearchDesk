@@ -3463,3 +3463,113 @@ def test_v4_pr05_pr09_whole_number_gold_empty_trap_and_token_budget_guard(tmp_pa
     assert all(r["rerank_tokens"] == r["actual_reranker_max_tokens"] for r in ranked)
     assert out["embedding_dimension_comparison"][0]["status"] == "measured_live_embedding_only"
     assert "p95_latency_ms" in out["embedding_dimension_comparison"][0]
+
+
+def test_modal_embedding_2048_tokens_8192_chars_api_and_index_contract(tmp_path, monkeypatch):
+    import modal_deploy.modal_server as ms
+    from agents.agent1_retrieval.tools.vector_index import PersistentVectorIndex
+    from agents.agent1_retrieval.tools.worker_capabilities import (
+        clear_worker_capabilities_cache,
+        register_worker_capabilities,
+        resolve_embedding_max_chars,
+    )
+
+    clear_worker_capabilities_cache()
+    monkeypatch.setenv("REMOTE_INFERENCE_TOKEN", "sync-2048-tok")
+    monkeypatch.delenv("REMOTE_DENSE_MAX_CHARS", raising=False)
+    monkeypatch.setenv("MODAL_SERVERLESS_MODE", "true")
+
+    assert ms.EMBEDDING_MAX_TOKENS == 2048
+    assert ms.EMBEDDING_MAX_CHARS == 8192
+
+    class _MockEmbed2048:
+        model = object()
+        model_id = "Qwen/Qwen3-Embedding-8B"
+        dim = 4096
+        max_tokens = 2048
+        revision = ms._compute_model_revision(model_id, extra="dim=4096|max_tok=2048")
+        seen_lengths: list[int] = []
+
+        def _embed_local(self, texts: list[str], input_type: str = "auto") -> dict[str, Any]:
+            self.seen_lengths.extend(len(t) for t in texts)
+            return {
+                "model": self.model_id,
+                "revision": self.revision,
+                "dimension": self.dim,
+                "embeddings": [[1.0] + [0.0] * (self.dim - 1) for _ in texts],
+                "tokens": 64,
+            }
+
+    worker = _MockEmbed2048()
+    emb_tc = TestClient(ms.build_embedding_fastapi_app(worker))
+    gw_tc = TestClient(ms.build_specialist_fastapi_app(_MockGateway(embed_dim=4096)))
+    hdr = {"Authorization": "Bearer sync-2048-tok"}
+
+    # 1. Both EmbeddingWorker and SpecialistGateway /health declare 2048 tokens & 8192 chars
+    for tc in (emb_tc, gw_tc):
+        h = tc.get("/health")
+        assert h.status_code == 200
+        wc = h.json()["worker_capabilities"]
+        assert wc["max_embedding_tokens"] == 2048
+        assert wc["max_embedding_chars"] == 8192
+
+    # 2. Validate the character boundary independently of tokenizer truncation.
+    long_passage_6500 = ("Scientific table row metric 98.7% " * 190).strip()  # 6,459 chars (>4096, <=8192)
+    assert 6000 < len(long_passage_6500) < 8192
+    assert emb_tc.post("/api/embed", headers=hdr, json={"texts": [long_passage_6500], "input_type": "passage"}).status_code == 200
+    assert gw_tc.post("/api/embed", headers=hdr, json={"texts": [long_passage_6500], "input_type": "passage"}).status_code == 200
+    for tc in (emb_tc, gw_tc):
+        for length, expected in ((8192, 200), (8193, 422)):
+            payload = {"texts": ["x" * length], "input_type": "passage"}
+            assert tc.post("/api/embed", headers=hdr, json=payload).status_code == expected
+    assert worker.seen_lengths == [len(long_passage_6500), 8192]
+    # Rerank schema stays protected at 4096 chars
+    assert gw_tc.post("/api/rerank", headers=hdr, json={"query": "q", "candidates": ["x" * 4200, "ok"]}).status_code == 422
+
+    # 3. Client capability negotiation: Modal URL unlocks 8192 even before /health; legacy Kaggle keeps 1400 safety
+    modal_url = "https://nguyentatmanh--research-assist-embeddingworker-web.us-east.modal.run"
+    kaggle_url = "https://legacy-kaggle-t4.invalid"
+    assert resolve_embedding_max_chars(modal_url, "Qwen/Qwen3-Embedding-8B") == 8192
+    assert resolve_embedding_max_chars(kaggle_url, "Qwen/Qwen3-Embedding-8B") == 1400
+    register_worker_capabilities("https://custom-selfhosted.invalid", emb_tc.get("/health").json())
+    assert resolve_embedding_max_chars("https://custom-selfhosted.invalid", "Qwen/Qwen3-Embedding-8B") == 8192
+
+    # 4. Explicit pre-index followed by a lookup of the same single passage.
+    sent_lengths: list[int] = []
+
+    def modal_transport(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if body.get("input_type") == "passage":
+            sent_lengths.extend(len(t) for t in body["texts"])
+        return httpx.Response(
+            200,
+            json={
+                "model": "Qwen/Qwen3-Embedding-8B",
+                "revision": worker.revision,
+                "dimension": 4096,
+                "embeddings": [[1.0] + [0.0] * 4095 for _ in body["texts"]],
+            },
+        )
+
+    vidx = PersistentVectorIndex(db_path=tmp_path / "sync_2048.db")
+    doc_sha = "9" * 64
+    chunks = [{"id": "c_long", "document_sha256": doc_sha, "text": long_passage_6500}]
+    with httpx.Client(transport=httpx.MockTransport(modal_transport)) as hc:
+        info = vidx.index_document_chunks(
+            chunks, document_sha256=doc_sha, client=hc, url=modal_url, model="Qwen/Qwen3-Embedding-8B"
+        )
+        assert info["state"] == "READY" and info["embedded_now"] == 1
+        assert sent_lengths == [len(long_passage_6500)]
+
+        ranked, _, meta = vidx.rank_full_document_pool(
+            "What is the table metric?",
+            chunks,
+            top_k=1,
+            client=hc,
+            url=modal_url,
+            model="Qwen/Qwen3-Embedding-8B",
+            timeout=30.0,
+        )
+        assert ranked[0]["id"] == "c_long"
+        assert meta["embedded_now"] == 0 and meta["cache_hits"] == 1
+    clear_worker_capabilities_cache()
