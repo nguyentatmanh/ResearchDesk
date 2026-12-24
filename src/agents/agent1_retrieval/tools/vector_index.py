@@ -2,7 +2,7 @@
 PR-06 Persistent Full-Document Vector Index & Versioned Embedding Cache.
 
 Eliminates pre-embedding pool truncation on large documents (500+ chunks) by indexing
-every chunk once at upload or first retrieval and persisting normalized float32 vectors
+missing chunks during retrieval and persisting normalized float32 vectors
 in SQLite keyed by:
   (document_sha256, chunk_id, chunk_content_hash, parser_version,
    preprocess_config_hash, model_id, model_revision, dimension).
@@ -26,7 +26,11 @@ import httpx
 import numpy as np
 
 from agents.agent1_retrieval.tools.remote_dense import DenseRetrievalError, RemoteDenseRetriever
-from agents.agent1_retrieval.tools.worker_capabilities import resolve_embedding_batch_size
+from agents.agent1_retrieval.tools.worker_capabilities import (
+    resolve_embedding_batch_size,
+    resolve_embedding_max_chars,
+    resolve_embedding_query_max_chars,
+)
 from core.config import get_run_settings
 from core.pdf_ingest import parser_version
 from core.state import compute_content_hash
@@ -383,21 +387,22 @@ class PersistentVectorIndex:
         passage_max_len: int | None = None,
     ) -> dict[str, Any]:
         """
-        Index all chunks of a document once (typically at upload time or first query) via
+        Explicitly pre-index a document (separate from the upload API) via
         `REMOTE_EMBEDDING_URL` / `url`, transitioning state PENDING -> BUILDING -> READY (or FAILED).
         Skips already-cached chunks with matching content_hash, parser_version, model_revision & dim.
         """
         ret = retriever or RemoteDenseRetriever()
         clean_url = url.rstrip("/")
+        document_sha256 = document_sha256.strip().lower()
         p_ver = parser_ver or parser_version()
-        max_len = int(
-            passage_max_len
-            or (
-                ret.QWEN3_LARGE_PASSAGE_MAX_LENGTH
-                if model in ret.ALLOWED_QWEN3_EMBEDDING_MODELS and any(sz in model.lower() for sz in ("-8b", "-4b"))
-                else ret.MAX_TEXT_LENGTH
-            )
+        max_len = resolve_embedding_max_chars(
+            clean_url,
+            model,
+            legacy_qwen_chars=ret.QWEN3_LARGE_PASSAGE_MAX_LENGTH,
+            default_chars=ret.MAX_TEXT_LENGTH,
         )
+        if passage_max_len is not None:
+            max_len = min(max_len, max(1, int(passage_max_len)))
         prep_hash = compute_preprocess_config_hash(passage_max_len=max_len)
 
         valid_entries: list[tuple[str, str, str, str]] = []
@@ -407,7 +412,7 @@ class PersistentVectorIndex:
             txt = str(ch.get("text") or ch.get("content") or "").strip()[:max_len]
             if not txt:
                 continue
-            cid = str(ch.get("id") or ch.get("chunk_id") or f"chunk_{idx}")
+            cid = str(ch.get("id") or ch.get("chunk_id") or f"idx_{idx}")
             c_hash = compute_content_hash(txt)
             valid_entries.append((document_sha256, cid, c_hash, txt))
 
@@ -627,32 +632,30 @@ class PersistentVectorIndex:
         deadline = time.monotonic() + effective_http_timeout(timeout)
         p_ver = parser_ver or parser_version()
 
+        query_max_len = resolve_embedding_query_max_chars(clean_url, default_chars=ret.MAX_TEXT_LENGTH)
         raise_if_task_cancelled("vector_index_query_embed")
         worker_model, revision, dim, q_vecs = ret._embed(
             client,
             clean_url,
             model,
-            [query.strip()[: ret.MAX_TEXT_LENGTH]],
+            [query.strip()[:query_max_len]],
             deadline,
             input_type="query",
         )
         raise_if_task_cancelled("vector_index_post_query_embed")
 
-        env_max = os.getenv("REMOTE_DENSE_MAX_CHARS", "").strip()
-        if env_max.isdigit() and int(env_max) >= 256:
-            passage_max_len = min(ret.MAX_TEXT_LENGTH, int(env_max))
-        elif worker_model in ret.ALLOWED_QWEN3_EMBEDDING_MODELS and any(
-            sz in worker_model.lower() for sz in ("-8b", "-4b")
-        ):
-            passage_max_len = ret.QWEN3_LARGE_PASSAGE_MAX_LENGTH
-        else:
-            passage_max_len = ret.MAX_TEXT_LENGTH
+        passage_max_len = resolve_embedding_max_chars(
+            clean_url,
+            worker_model,
+            legacy_qwen_chars=ret.QWEN3_LARGE_PASSAGE_MAX_LENGTH,
+            default_chars=ret.MAX_TEXT_LENGTH,
+        )
 
         prep_hash = compute_preprocess_config_hash(passage_max_len=passage_max_len)
 
         entries: list[tuple[int, str, str, str, str]] = []
         for idx, p in enumerate(passages):
-            txt = str(p.get("text") or "").strip()[:passage_max_len]
+            txt = str(p.get("text") or p.get("content") or "").strip()[:passage_max_len]
             if not txt:
                 continue
             doc_sha = str(p.get("document_sha256") or "").strip().lower()

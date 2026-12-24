@@ -1783,6 +1783,12 @@ def enhance_with_dense_and_rerank(
                 "revision": revision,
                 "pool_size": dense_pool_used,
             }
+            if use_persistent_idx and isinstance(_idx_meta, dict):
+                dense_trace.update({
+                    key: _idx_meta[key]
+                    for key in ("persistent_index", "embedded_now", "cache_hits")
+                    if key in _idx_meta
+                })
             if dense_dim_used is not None:
                 dense_trace["dimension"] = int(dense_dim_used)
             if include_backend:

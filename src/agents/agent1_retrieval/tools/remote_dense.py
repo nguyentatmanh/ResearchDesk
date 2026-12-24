@@ -1,7 +1,6 @@
 """Scoped dense retrieval using the versioned worker embedding contract."""
 
 from collections import OrderedDict
-import os
 import re
 import threading
 import time
@@ -10,6 +9,10 @@ from typing import Any
 import httpx
 import numpy as np
 
+from agents.agent1_retrieval.tools.worker_capabilities import (
+    resolve_embedding_max_chars,
+    resolve_embedding_query_max_chars,
+)
 from core.config import get_run_settings
 from core.task_scheduler import effective_http_timeout, make_cancellable_post, raise_if_task_cancelled
 from core.token_usage import metered_post
@@ -209,27 +212,25 @@ class RemoteDenseRetriever:
 
         deadline = time.monotonic() + effective_http_timeout(timeout)
         url = url.rstrip("/")
+        query_max_len = resolve_embedding_query_max_chars(url, default_chars=self.MAX_TEXT_LENGTH)
         raise_if_task_cancelled("remote_dense_query_embed")
         worker_model, revision, dim, query_vectors = self._embed(
             client,
             url,
             model,
-            [query.strip()[: self.MAX_TEXT_LENGTH]],
+            [query.strip()[:query_max_len]],
             deadline,
             input_type="query",
         )
         raise_if_task_cancelled("remote_dense_post_query_embed")
         identity = (url, worker_model, revision, dim)
 
-        env_max = os.getenv("REMOTE_DENSE_MAX_CHARS", "").strip()
-        if env_max.isdigit() and int(env_max) >= 256:
-            passage_max_len = min(self.MAX_TEXT_LENGTH, int(env_max))
-        elif worker_model in self.ALLOWED_QWEN3_EMBEDDING_MODELS and any(
-            sz in worker_model.lower() for sz in ("-8b", "-4b")
-        ):
-            passage_max_len = self.QWEN3_LARGE_PASSAGE_MAX_LENGTH
-        else:
-            passage_max_len = self.MAX_TEXT_LENGTH
+        passage_max_len = resolve_embedding_max_chars(
+            url,
+            worker_model,
+            legacy_qwen_chars=self.QWEN3_LARGE_PASSAGE_MAX_LENGTH,
+            default_chars=self.MAX_TEXT_LENGTH,
+        )
 
         candidates = [(index, text[:passage_max_len]) for index, text in enumerate(raw_texts) if text]
         unique_texts = list(dict.fromkeys(text for _, text in candidates))
