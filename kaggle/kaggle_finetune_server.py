@@ -650,6 +650,7 @@ RetrievalText = Annotated[str, StringConstraints(strip_whitespace=True, min_leng
 
 class EmbedRequest(BaseModel):
     texts: list[RetrievalText] = Field(min_length=1, max_length=16)
+    input_type: Literal["auto", "query", "passage"] = "auto"
 
 
 class RerankRequest(BaseModel):
@@ -803,6 +804,13 @@ def healthcheck():
         "mandatory_models": mandatory_models,
         "missing_adapters": missing_adapters,
         "missing_models": missing_models,
+        "worker_capabilities": {
+            "embedding_dimension": EMBEDDING_DIMENSION,
+            "max_embedding_batch": 16,
+            "max_embedding_chars": 4096,
+            "max_embedding_tokens": _embedding_token_limit(),
+            "supports_input_type": True,
+        },
         "capabilities": {
             "qwen_cluster": "qwen_cluster" in active_models,
             "factcheck": "factcheck" in active_models,
@@ -1329,6 +1337,25 @@ def _last_token_pool(last_hidden_states: Any, attention_mask: Any) -> Any:
     return last_hidden_states[batch_idx, seq_lens]
 
 
+def _embedding_token_limit() -> int:
+    model = _models.get("embedding")
+    if hasattr(model, "_embedding_max_tokens"):
+        return model._embedding_max_tokens
+    if _is_qwen3_embedding(_active_embedding_model()):
+        return max(128, int(os.getenv("EMBEDDING_MAX_TOKENS", str(EMBEDDING_MAX_TOKENS))))
+    return EMBEDDING_MAX_TOKENS
+
+
+def _embedding_cache_revision(model_id, base_revision, *, adapter, dtype, quantization, max_tokens):
+    """Cache identity for the loaded encoder, separate from the Hub revision used to load it."""
+    identity = {
+        "model": model_id, "base": base_revision, "adapter": adapter,
+        "dtype": str(dtype), "quantization": quantization, "dimension": EMBEDDING_DIMENSION,
+        "max_tokens": max_tokens, "input_type": "explicit-v1",
+    }
+    return hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()[:40]
+
+
 def load_embedding_model():
     """Load Dense Encoder (`Qwen3-Embedding-8B/4B/0.6B` with MRL-1024 or `BAAI/bge-m3`) on GPU 1."""
     global _embedding_revision
@@ -1346,10 +1373,10 @@ def load_embedding_model():
     dtype = torch.float16 if gpu_count else torch.float32
 
     if _is_qwen3_embedding(active_model):
-        revision = os.getenv("EMBEDDING_REVISION") or _hub_revision(active_model) or hashlib.sha256(active_model.encode("utf-8")).hexdigest()[:40]
-        if not re.fullmatch(r"[a-f0-9]{40}", revision):
+        revision = os.getenv("EMBEDDING_REVISION") or _hub_revision(active_model)
+        if revision and not re.fullmatch(r"[a-f0-9]{40}", revision):
             raise ValueError("EMBEDDING_REVISION must be a full commit SHA")
-        rev_kw = {"revision": revision} if os.getenv("EMBEDDING_REVISION") or _hub_revision(active_model) else {}
+        rev_kw = {"revision": revision} if revision else {}
         use_4bit = bool(gpu_count and _should_quantize_4bit(active_model, "EMBEDDING_4BIT"))
         bnb_cfg = get_bnb_config() if use_4bit else None
         print(f"[Worker] Loading Qwen3 Dense Embedding '{active_model}' on {device} (4bit={use_4bit}, MRL={EMBEDDING_DIMENSION}d)...")
@@ -1374,18 +1401,32 @@ def load_embedding_model():
         if int(getattr(model.config, "hidden_size", 0)) < EMBEDDING_DIMENSION:
             raise ValueError("Embedding hidden_size smaller than required Matryoshka dimension")
 
+        base_revision = getattr(model.config, "_commit_hash", None) or revision
+        quantization = getattr(model.config, "quantization_config", None) or bnb_cfg
+        if hasattr(quantization, "to_dict"):
+            quantization = quantization.to_dict()
+        adapter = None
         skip_lora = os.getenv("SKIP_DRIVE_LORA_BUNDLE", "false").strip().lower() in ("true", "1", "yes")
         lora_dir = None if skip_lora else (find_weight_path("06_embedding_qwen3") or find_weight_path("06_embedding_lora"))
         if lora_dir and os.path.isdir(lora_dir):
             try:
                 from peft import PeftModel
                 model = PeftModel.from_pretrained(model, lora_dir)
+                adapter = _checkpoint_sha256(Path(lora_dir), adapter=True) or os.urandom(16).hex()
                 print(f"[Worker] Attached fine-tuned Embedding LoRA from {lora_dir}")
             except Exception as exc:
+                # A failed adapter load may already have modified the base model.
+                adapter = os.urandom(16).hex()
                 print(f"[Worker WARNING] Skipping Embedding LoRA ({exc})")
 
         model.eval()
         model._is_qwen3_embedding = True
+        model._embedding_max_tokens = _embedding_token_limit()
+        # Unknown weights may share cache within this model lifetime only.
+        revision = _embedding_cache_revision(
+            active_model, base_revision or os.urandom(16).hex(),
+            adapter=adapter, dtype=dtype, quantization=quantization, max_tokens=model._embedding_max_tokens,
+        )
         _models["embedding"] = model
         _tokenizers["embedding"] = tokenizer
         _embedding_revision = revision
@@ -1407,16 +1448,17 @@ def load_embedding_model():
     return model, tokenizer, revision
 
 
-def encode_dense_embeddings(model, tokenizer, texts: list[str]) -> tuple[list[list[float]], int]:
+def encode_dense_embeddings(model, tokenizer, texts: list[str], input_type: str = "auto") -> tuple[list[list[float]], int]:
     if getattr(model, "_is_qwen3_embedding", False):
-        # Single short input corresponds to a query in RemoteDenseRetriever.rank(); passages arrive in batches or full chunks
-        if len(texts) == 1 and len(texts[0]) <= 360 and "\n|" not in texts[0]:
-            prepared = [f"Instruct: {QWEN_RETRIEVAL_INSTRUCT}\nQuery:{texts[0]}"]
+        if input_type == "query" or (
+            input_type == "auto" and len(texts) == 1 and len(texts[0]) <= 360 and "\n|" not in texts[0]
+        ):
+            prepared = [f"Instruct: {QWEN_RETRIEVAL_INSTRUCT}\nQuery:{text}" for text in texts]
         else:
             prepared = list(texts)
 
         emb_bs = max(1, int(os.getenv("EMBEDDING_BATCH_SIZE", "4")))
-        emb_max_tok = max(128, int(os.getenv("EMBEDDING_MAX_TOKENS", str(EMBEDDING_MAX_TOKENS))))
+        emb_max_tok = model._embedding_max_tokens
         all_vecs: list[list[float]] = []
         total_tokens = 0
         with torch.inference_mode():
@@ -1451,7 +1493,7 @@ def embed_endpoint(req: EmbedRequest, response: Response = None):
     try:
         with _retrieval_model_lock:
             model, tokenizer, revision = load_embedding_model()
-            embeddings, prompt_tokens = encode_dense_embeddings(model, tokenizer, req.texts)
+            embeddings, prompt_tokens = encode_dense_embeddings(model, tokenizer, req.texts, input_type=req.input_type)
     except Exception as exc:
         print(f"[Worker ERROR] Dense embedding unavailable ({active_model}): {type(exc).__name__}: {exc}")
         raise HTTPException(503, detail="Dense embedding unavailable") from exc

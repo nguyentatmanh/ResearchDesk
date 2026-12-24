@@ -57,7 +57,7 @@ def test_embedding_worker_returns_version_and_reports_model_unavailability(worke
     revision = "a" * 40
     monkeypatch.setattr(worker, "load_embedding_model", lambda: (object(), object(), revision))
     vectors = [[1.0] + [0.0] * 1023, [0.0, 1.0] + [0.0] * 1022]
-    monkeypatch.setattr(worker, "encode_dense_embeddings", lambda model, tokenizer, texts: (vectors, 12))
+    monkeypatch.setattr(worker, "encode_dense_embeddings", lambda model, tokenizer, texts, input_type: (vectors, 12))
     response = worker.Response()
     assert worker.embed_endpoint(worker.EmbedRequest(texts=["question", "passage"]), response) == {
         "model": "BAAI/bge-m3", "revision": revision, "embeddings": vectors,
