@@ -69,11 +69,13 @@ except ModuleNotFoundError:  # pragma: no cover - local CPU test runner without 
     modal = _ModalStub()  # type: ignore[assignment]
 
 
+EMBEDDING_MAX_CHARS = 8192
+EmbedText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=EMBEDDING_MAX_CHARS)]
 RetrievalText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4096)]
 
 
 class EmbedRequest(BaseModel):
-    texts: list[RetrievalText] = Field(min_length=1, max_length=32)
+    texts: list[EmbedText] = Field(min_length=1, max_length=32)
     input_type: Literal["auto", "query", "passage"] = "auto"
 
 
@@ -149,7 +151,7 @@ REGISTRY_REMOTE_PATH = "/app/model_registry.json"
 
 EMBEDDING_MODEL_ID = os.getenv("MODAL_EMBEDDING_MODEL", "Qwen/Qwen3-Embedding-8B")
 EMBEDDING_DIMENSION = int(os.getenv("MODAL_EMBEDDING_DIMENSION", "4096"))
-EMBEDDING_MAX_TOKENS = int(os.getenv("MODAL_EMBEDDING_MAX_TOKENS", "1024"))
+EMBEDDING_MAX_TOKENS = int(os.getenv("MODAL_EMBEDDING_MAX_TOKENS", "2048"))
 EMBEDDING_BATCH_SIZE = int(os.getenv("MODAL_EMBEDDING_BATCH_SIZE", "6"))
 
 RERANKER_BASE_MODEL = os.getenv("MODAL_RERANKER_MODEL", "Qwen/Qwen3-Reranker-4B")
@@ -259,6 +261,82 @@ def _harmonize_nli_pair(premise: str, hypothesis: str) -> tuple[str, str]:
     return p, h
 
 
+def _encode_embedding_batch(worker: Any, sub: list[str]) -> tuple[list[list[float]], int, int]:
+    """Keep GPU tensors local so a failed attempt can release them before retry."""
+    import torch
+
+    inputs = worker.tokenizer(
+        sub,
+        padding=True,
+        truncation=True,
+        max_length=worker.max_tokens,
+        return_tensors="pt",
+    )
+    lengths = inputs["attention_mask"].sum(dim=1).tolist()
+    # Recheck only saturated rows on CPU. A row of exactly max_tokens is still complete.
+    at_limit = [text for text, n in zip(sub, lengths, strict=True) if n == worker.max_tokens]
+    truncated = 0
+    if at_limit:
+        full_ids = worker.tokenizer(at_limit, padding=False, truncation=False)["input_ids"]
+        truncated = sum(len(ids) > worker.max_tokens for ids in full_ids)
+    inputs = inputs.to(worker.model.device)
+    hidden = worker.model(**inputs, use_cache=False).last_hidden_state
+    attn = inputs["attention_mask"]
+    left_pad = bool((attn[:, -1].sum() == attn.shape[0]).item())
+    if left_pad:
+        pooled = hidden[:, -1]
+    else:
+        seq_lens = attn.sum(dim=1) - 1
+        batch_idx = torch.arange(hidden.shape[0], device=hidden.device)
+        pooled = hidden[batch_idx, seq_lens]
+    if pooled.shape[1] < worker.dim:
+        raise ValueError(
+            f"Configured MODAL_EMBEDDING_DIMENSION={worker.dim} exceeds model hidden size {pooled.shape[1]}"
+        )
+    pooled = pooled[:, : worker.dim].float()
+    normed = torch.nn.functional.normalize(pooled, p=2, dim=1)
+    if not torch.isfinite(normed).all():
+        raise ValueError("Non-finite embedding output detected")
+    return normed.cpu().tolist(), sum(lengths), truncated
+
+
+def _embed_with_backoff(worker: Any, texts: list[str], input_type: str) -> dict[str, Any]:
+    import torch
+
+    prepared = _prepare_embedding_inputs(texts, input_type=input_type)
+    all_vecs: list[list[float]] = []
+    total_tokens = 0
+    truncated_inputs = 0
+    batch_size = max(1, EMBEDDING_BATCH_SIZE)
+    with worker.lock, torch.inference_mode():
+        while len(all_vecs) < len(prepared):
+            start = len(all_vecs)
+            sub = prepared[start : start + batch_size]
+            try:
+                vectors, tokens, truncated = _encode_embedding_batch(worker, sub)
+            except torch.cuda.OutOfMemoryError as exc:
+                # Drop references to the failed batch's tensors before clearing
+                # the allocator cache, including when a single input cannot fit.
+                terminal_oom = exc.with_traceback(None) if len(sub) == 1 else None
+            else:
+                all_vecs.extend(vectors)
+                total_tokens += tokens
+                truncated_inputs += truncated
+                continue
+            torch.cuda.empty_cache()
+            if terminal_oom is not None:
+                raise terminal_oom
+            batch_size = len(sub) // 2
+    return {
+        "model": worker.model_id,
+        "revision": worker.revision,
+        "dimension": int(worker.dim),
+        "embeddings": all_vecs,
+        "tokens": total_tokens,
+        "truncated_inputs": truncated_inputs,
+    }
+
+
 # =====================================================================
 # Container 1: Dedicated Qwen3-Embedding-8B Worker on NVIDIA L4 (24 GB)
 # =====================================================================
@@ -283,9 +361,13 @@ class EmbeddingWorker:
         Path(HF_CACHE_DIR).mkdir(parents=True, exist_ok=True)
         self.model_id = os.getenv("MODAL_EMBEDDING_MODEL", EMBEDDING_MODEL_ID)
         self.dim = int(os.getenv("MODAL_EMBEDDING_DIMENSION", str(EMBEDDING_DIMENSION)))
+        self.max_tokens = int(os.getenv("MODAL_EMBEDDING_MAX_TOKENS", str(EMBEDDING_MAX_TOKENS)))
         self.lock = threading.Lock()
         t0 = time.perf_counter()
-        print(f"[EmbeddingWorker] Loading {self.model_id} in BF16+SDPA on L4 (MRL={self.dim}d)...")
+        print(
+            f"[EmbeddingWorker] Loading {self.model_id} in BF16+SDPA on L4 "
+            f"(MRL={self.dim}d, max_tokens={self.max_tokens})..."
+        )
         self.tokenizer = AutoTokenizer.from_pretrained(
             self.model_id,
             padding_side="left",
@@ -307,7 +389,9 @@ class EmbeddingWorker:
                 trust_remote_code=True,
             ).to("cuda:0")
         self.model.eval()
-        self.revision = _compute_model_revision(self.model_id, self.model, extra=f"dim={self.dim}")
+        self.revision = _compute_model_revision(
+            self.model_id, self.model, extra=f"dim={self.dim}|max_tok={self.max_tokens}"
+        )
         try:
             weights_volume.commit()
         except Exception as exc:
@@ -316,58 +400,7 @@ class EmbeddingWorker:
         print(f"[EmbeddingWorker] Ready in {time.perf_counter() - t0:.1f}s (VRAM={vram} GB)")
 
     def _embed_local(self, texts: list[str], input_type: str = "auto") -> dict[str, Any]:
-        import torch
-
-        if not texts:
-            return {
-                "model": self.model_id,
-                "revision": self.revision,
-                "dimension": int(self.dim),
-                "embeddings": [],
-                "tokens": 0,
-            }
-
-        prepared = _prepare_embedding_inputs(list(texts), input_type=input_type)
-
-        all_vecs: list[list[float]] = []
-        total_tokens = 0
-        with self.lock, torch.inference_mode():
-            for start in range(0, len(prepared), EMBEDDING_BATCH_SIZE):
-                sub = prepared[start : start + EMBEDDING_BATCH_SIZE]
-                inputs = self.tokenizer(
-                    sub,
-                    padding=True,
-                    truncation=True,
-                    max_length=EMBEDDING_MAX_TOKENS,
-                    return_tensors="pt",
-                ).to(self.model.device)
-                total_tokens += int(inputs["attention_mask"].sum().item())
-                hidden = self.model(**inputs, use_cache=False).last_hidden_state
-                attn = inputs["attention_mask"]
-                left_pad = bool((attn[:, -1].sum() == attn.shape[0]).item())
-                if left_pad:
-                    pooled = hidden[:, -1]
-                else:
-                    seq_lens = attn.sum(dim=1) - 1
-                    batch_idx = torch.arange(hidden.shape[0], device=hidden.device)
-                    pooled = hidden[batch_idx, seq_lens]
-                if pooled.shape[1] < self.dim:
-                    raise ValueError(
-                        f"Configured MODAL_EMBEDDING_DIMENSION={self.dim} exceeds model hidden size {pooled.shape[1]}"
-                    )
-                pooled = pooled[:, : self.dim].float()
-                normed = torch.nn.functional.normalize(pooled, p=2, dim=1)
-                if not torch.isfinite(normed).all():
-                    raise ValueError("Non-finite embedding output detected")
-                all_vecs.extend(normed.cpu().tolist())
-
-        return {
-            "model": self.model_id,
-            "revision": self.revision,
-            "dimension": int(self.dim),
-            "embeddings": all_vecs,
-            "tokens": total_tokens,
-        }
+        return _embed_with_backoff(self, texts, input_type)
 
     @modal.method()
     def embed(self, texts: list[str], input_type: str = "auto") -> dict[str, Any]:
@@ -401,8 +434,13 @@ def build_embedding_fastapi_app(worker: Any) -> FastAPI:
         gpu_info, local_gpus = _collect_local_gpu_info()
         loaded = getattr(worker, "model", None) is not None
         dim = int(getattr(worker, "dim", int(os.getenv("MODAL_EMBEDDING_DIMENSION", str(EMBEDDING_DIMENSION)))))
+        max_toks = int(
+            getattr(worker, "max_tokens", int(os.getenv("MODAL_EMBEDDING_MAX_TOKENS", str(EMBEDDING_MAX_TOKENS))))
+        )
         model_id = str(getattr(worker, "model_id", EMBEDDING_MODEL_ID))
-        revision = str(getattr(worker, "revision", _compute_model_revision(model_id, extra=f"dim={dim}")))
+        revision = str(
+            getattr(worker, "revision", _compute_model_revision(model_id, extra=f"dim={dim}|max_tok={max_toks}"))
+        )
         return {
             "status": "online" if loaded else "degraded",
             "ready": loaded,
@@ -411,10 +449,13 @@ def build_embedding_fastapi_app(worker: Any) -> FastAPI:
             "model": model_id,
             "revision": revision,
             "dimension": dim,
+            "max_tokens": max_toks,
             "local_gpus_attached": local_gpus,
             "worker_capabilities": {
                 "embedding_dimension": dim,
                 "max_embedding_batch": 32,
+                "max_embedding_tokens": max_toks,
+                "max_embedding_chars": EMBEDDING_MAX_CHARS,
                 "max_rerank_candidates": 0,
                 "max_rerank_tokens": 0,
                 "supports_input_type": True,
@@ -435,6 +476,7 @@ def build_embedding_fastapi_app(worker: Any) -> FastAPI:
         response.headers["X-Research-Model"] = str(res["model"])
         response.headers["X-Research-Revision"] = str(res["revision"])
         response.headers["X-Research-Embedding-Dim"] = str(dim)
+        response.headers["X-Research-Truncated-Inputs"] = str(res.get("truncated_inputs", 0))
         response.headers["X-Research-Input-Tokens"] = str(res.get("tokens", 0))
         response.headers["X-Research-Output-Tokens"] = "0"
         return {
@@ -954,6 +996,7 @@ def build_specialist_fastapi_app(gateway: Any) -> FastAPI:
         reranker_model_name = str(getattr(gateway, "reranker_model_name", RERANKER_BASE_MODEL))
         nli_model_name = str(getattr(gateway, "nli_model_name", NLI_FALLBACK_MODEL))
         emb_dim = int(os.getenv("MODAL_EMBEDDING_DIMENSION", str(EMBEDDING_DIMENSION)))
+        emb_max_toks = int(os.getenv("MODAL_EMBEDDING_MAX_TOKENS", str(EMBEDDING_MAX_TOKENS)))
         rerank_max_toks = int(os.getenv("MODAL_RERANKER_MAX_TOKENS", str(RERANKER_MAX_TOKENS)))
 
         components: dict[str, dict[str, Any]] = {
@@ -981,6 +1024,7 @@ def build_specialist_fastapi_app(gateway: Any) -> FastAPI:
                 "adapter_loaded": False,
                 "model": EMBEDDING_MODEL_ID,
                 "dimension": emb_dim,
+                "max_tokens": emb_max_toks,
             },
             "reasoning_worker": {
                 "configured": True,
@@ -1102,6 +1146,8 @@ def build_specialist_fastapi_app(gateway: Any) -> FastAPI:
             "worker_capabilities": {
                 "embedding_dimension": emb_dim,
                 "max_embedding_batch": 32,
+                "max_embedding_tokens": emb_max_toks,
+                "max_embedding_chars": EMBEDDING_MAX_CHARS,
                 "max_rerank_candidates": 30,
                 "max_rerank_tokens": max(1024, rerank_max_toks),
                 "default_rerank_tokens": rerank_max_toks,
@@ -1134,6 +1180,7 @@ def build_specialist_fastapi_app(gateway: Any) -> FastAPI:
         response.headers["X-Research-Model"] = str(res["model"])
         response.headers["X-Research-Revision"] = str(res["revision"])
         response.headers["X-Research-Embedding-Dim"] = str(dim)
+        response.headers["X-Research-Truncated-Inputs"] = str(res.get("truncated_inputs", 0))
         response.headers["X-Research-Input-Tokens"] = str(res.get("tokens", 0))
         response.headers["X-Research-Output-Tokens"] = "0"
         return {

@@ -10,12 +10,14 @@
       "weights_subpath": null,
       "precision": "bf16-sdpa",
       "dimension": 4096,
+      "max_tokens": 2048,
       "container": "EmbeddingWorker",
       "gpu": "L4-24GB",
       "expected_fingerprint": null,
       "benchmark_metrics": {
         "mrl_dim": 4096,
         "native_dim": 4096,
+        "max_input_tokens": 2048,
         "bilingual_retrieval": true
       },
       "rollback_target": "Qwen/Qwen3-Embedding-4B"

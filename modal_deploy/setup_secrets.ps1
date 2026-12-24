@@ -94,7 +94,8 @@ $pairs = @(
     "MODAL_REMOTE_LAYOUT_ENABLED=false",
     "FIGURE_VISION_PROVIDER=auto",
     "FIGURE_OCR_LANGUAGE=eng+vie",
-    "EMBEDDING_MODEL=Qwen/Qwen3-Embedding-8B"
+    "EMBEDDING_MODEL=Qwen/Qwen3-Embedding-8B",
+    "MODAL_EMBEDDING_MAX_TOKENS=2048"
 )
 
 Write-Host ""

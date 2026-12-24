@@ -96,6 +96,8 @@ def run_smoke_checks(
     assert "worker_capabilities" in health, f"Missing worker_capabilities in /health: {health}"
     caps = health["worker_capabilities"]
     assert caps.get("supports_input_type") is True, f"Expected supports_input_type=True: {caps}"
+    assert int(caps.get("max_embedding_tokens") or 0) >= 2048, f"Expected max_embedding_tokens>=2048: {caps}"
+    assert int(caps.get("max_embedding_chars") or 0) >= 8192, f"Expected max_embedding_chars>=8192: {caps}"
     results["checks"]["health"] = {
         "status": st,
         "ready": health.get("ready"),
@@ -131,7 +133,7 @@ def run_smoke_checks(
 
     st_p, emb_p, _ = req(
         f"{base}/api/embed",
-        {"texts": ["Short passage snippet."], "input_type": "passage"},
+        {"texts": ["x" * 8192], "input_type": "passage"},
         token,
     )
     assert st_p == 200, f"/api/embed passage returned HTTP {st_p}: {emb_p}"
@@ -275,12 +277,14 @@ def run_smoke_checks(
         st_eh, eh, _ = req(f"{eb}/health", None, token)
         st_ee, ee, _ = req(
             f"{eb}/api/embed",
-            {"texts": ["Direct embedding cold-start isolation probe"], "input_type": "passage"},
+            {"texts": ["x" * 8192], "input_type": "passage"},
             token,
         )
         assert (
             st_eh == 200
             and eh.get("role") == "embedding_worker"
+            and int(eh.get("worker_capabilities", {}).get("max_embedding_tokens", 0)) >= 2048
+            and int(eh.get("worker_capabilities", {}).get("max_embedding_chars", 0)) >= 8192
             and (eh.get("capabilities") or {}).get("embedding") is True
             and (eh.get("capabilities") or {}).get("reranker") is False
         ), f"Direct embed /health failed: {st_eh} {eh}"

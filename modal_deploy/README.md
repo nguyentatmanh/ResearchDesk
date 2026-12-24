@@ -45,6 +45,12 @@ python -m modal deploy modal_deploy/modal_web.py
 
 Mở URL của `WebApp.web` mà lệnh thứ hai trả về. WebApp đọc cấu hình từ image và Secret trên Modal. Tệp `.env` của máy phát triển được loại khỏi image.
 
+### Giới hạn embedding và cache tài liệu
+
+API upload phân tích và lưu tài liệu. Khi bật chỉ mục vector SQLite, lần truy hồi dense đầu tiên tạo vector cho các đoạn còn thiếu trong phạm vi truy vấn. Những lần sau vẫn tạo vector cho câu hỏi và dùng lại các vector đoạn văn có khóa khớp. Trong trace của dense retrieval, `embedded_now` và `cache_hits` chỉ tính các đoạn văn. Khi đổi model, revision hoặc cấu hình xử lý, số đoạn cần tính lại có thể tăng.
+
+Modal nhận tối đa 8192 ký tự mỗi chuỗi. Tokenizer xử lý tối đa 2048 token theo mặc định, bao gồm phần hướng dẫn cho câu hỏi. Header `X-Research-Truncated-Inputs` cho biết số chuỗi bị cắt do vượt giới hạn token trên worker. Khi gặp CUDA OOM, worker giảm số chuỗi xử lý cùng lúc và thử lại phần chưa hoàn thành. Nếu một chuỗi vẫn gây OOM, API trả lỗi 503. Reranker có giới hạn riêng là 4096 ký tự cho từng chuỗi.
+
 ## 3. Kiểm tra sau triển khai
 
 [smoke_test.py](smoke_test.py) nhận URL Gateway và token từ dòng lệnh. Ví dụ sau dùng các biến đã được đặt trong phiên PowerShell hiện tại. Script tạo Secret trên Modal không tự xuất các biến này vào phiên local.

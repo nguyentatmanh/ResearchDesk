@@ -64,6 +64,7 @@ web_image = (
             "DEFAULT_LLM_MODEL": "gemini-2.5-flash",
             "FALLBACK_LLM_MODEL": "gemini-2.5-flash-lite",
             "EMBEDDING_MODEL": "Qwen/Qwen3-Embedding-8B",
+            "MODAL_EMBEDDING_MAX_TOKENS": "2048",
         }
     )
     .add_local_dir(
