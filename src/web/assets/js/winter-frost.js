@@ -1123,7 +1123,13 @@
     const cls = document.body && document.body.classList;
     return Boolean(
       document.hidden ||
-      (cls && (cls.contains("rdm-v2-active") || cls.contains("view-motion") || cls.contains("view-theatre")))
+      (cls && (
+        cls.contains("rdm-v2-active") ||
+        cls.contains("view-motion") ||
+        cls.contains("view-theatre") ||
+        cls.contains("rd-busy-run") ||
+        cls.contains("rd-busy-upload")
+      ))
     );
   }
 

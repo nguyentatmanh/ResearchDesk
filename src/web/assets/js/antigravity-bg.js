@@ -233,7 +233,14 @@
   function shouldAnimateBg() {
     if (document.hidden) return false;
     const cls = document.body && document.body.classList;
-    if (cls && (cls.contains('antigravity-bg-off') || cls.contains('rdm-v2-active') || cls.contains('view-theatre') || cls.contains('view-motion'))) {
+    if (cls && (
+      cls.contains('antigravity-bg-off') ||
+      cls.contains('rdm-v2-active') ||
+      cls.contains('view-theatre') ||
+      cls.contains('view-motion') ||
+      cls.contains('rd-busy-run') ||
+      cls.contains('rd-busy-upload')
+    )) {
       return false;
     }
     return true;
