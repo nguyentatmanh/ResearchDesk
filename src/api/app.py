@@ -1506,15 +1506,42 @@ def get_document_file(doc_id: str, sha256: str | None = None, request: Request =
         media_type = "text/plain; charset=utf-8"
 
     if sha256:
+        etag_val = f'"{sha256.lower()}"'
+        inm = (request.headers.get("if-none-match") or "") if request is not None else ""
+        if inm and (etag_val in inm or sha256.lower() in inm.lower()):
+            _check_document_version(file_path, sha256, return_content=False)
+            return Response(
+                status_code=304,
+                headers={"Cache-Control": "private, max-age=86400, immutable", "ETag": etag_val},
+            )
         content = _check_document_version(file_path, sha256, return_content=True)
-        return Response(content, media_type=media_type,
-                        headers={"Cache-Control": "private, no-cache", "ETag": f'"{sha256.lower()}"'})
+        return Response(
+            content,
+            media_type=media_type,
+            headers={"Cache-Control": "private, max-age=86400, immutable", "ETag": etag_val},
+        )
+    stat_etag = ""
+    try:
+        st = os.stat(file_path)
+        stat_etag = f'"W/{st.st_size:x}-{st.st_mtime_ns:x}"'
+    except OSError:
+        stat_etag = ""
+    if stat_etag and request is not None:
+        inm = request.headers.get("if-none-match") or ""
+        if stat_etag in inm:
+            return Response(
+                status_code=304,
+                headers={"Cache-Control": "private, no-cache", "ETag": stat_etag},
+            )
+    resp_headers = {"Cache-Control": "private, no-cache"}
+    if stat_etag:
+        resp_headers["ETag"] = stat_etag
     return FileResponse(
         file_path,
         filename=name or "document",
         media_type=media_type,
         content_disposition_type="inline",
-        headers={"Cache-Control": "private, no-cache"},
+        headers=resp_headers,
     )
 
 
@@ -1671,7 +1698,7 @@ def rebuild_documents():
 
 @app.post("/api/documents/upload")
 
-async def upload_document_api(request: Request, file: UploadFile = File(...)):
+async def upload_document_api(request: Request, file: UploadFile = File(...), upload_id: str | None = None):
     """Upload PDF document through UI with real-time progress tracking and daily quota guards."""
     owner_id = auth.resolve_owner_scope(request)
     upload_decision = quota.evaluate_request_quota(request, category="upload", consume=True, owner_id=owner_id)
@@ -1680,8 +1707,21 @@ async def upload_document_api(request: Request, file: UploadFile = File(...)):
         raise HTTPException(status_code=429, detail=upload_decision.detail, headers=hdrs)
 
     doc_id = f"doc_{uuid.uuid4().hex[:8]}"
-    upload_id = doc_id
-    _UPLOAD_STATUS[upload_id] = {"upload_id": upload_id, "status": "saving", "percent": 25}
+    clean_client_uid = (upload_id or "").strip()
+    effective_upload_id = clean_client_uid if re.fullmatch(r"[A-Za-z0-9_-]{6,64}", clean_client_uid) else doc_id
+
+    def _set_upload_progress(payload: dict[str, Any]) -> None:
+        _UPLOAD_STATUS[effective_upload_id] = payload
+        if effective_upload_id != doc_id:
+            _UPLOAD_STATUS[doc_id] = payload
+
+    _set_upload_progress({
+        "upload_id": effective_upload_id,
+        "doc_id": doc_id,
+        "status": "saving",
+        "percent": 15,
+        "stage_label": "Đang nhận tệp tải lên...",
+    })
 
     try:
         raw_name = os.path.basename(file.filename or "uploaded_document")
@@ -1693,6 +1733,11 @@ async def upload_document_api(request: Request, file: UploadFile = File(...)):
 
         max_upload_mb = max(1, int(getattr(settings, "FREE_MAX_UPLOAD_MB", 100) or 100))
         max_upload_bytes = max_upload_mb * 1024 * 1024
+        expected_bytes = 0
+        try:
+            expected_bytes = max(0, int(request.headers.get("content-length") or 0))
+        except (TypeError, ValueError):
+            expected_bytes = 0
         written = 0
         with open(file_path, "wb") as buffer:
             while True:
@@ -1709,8 +1754,23 @@ async def upload_document_api(request: Request, file: UploadFile = File(...)):
                         detail=f"Tệp tin vượt quá giới hạn cho phép (tối đa {max_upload_mb}MB).",
                     )
                 buffer.write(chunk)
+                if expected_bytes > 0:
+                    recv_pct = min(52, max(15, 15 + int((written / expected_bytes) * 37)))
+                    _set_upload_progress({
+                        "upload_id": effective_upload_id,
+                        "doc_id": doc_id,
+                        "status": "saving",
+                        "percent": recv_pct,
+                        "stage_label": "Đang lưu tệp trên máy chủ...",
+                    })
 
-        _UPLOAD_STATUS[upload_id] = {"upload_id": upload_id, "status": "indexing", "percent": 60}
+        _set_upload_progress({
+            "upload_id": effective_upload_id,
+            "doc_id": doc_id,
+            "status": "hashing",
+            "percent": 58,
+            "stage_label": "Đang kiểm tra toàn vẹn tệp (SHA-256)...",
+        })
         size = os.path.getsize(file_path)
         doc_type = "pdf" if safe_filename.lower().endswith(".pdf") else "text"
 
@@ -1718,6 +1778,13 @@ async def upload_document_api(request: Request, file: UploadFile = File(...)):
         from core.tools import load_or_parse_selected_pdf
 
         file_sha = await asyncio.to_thread(compute_file_sha256, file_path)
+        _set_upload_progress({
+            "upload_id": effective_upload_id,
+            "doc_id": doc_id,
+            "status": "indexing",
+            "percent": 74,
+            "stage_label": "Đang bóc tách bố cục, bảng biểu & công thức PDF...",
+        })
         parsed_chunks = await asyncio.to_thread(load_or_parse_selected_pdf, file_path)
         ingest_manifest = get_ingest_manifest(file_path) or {}
         ingest_status = str(ingest_manifest.get("status") or ("completed" if parsed_chunks else "failed"))
@@ -1725,6 +1792,13 @@ async def upload_document_api(request: Request, file: UploadFile = File(...)):
         failed_pages = list(ingest_manifest.get("failed_pages") or [])
         page_count = int(ingest_manifest.get("page_count") or max((int(c.get("page_no", 1)) for c in parsed_chunks), default=1))
 
+        _set_upload_progress({
+            "upload_id": effective_upload_id,
+            "doc_id": doc_id,
+            "status": "persisting",
+            "percent": 92,
+            "stage_label": f"Đang lưu chỉ mục ({page_count} trang · {len(parsed_chunks)} đoạn)...",
+        })
         doc_info = db.save_document(
             doc_id=doc_id,
             name=safe_filename,
@@ -1743,29 +1817,30 @@ async def upload_document_api(request: Request, file: UploadFile = File(...)):
             owner_id=owner_id or "shared",
         )
         await asyncio.to_thread(db.notify_persistent_write, "document_upload")
-        _UPLOAD_STATUS[upload_id] = {
-            "upload_id": upload_id,
+        _set_upload_progress({
+            "upload_id": effective_upload_id,
             "status": ingest_status,
             "percent": 100 if ingest_status in {"completed", "partial_completed"} else 0,
+            "stage_label": "Hoàn tất xử lý tài liệu",
             "doc_id": doc_id,
             "sha256": file_sha,
             "page_count": page_count,
             "chunk_count": len(parsed_chunks),
             "failed_pages": failed_pages,
             "pages": pages_status,
-        }
+        })
         return {
             "document": _format_doc(doc_info),
             "status": "uploaded" if ingest_status != "failed" else "ingest_failed",
             "ingest_status": ingest_status,
             "sha256": file_sha,
             "pages": pages_status,
-            "upload_id": upload_id,
+            "upload_id": effective_upload_id,
         }
     except HTTPException:
         raise
     except Exception as exc:
-        _UPLOAD_STATUS[upload_id] = {"upload_id": upload_id, "status": "failed", "percent": 0, "error": str(exc)}
+        _set_upload_progress({"upload_id": effective_upload_id, "status": "failed", "percent": 0, "error": str(exc)})
         raise HTTPException(status_code=500, detail=f"Upload failed: {exc}")
 
 

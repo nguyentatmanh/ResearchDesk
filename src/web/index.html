@@ -169,6 +169,16 @@
           </svg>
           <input type="text" id="docSearchInput" class="doc-search-input" placeholder="Lọc tài liệu...">
         </div>
+        <div class="sidebar-upload-progress" id="sidebarUploadProgress" hidden aria-live="polite">
+          <div class="upload-progress-head">
+            <span class="upload-progress-title" id="sidebarUploadName">Đang tải tài liệu...</span>
+            <span class="upload-progress-pct" id="sidebarUploadPct">0%</span>
+          </div>
+          <div class="upload-progress-track">
+            <div class="upload-progress-fill" id="sidebarUploadFill" style="width: 0%;"></div>
+          </div>
+          <div class="upload-progress-stage" id="sidebarUploadStage">Đang chuẩn bị tải tệp...</div>
+        </div>
         <div class="document-list" id="docList">
           <div class="doc-empty-state">Đang tải tài liệu...</div>
         </div>
@@ -424,6 +434,19 @@
           <canvas class="winter-snow-cap" id="winterSnowCap" aria-hidden="true"></canvas>
           <div class="winter-frost-overlay" aria-hidden="true">
             <canvas class="winter-frost-crystals" id="winterFrostCrystals"></canvas>
+          </div>
+          <div class="upload-progress-banner" id="uploadProgressBanner" hidden aria-live="polite">
+            <div class="upload-progress-head">
+              <span class="upload-progress-file">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" class="upload-progress-icon"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg>
+                <span class="upload-progress-title" id="uploadProgressName">Đang tải tài liệu...</span>
+              </span>
+              <span class="upload-progress-pct" id="uploadProgressPct">0%</span>
+            </div>
+            <div class="upload-progress-track">
+              <div class="upload-progress-fill" id="uploadProgressFill" style="width: 0%;"></div>
+            </div>
+            <div class="upload-progress-stage" id="uploadProgressStage">Đang chuẩn bị tải tệp...</div>
           </div>
           <div class="active-scope-bar" id="activeScopeBar" aria-label="Phạm vi tài liệu đang chọn"></div>
           <textarea 

@@ -1599,6 +1599,155 @@ body.winter-frost-off .winter-level-badge {
   box-shadow: 0 0 0 1.5px var(--bg-dark), 0 8px 32px rgba(0, 0, 0, 0.06);
 }
 
+/* Real-time Document Upload Percentage Progress Banner */
+.upload-progress-banner,
+.sidebar-upload-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  margin: 0 2px 6px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, rgba(37, 99, 235, 0.06), rgba(14, 165, 233, 0.05));
+  border: 1px solid rgba(37, 99, 235, 0.18);
+  transition: opacity 0.2s ease, border-color 0.2s ease;
+}
+
+.sidebar-upload-progress {
+  margin: 0 8px 8px;
+}
+
+.upload-progress-banner[hidden],
+.sidebar-upload-progress[hidden] {
+  display: none !important;
+}
+
+.upload-progress-banner.is-done,
+.sidebar-upload-progress.is-done {
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.09), rgba(5, 150, 105, 0.06));
+  border-color: rgba(16, 185, 129, 0.32);
+}
+
+.upload-progress-banner.is-error,
+.sidebar-upload-progress.is-error {
+  background: rgba(239, 68, 68, 0.08);
+  border-color: rgba(239, 68, 68, 0.32);
+}
+
+.upload-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.upload-progress-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.upload-progress-icon {
+  flex-shrink: 0;
+  color: #2563eb;
+}
+
+.upload-progress-banner.is-done .upload-progress-icon {
+  color: #059669;
+}
+
+.upload-progress-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary, #0f172a);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.upload-progress-pct {
+  font-size: 11.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: #2563eb;
+  background: rgba(37, 99, 235, 0.1);
+  padding: 1px 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.upload-progress-banner.is-done .upload-progress-pct,
+.sidebar-upload-progress.is-done .upload-progress-pct {
+  color: #059669;
+  background: rgba(16, 185, 129, 0.15);
+}
+
+.upload-progress-track {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.22);
+  overflow: hidden;
+}
+
+.upload-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #2563eb, #0ea5e9);
+  transition: width 0.22s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.upload-progress-banner.is-done .upload-progress-fill,
+.sidebar-upload-progress.is-done .upload-progress-fill {
+  background: linear-gradient(90deg, #10b981, #059669);
+}
+
+.upload-progress-stage {
+  font-size: 10.5px;
+  color: var(--text-secondary, #64748b);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.action-pill-btn.is-uploading {
+  width: auto !important;
+  min-width: 54px;
+  padding: 0 9px !important;
+  border-radius: 9999px !important;
+  border-color: rgba(37, 99, 235, 0.35);
+  color: #2563eb;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+[data-theme="dark"] .upload-progress-banner,
+[data-theme="dark"] .sidebar-upload-progress,
+body.dark .upload-progress-banner,
+body.dark .sidebar-upload-progress {
+  background: linear-gradient(135deg, rgba(37, 99, 235, 0.16), rgba(14, 165, 233, 0.1));
+  border-color: rgba(96, 165, 250, 0.28);
+}
+
+[data-theme="dark"] .upload-progress-title,
+body.dark .upload-progress-title {
+  color: #f1f5f9;
+}
+
+[data-theme="dark"] .upload-progress-pct,
+body.dark .upload-progress-pct {
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.22);
+}
+
+[data-theme="dark"] .upload-progress-stage,
+body.dark .upload-progress-stage {
+  color: #94a3b8;
+}
+
 /* Active Document Scope Pills inside Input Dock */
 .active-scope-bar {
   display: flex;

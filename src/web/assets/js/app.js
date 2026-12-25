@@ -1371,6 +1371,9 @@ document.addEventListener("DOMContentLoaded", () => {
   // ==================== 3-STATE SEND / STOP BUTTON ====================
   // Trạng thái: "idle" (chưa có gì) | "ready" (bắt đầu thực thi) | "running" (đang chạy)
   function setButtonState(btnState) {
+    if (document.body) {
+      document.body.classList.toggle("rd-busy-run", btnState === "running");
+    }
     if (!sendBtn) return;
     const arrowIcon = sendBtn.querySelector(".btn-icon-arrow");
     const stopIcon = sendBtn.querySelector(".btn-icon-stop");
@@ -3412,6 +3415,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const ctx = capturePollContext();
       if (!isCurrent(ctx)) return;
       polls++;
+      let lastPollRttMs = 0;
       const reqStart = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
       try {
         const fetchOpts = ctx.signal ? { signal: ctx.signal } : undefined;
@@ -3422,7 +3426,8 @@ document.addEventListener("DOMContentLoaded", () => {
         if (!isCurrent(ctx)) return;
         if (data && data.id && String(data.id) !== ctx.runId) return;
         const reqEnd = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
-        recordMotionUiMetric("pollLatencyMs", reqEnd - reqStart);
+        lastPollRttMs = Math.max(0, reqEnd - reqStart);
+        recordMotionUiMetric("pollLatencyMs", lastPollRttMs);
         consecutiveErrors = 0;
 
         const motionApi = window.ResearchDeskMotion || {};
@@ -3502,7 +3507,7 @@ document.addEventListener("DOMContentLoaded", () => {
           return;
         } else {
           setButtonState("running");
-          if (polls % 2 === 0) {
+          if (polls % 10 === 0) {
             updateGeminiUsageBadge();
           }
         }
@@ -3526,9 +3531,12 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       if (isCurrent(ctx)) {
+        const adaptiveDelay = lastPollRttMs > 320
+          ? Math.min(1100, Math.max(720, Math.round(lastPollRttMs * 1.05)))
+          : 450;
         const delay = consecutiveErrors > 0
           ? Math.min(1000 * Math.pow(1.5, consecutiveErrors), 5000)
-          : (terminalGracePolls > 0 ? 150 : 450);
+          : (terminalGracePolls > 0 ? 180 : adaptiveDelay);
         activePollTimeout = setTimeout(pollStep, delay);
       }
     }
@@ -7989,7 +7997,45 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
-  // ==================== 8. PDF UPLOAD ====================
+  // ==================== 8. PDF UPLOAD (REAL-TIME % PROGRESS + ZERO-LATENCY LOCAL PDF CACHE) ====================
+  function formatUploadBytes(bytes) {
+    const b = Math.max(0, Number(bytes) || 0);
+    if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+    if (b >= 1024) return `${Math.round(b / 1024)} KB`;
+    return `${b} B`;
+  }
+
+  function updateUploadProgressUi({ visible = false, fileName = "", percent = 0, stage = "", stateClass = "" } = {}) {
+    const dockBanner = document.getElementById("uploadProgressBanner");
+    const dockName = document.getElementById("uploadProgressName");
+    const dockPct = document.getElementById("uploadProgressPct");
+    const dockFill = document.getElementById("uploadProgressFill");
+    const dockStage = document.getElementById("uploadProgressStage");
+
+    const sideBanner = document.getElementById("sidebarUploadProgress");
+    const sideName = document.getElementById("sidebarUploadName");
+    const sidePct = document.getElementById("sidebarUploadPct");
+    const sideFill = document.getElementById("sidebarUploadFill");
+    const sideStage = document.getElementById("sidebarUploadStage");
+
+    const clamped = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
+    for (const banner of [dockBanner, sideBanner]) {
+      if (!banner) continue;
+      banner.hidden = !visible;
+      banner.classList.remove("is-done", "is-error");
+      if (stateClass) banner.classList.add(stateClass);
+    }
+    if (!visible) return;
+    if (dockName && fileName) dockName.textContent = fileName;
+    if (sideName && fileName) sideName.textContent = fileName;
+    if (dockPct) dockPct.textContent = `${clamped}%`;
+    if (sidePct) sidePct.textContent = `${clamped}%`;
+    if (dockFill) dockFill.style.width = `${clamped}%`;
+    if (sideFill) sideFill.style.width = `${clamped}%`;
+    if (dockStage && stage) dockStage.textContent = stage;
+    if (sideStage && stage) sideStage.textContent = stage;
+  }
+
   if (uploadPdfBtn && pdfFileInput) {
     uploadPdfBtn.addEventListener("click", () => {
       pdfFileInput.click();
@@ -8000,50 +8046,216 @@ document.addEventListener("DOMContentLoaded", () => {
       if (!file) return;
 
       const originalBtnHtml = uploadPdfBtn.innerHTML;
-      uploadPdfBtn.innerHTML = `
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" class="animate-spin"><circle cx="12" cy="12" r="10"></circle></svg>
-      `;
-      uploadPdfBtn.style.opacity = "0.7";
+      const clientUploadId = `upl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      const displayTitle = `${file.name} (${formatUploadBytes(file.size)})`;
+      let displayedPct = 1;
+      let uploadPollTimer = null;
+      let hideBannerTimer = null;
 
+      const setBtnPct = (pct) => {
+        const p = Math.max(0, Math.min(100, Math.round(pct)));
+        uploadPdfBtn.classList.add("is-uploading");
+        uploadPdfBtn.innerHTML = `
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" class="animate-spin"><circle cx="12" cy="12" r="9" stroke-dasharray="42" stroke-dashoffset="12"></circle></svg>
+          <span>${p}%</span>
+        `;
+      };
+
+      if (document.body) document.body.classList.add("rd-busy-upload");
       uploadPdfBtn.disabled = true;
+      setBtnPct(1);
+      updateUploadProgressUi({
+        visible: true,
+        fileName: displayTitle,
+        percent: 1,
+        stage: "Đang khởi tạo kết nối tải tệp...",
+      });
+
+      // Pre-parse local PDF bytes in browser memory while network upload runs so viewing is 0ms after upload!
+      const isPdfFile = /\.pdf$/i.test(file.name || "") || file.type === "application/pdf";
+      const localPdfPromise = (isPdfFile && typeof window.pdfjsLib !== "undefined" && typeof file.arrayBuffer === "function")
+        ? (async () => {
+            try {
+              window.pdfjsLib.GlobalWorkerOptions.workerSrc = "assets/vendor/pdf.worker.min.js";
+              const buf = await file.arrayBuffer();
+              const task = window.pdfjsLib.getDocument({ data: new Uint8Array(buf) });
+              return await task.promise;
+            } catch (_) {
+              return null;
+            }
+          })()
+        : Promise.resolve(null);
+
+      const startBackendIndexingPoll = () => {
+        if (uploadPollTimer) return;
+        uploadPollTimer = setInterval(async () => {
+          try {
+            const stRes = await fetch(`/api/uploads/${encodeURIComponent(clientUploadId)}`, {
+              headers: getApiHeaders(),
+            });
+            if (stRes.ok) {
+              const st = await stRes.json();
+              const srvPct = Number(st?.percent || 0);
+              if (srvPct > displayedPct && srvPct < 100) {
+                displayedPct = srvPct;
+              } else if (displayedPct < 95) {
+                displayedPct = Math.min(95, displayedPct + 2);
+              }
+              const stageText = st?.stage_label || (
+                st?.status === "persisting"
+                  ? "Đang lưu chỉ mục tài liệu..."
+                  : "Đang bóc tách bố cục, bảng biểu & lập chỉ mục PDF..."
+              );
+              setBtnPct(displayedPct);
+              updateUploadProgressUi({
+                visible: true,
+                fileName: displayTitle,
+                percent: displayedPct,
+                stage: stageText,
+              });
+            }
+          } catch (_) {
+            if (displayedPct < 94) {
+              displayedPct = Math.min(94, displayedPct + 1);
+              setBtnPct(displayedPct);
+              updateUploadProgressUi({
+                visible: true,
+                fileName: displayTitle,
+                percent: displayedPct,
+                stage: "Đang phân tích cấu trúc & lập chỉ mục PDF trên máy chủ...",
+              });
+            }
+          }
+        }, 550);
+      };
 
       try {
-        const formData = new FormData();
-        formData.append("file", file);
+        const data = await new Promise((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open("POST", `/api/documents/upload?upload_id=${encodeURIComponent(clientUploadId)}`, true);
+          xhr.withCredentials = true;
+          const hdrs = getApiHeaders();
+          Object.entries(hdrs || {}).forEach(([k, v]) => {
+            if (v !== undefined && v !== null && k.toLowerCase() !== "content-type") {
+              xhr.setRequestHeader(k, String(v));
+            }
+          });
 
-        const res = await fetch("/api/documents/upload", {
-          method: "POST",
-          headers: getApiHeaders(),
-          body: formData,
+          xhr.upload.onprogress = (ev) => {
+            if (ev.lengthComputable && ev.total > 0) {
+              const ratio = Math.min(1, Math.max(0, ev.loaded / ev.total));
+              // Network upload covers 1% -> 56%; server hashing/PyMuPDF indexing covers 57% -> 100%
+              const mapped = Math.max(displayedPct, Math.min(56, Math.max(2, Math.round(ratio * 56))));
+              displayedPct = mapped;
+              setBtnPct(displayedPct);
+              const stageMsg = ratio < 1
+                ? `Đang tải tệp lên máy chủ (${formatUploadBytes(ev.loaded)} / ${formatUploadBytes(ev.total)})...`
+                : "Đã truyền xong tệp · Đang phân tích & lập chỉ mục PDF...";
+              updateUploadProgressUi({
+                visible: true,
+                fileName: displayTitle,
+                percent: displayedPct,
+                stage: stageMsg,
+              });
+              if (ratio >= 0.99) startBackendIndexingPoll();
+            }
+          };
+
+          xhr.upload.onload = () => {
+            if (displayedPct < 58) displayedPct = 58;
+            setBtnPct(displayedPct);
+            updateUploadProgressUi({
+              visible: true,
+              fileName: displayTitle,
+              percent: displayedPct,
+              stage: "Đang bóc tách bố cục, bảng biểu & công thức PDF...",
+            });
+            startBackendIndexingPoll();
+          };
+
+          xhr.onerror = () => reject(new Error("Mất kết nối mạng khi tải tệp lên."));
+          xhr.onabort = () => reject(new Error("Đã hủy tải tệp lên."));
+          xhr.onload = () => {
+            let parsed = null;
+            try { parsed = JSON.parse(xhr.responseText || "{}"); } catch (_) {}
+            if (xhr.status >= 200 && xhr.status < 300 && parsed) {
+              resolve(parsed);
+            } else {
+              const detail = (parsed && parsed.detail) ? parsed.detail : `HTTP ${xhr.status}`;
+              reject(new Error(detail));
+            }
+          };
+
+          const formData = new FormData();
+          formData.append("file", file);
+          xhr.send(formData);
         });
 
-        if (!res.ok) {
-          let detail = `HTTP ${res.status}`;
-          try {
-            const errJson = await res.json();
-            if (errJson && errJson.detail) detail = errJson.detail;
-          } catch (_) {}
-          throw new Error(detail);
+        if (uploadPollTimer) {
+          clearInterval(uploadPollTimer);
+          uploadPollTimer = null;
         }
-        const data = await res.json();
-        
-        await loadDocuments();
-        
+
+        setBtnPct(100);
+        updateUploadProgressUi({
+          visible: true,
+          fileName: displayTitle,
+          percent: 100,
+          stage: "100% • Đã tải lên & lập chỉ mục thành công!",
+          stateClass: "is-done",
+        });
+
+        const [localPdfDoc] = await Promise.all([
+          localPdfPromise,
+          loadDocuments(),
+        ]);
+
         if (data.document && data.document.id) {
-          state.selectedDocId = data.document.id;
-          state.checkedDocIds.add(data.document.id);
-          activeDocName.textContent = data.document.name;
+          const uploadedId = data.document.id;
+          const uploadedSha = data.sha256 || data.document.document_sha256 || data.document.sha256 || null;
+          if (localPdfDoc) {
+            const canonicalUrl = documentFileUrl(uploadedId, uploadedSha);
+            cachePdfDocument(canonicalUrl, localPdfDoc);
+          }
+          state.selectedDocId = uploadedId;
+          state.checkedDocIds.add(uploadedId);
+          if (activeDocName) activeDocName.textContent = data.document.name;
           renderDocuments();
+          viewDocumentInSidecar(uploadedId, { preserveTab: false, openIfCollapsed: true, pageNo: 1 }).catch(() => {});
           showToast(`Đã tải lên "${data.document.name}"`, "success");
         }
+        hideBannerTimer = setTimeout(() => {
+          updateUploadProgressUi({ visible: false });
+        }, 2200);
       } catch (err) {
+        if (uploadPollTimer) {
+          clearInterval(uploadPollTimer);
+          uploadPollTimer = null;
+        }
         console.error("PDF Upload Error:", err);
+        updateUploadProgressUi({
+          visible: true,
+          fileName: displayTitle,
+          percent: displayedPct,
+          stage: "Lỗi tải lên: " + err.message,
+          stateClass: "is-error",
+        });
+        hideBannerTimer = setTimeout(() => {
+          updateUploadProgressUi({ visible: false });
+        }, 4200);
         showToast("Lỗi khi tải tệp lên: " + err.message, "error", 3600);
       } finally {
+        if (uploadPollTimer) {
+          clearInterval(uploadPollTimer);
+          uploadPollTimer = null;
+        }
+        if (document.body) document.body.classList.remove("rd-busy-upload");
+        uploadPdfBtn.classList.remove("is-uploading");
         uploadPdfBtn.innerHTML = originalBtnHtml;
         uploadPdfBtn.style.opacity = "1";
         uploadPdfBtn.disabled = false;
         pdfFileInput.value = "";
+        void hideBannerTimer;
       }
     });
   }
