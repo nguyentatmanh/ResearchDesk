@@ -1209,6 +1209,9 @@
       dockAnimatedRuns: new Set(),
       dockManualScroll: false,
       activityPinnedBottom: true,
+      liveClockTimer: null,
+      liveWallRunId: null,
+      liveWallStartMs: 0,
     };
 
     function getEls() {
@@ -1482,6 +1485,96 @@
       }
     }
 
+    function stopLiveClockTimer() {
+      if (state.liveClockTimer !== null) {
+        try { clearInterval(state.liveClockTimer); } catch (_) {}
+        state.liveClockTimer = null;
+      }
+    }
+
+    function resolveLiveStartMs(frame) {
+      const parse = globalScope.ResearchDeskMotionPlayback?.parseReliableEpochMs;
+      const firstEvMs = typeof parse === "function" ? parse(frame?.events?.[0]) : null;
+      const nowMs = Date.now();
+      if (Number.isFinite(firstEvMs) && firstEvMs > 0 && firstEvMs <= nowMs + 10000) {
+        return firstEvMs;
+      }
+      if (state.liveWallStartMs > 0) return state.liveWallStartMs;
+      return nowMs;
+    }
+
+    function computeLiveClockDisplay(frame, pbState, idx, total) {
+      const pbClock = formatSyncedClock(frame, pbState, idx, total);
+      if (frame?.isLive && frame?.runId && state.mounted) {
+        const startMs = resolveLiveStartMs(frame);
+        const liveElapsedSec = Math.max(0, (Date.now() - startMs) / 1000);
+        const parse = globalScope.ResearchDeskMotionPlayback?.parseReliableEpochMs;
+        const tEnd = typeof parse === "function" && total > 0 ? parse(frame?.events?.[total - 1]) : null;
+        const maxEventSec = (Number.isFinite(tEnd) && tEnd >= startMs) ? (tEnd - startMs) / 1000 : 0;
+        const totalSec = Math.max(liveElapsedSec, maxEventSec);
+        let curSec = totalSec;
+        if (!frame.isFollowingLive && typeof parse === "function" && total > 0) {
+          const tCur = parse(frame?.events?.[Math.min(total - 1, Math.max(0, idx))]);
+          if (Number.isFinite(tCur) && tCur >= startMs) {
+            curSec = Math.min(totalSec, (tCur - startMs) / 1000);
+          }
+        }
+        const stepPrefix = total > 0 ? `Bước ${Math.min(total, idx + 1)}/${total} · ` : "";
+        return {
+          text: `${mmss(curSec)} / ${mmss(totalSec)}`,
+          title: `${stepPrefix}${curSec.toFixed(1)}s / ${totalSec.toFixed(1)}s`,
+          liveSec: totalSec,
+        };
+      }
+      const time = pbClock.match(/([\d.]+)s \/ ([\d.]+)s/);
+      return {
+        text: time ? mmss(+time[1]) + " / " + mmss(+time[2]) : pbClock,
+        title: pbClock,
+        liveSec: null,
+      };
+    }
+
+    function tickLiveClockDom() {
+      if (!state.mounted || !state.lastFrame || !state.lastFrame.isLive || !state.lastFrame.runId) {
+        stopLiveClockTimer();
+        return;
+      }
+      const frame = state.lastFrame;
+      const els = getEls();
+      const total = Math.max(0, Number(frame?.allEventCount ?? frame?.stepCount ?? 0));
+      const idx = Math.max(0, Number(frame?.playhead ?? frame?.stepIndex ?? 0));
+      const pbState = playback && typeof playback.getState === "function" ? playback.getState() : null;
+      const clk = computeLiveClockDisplay(frame, pbState, idx, total);
+      if (els.playerClock) {
+        els.playerClock.textContent = clk.text;
+        els.playerClock.title = clk.title;
+      }
+      if (els.statusChip && !frame.awaitingFinalMotion && !frame.hasHistoryGap && clk.liveSec !== null) {
+        els.statusChip.textContent = `Đang chạy • ${mmss(clk.liveSec)}`;
+      }
+      if (frame.isFollowingLive && clk.liveSec !== null && els.inspectorBody && typeof els.inspectorBody.querySelector === "function") {
+        const curSeq = els.inspectorBody.querySelector(".rdm-activity-row.is-current .rdm-act-seq");
+        if (curSeq) curSeq.textContent = mmss(clk.liveSec);
+      }
+    }
+
+    function syncLiveClockTimer(frame) {
+      if (!state.mounted || !frame || !frame.isLive || !frame.runId || typeof setInterval !== "function") {
+        stopLiveClockTimer();
+        return;
+      }
+      const runKey = String(frame.runId);
+      if (state.liveWallRunId !== runKey) {
+        state.liveWallRunId = runKey;
+        state.liveWallStartMs = Date.now();
+      }
+      if (state.liveClockTimer === null) {
+        const t = setInterval(tickLiveClockDom, 250);
+        if (t && typeof t.unref === "function") t.unref();
+        state.liveClockTimer = t;
+      }
+    }
+
     function renderPlayer(frame, pbState = null) {
       const els = getEls();
       const total = Math.max(0, Number(frame?.allEventCount ?? frame?.stepCount ?? 0));
@@ -1497,10 +1590,9 @@
         els.playerNextBtn.disabled = idx >= total - 1;
       }
       if (els.playerClock) {
-        const pbClock = formatSyncedClock(frame, pbState, idx, total);
-        const time = pbClock.match(/([\d.]+)s \/ ([\d.]+)s/);
-        els.playerClock.textContent = time ? mmss(+time[1]) + " / " + mmss(+time[2]) : pbClock;
-        els.playerClock.title = pbClock;
+        const clk = computeLiveClockDisplay(frame, pbState, idx, total);
+        els.playerClock.textContent = clk.text;
+        els.playerClock.title = clk.title;
       }
       if (els.playerPlayBtn) {
         const playing = Boolean(pbState?.isPlaying || (frame.isLive && frame.isFollowingLive));
@@ -2144,7 +2236,9 @@
       }
       renderInspector(frame);
       syncWriterDock(frame);
+      syncLiveClockTimer(frame);
       renderPlayer(frame, playback && typeof playback.getState === "function" ? playback.getState() : null);
+      if (frame.isLive && state.mounted) tickLiveClockDom();
     }
 
     function mount() {
@@ -2369,6 +2463,7 @@
     function unmount() {
       if (!state.mounted) return;
       state.mounted = false;
+      stopLiveClockTimer();
       stopWriterTypewriter(false);
       stopDockTypewriter(false);
       state.reportSignature = null;
