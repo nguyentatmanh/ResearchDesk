@@ -504,7 +504,9 @@ class UnifiedLLMClient:
         if is_modal_serverless_url(getattr(self.settings, "REMOTE_INFERENCE_URL", "")):
             cold_cap = max(90.0, float(getattr(self.settings, "MODAL_COLD_START_TIMEOUT_S", 120) or 120))
             if clean_ep in {"generate", "api/generate", "api/summarize/generator", "api/summarize/critic", "api/writer"}:
-                return max(configured, cold_cap, 150.0)
+                return max(configured, cold_cap, 210.0)
+            if clean_ep == "api/embed":
+                return max(configured, cold_cap, 180.0)
             return max(configured, cold_cap)
         return min(configured, default_ep)
 
@@ -1161,7 +1163,8 @@ class UnifiedLLMClient:
           3. /v1/chat/completions (vLLM Dual T4 server for Qwen3-32B-AWQ / QwQ-32B-AWQ)
         """
         base_url = self.settings.REMOTE_INFERENCE_URL.rstrip("/")
-        timeout = max(30.0, float(self.settings.REMOTE_TIMEOUT_SECONDS or 90.0))
+        ep_key = "generate" if task == "generate" else f"api/{str(task).lstrip('/')}"
+        timeout = max(30.0, self._endpoint_timeout(ep_key, None))
 
         # Circuit Breaker: Fail fast in 0.001s if remote recently timed out
         now = time.time()
@@ -1268,6 +1271,18 @@ class UnifiedLLMClient:
         return self._offline_extractive_fallback(prompt, json_mode)
 
     def _offline_extractive_fallback(self, prompt: str, json_mode: bool) -> str:
+        raw_json = self._offline_extractive_fallback_json(prompt)
+        if json_mode:
+            return raw_json
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict) and isinstance(parsed.get("answer"), str):
+                return parsed["answer"]
+        except Exception:
+            pass
+        return raw_json
+
+    def _offline_extractive_fallback_json(self, prompt: str) -> str:
         """Context-aware dynamic offline fallback when API keys are unreachable or local mode.
         Produces clean, truthful, academic summaries and handles negative/unanswered quantitative queries.
         """

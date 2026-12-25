@@ -114,3 +114,71 @@ def test_related_text_answer_attaches_only_an_illustration_supported_by_its_sour
     assert trace[0]["figures"][0]["page_no"] == 1
     state["evidence_spans"] = [{**span, "doc_id": "other"}]
     assert attach_answer_figures(state, {}) == {}
+
+
+def test_vietnamese_image_processing_queries_do_not_false_trigger_figure_qa(monkeypatch):
+    from core.config import settings as global_settings
+    from core.figure_qa import draft_visual_answer
+    from utils.llm_client import llm_client
+
+    catalog = [
+        {
+            "figure_id": "fig-p3-5",
+            "doc_id": "solar_uav_2025",
+            "label": "Hình 5",
+            "page_no": 3,
+            "caption": "Hình 5. UAV DJI Phantom 4 RTK bay ở độ cao 25 m và góc chụp gần vuông góc (≈90°).",
+            "embedded_text": "",
+            "kind": "image",
+        }
+    ]
+    non_visual_vi = [
+        "Dữ liệu ảnh được thu thập bằng loại UAV nào, cảm biến gì, bay ở độ cao và góc chụp bao nhiêu?",
+        "Thuật toán cắt chiết tự động tấm pin gồm những bước xử lý ảnh nào và đạt độ chính xác bao nhiêu khi kiểm tra thủ công?",
+        "Phương pháp tiền xử lý hình ảnh này gồm những bước nào?",
+    ]
+    for q in non_visual_vi:
+        assert _select(q, catalog)["explicit"] is False, f"False visual trigger on: {q}"
+
+    assert _select("Ảnh y khoa nào có vùng tổn thương lớn hơn?", catalog)["explicit"] is True
+    assert _select("Trong Hình 5, UAV nào được minh họa?", catalog)["explicit"] is True
+
+    # Offline prose fallback (`json_mode=False`) must never return raw JSON or overwrite verified figure text
+    raw_prose = llm_client._offline_extractive_fallback("Câu hỏi: Test?", json_mode=False)
+    assert not raw_prose.lstrip().startswith("{")
+    raw_json = llm_client._offline_extractive_fallback("Câu hỏi: Test?", json_mode=True)
+    assert raw_json.lstrip().startswith("{")
+
+    seen_modes = []
+
+    def fake_generate(*args, **kwargs):
+        seen_modes.append(global_settings.get_inference_mode("summarizer"))
+        return llm_client._offline_extractive_fallback("Câu hỏi: Test?", json_mode=False)
+
+    monkeypatch.setattr(llm_client, "generate", fake_generate)
+    monkeypatch.setattr(global_settings, "REMOTE_INFERENCE_URL", "https://example--gw.modal.run")
+    state = {
+        "query": "Xem Hình 5 trang 3",
+        "source_units": [
+            {
+                "id": "fig-p3-5:caption",
+                "figure_id": "fig-p3-5",
+                "doc_id": "solar_uav_2025",
+                "page_no": 3,
+                "text": "Hình 5. UAV DJI Phantom 4 RTK bay ở độ cao 25 m.",
+                "bbox": [10, 10, 100, 100],
+            }
+        ],
+        "document_schema": {
+            "figure_evidence": {
+                "explicit": True,
+                "status": "matched",
+                "figures": catalog,
+            }
+        },
+    }
+    draft = draft_visual_answer(state, mode="hybrid")
+    assert seen_modes == ["hybrid"]
+    assert "DJI Phantom 4 RTK" in draft["answer"]
+    assert "approved_claim_ids" not in draft["answer"]
+

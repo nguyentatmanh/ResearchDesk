@@ -12,7 +12,7 @@ from core.claim_semantics import (
     extract_directed_entity_pairs,
     extract_entity_quantity_bindings,
 )
-from core.config import get_run_settings
+from core.config import agent_inference_mode, get_run_settings
 from core.figure_reader import (
     _resolve_vision_provider,
     read_figure,
@@ -44,12 +44,24 @@ _VISUAL_UNAMBIGUOUS = re.compile(
 # NEVER when `ảnh`/`image` merely appears inside an arbitrary domain noun phrase (e.g., medical imaging,
 # electron microscopy images, thermal infrared images, astronomical spectroscopy images, X-ray datasets).
 _VI_VISUAL_VERB_ANCHOR = re.compile(
-    r"\b(?:xem|hiển\s+thị|cho\s+xem|trích\s+xuất|mô\s+tả|nhìn\s+vào|quan\s+sát|phóng\s+to|cắt)"
+    r"\b(?:xem|hiển\s+thị|cho\s+xem|trích\s+xuất|mô\s+tả|nhìn\s+vào|quan\s+sát|phóng\s+to)"
     r"(?:\s+(?:lại|kỹ|rõ|thử|các|những|tấm|bức))?\s+(?:hình\s+)?ảnh\b(?!\s+hưởng)"
 )
+# Strip grammatical process/container complements where `ảnh` is the object of an action or dataset noun
+# (e.g. "xử lý ảnh nào", "dữ liệu ảnh ... nào", "tập ảnh này") rather than the head referential figure.
+_VI_NON_REFERENTIAL_IMAGE_COMPLEMENT = re.compile(
+    r"\b(?:tiền\s+xử\s+lý|xử\s+lý|phân\s+loại|phân\s+tích|phân\s+đoạn|nhận\s+diện|nhận\s+dạng|"
+    r"sàng\s+lọc|thu\s+thập|cắt\s+chiết|cắt\s+tách|tăng\s+cường|chuẩn\s+hóa|khôi\s+phục|chẩn\s+đoán|"
+    r"dữ\s+liệu|tập|bộ|nguồn|chất\s+lượng|kích\s+thước|độ\s+phân\s+giải|số\s+lượng|tổng\s+số)"
+    r"\s+(?:hình\s+)?ảnh\b"
+)
+_VI_CLAUSE_BOUNDARY_TOKEN = (
+    r"(?:được|bị|là|có|gồm|dùng|bằng|với|trong|trên|của|cho|về|từ|để|khi|theo|đạt|giúp|làm|thu|bay)"
+)
 _VI_IMAGE_DEICTIC_ANCHOR = re.compile(
-    r"\b(?:hình\s+)?ảnh\b(?!\s+hưởng)(?:\s+[^\s,.;:?!]+){0,6}\s+"
-    r"(?:này|đó|kia|nào|minh\s+họa|số\s*\d+|(?:ở\s+)?trang\s+\d+)\b"
+    r"\b(?:hình\s+)?ảnh\b(?!\s+hưởng)"
+    rf"(?:\s+(?!{_VI_CLAUSE_BOUNDARY_TOKEN}\b)[^\s,.;:?!]+){{0,6}}\s+"
+    r"(?:này|đó|kia|nào|minh\s+họa|số\s*\d+|(?:(?:ở|tại|trên)\s+)?trang\s+\d+)\b"
 )
 _EN_VISUAL_IMAGE_ANCHOR = re.compile(
     r"\b(?:show|display|describe|inspect|crop|extract|view|zoom(?:\s+in\s+on)?|look\s+at)"
@@ -103,7 +115,8 @@ def _select(query: str, catalog: list[dict], *, planner_requires_figure: bool | 
     numbers = list(dict.fromkeys(numbers))
 
     q_cf = (query or "").casefold()
-    anchored_image_vi = bool(_VI_VISUAL_VERB_ANCHOR.search(q_cf) or _VI_IMAGE_DEICTIC_ANCHOR.search(q_cf))
+    q_cf_deictic = _VI_NON_REFERENTIAL_IMAGE_COMPLEMENT.sub(" ", q_cf)
+    anchored_image_vi = bool(_VI_VISUAL_VERB_ANCHOR.search(q_cf) or _VI_IMAGE_DEICTIC_ANCHOR.search(q_cf_deictic))
     anchored_image_en = bool(_EN_VISUAL_IMAGE_ANCHOR.search(normalized))
     has_unambiguous_visual = bool(_VISUAL_UNAMBIGUOUS.search(visual_query))
     structural_explicit = bool(numbers or anchored_image_vi or anchored_image_en or has_unambiguous_visual)
@@ -654,7 +667,7 @@ def _synthesize_natural_visual_answer(
     Returns empty string in offline/CPU-only modes so deterministic fallback runs untouched.
     """
     from agents.agent5_writer.components.report_builder import citation_target_key
-    from core.config import get_run_settings
+    from core.config import agent_inference_mode, get_run_settings
     from utils.language import detect_language, normalize_language_code
     from utils.llm_client import llm_client
 
@@ -744,15 +757,23 @@ def _synthesize_natural_visual_answer(
             prompt += "\n\n[Cảnh báo đối chiếu số liệu]:\n" + "\n".join(cross_check_notes)
 
     try:
-        raw = llm_client.generate(
-            prompt=prompt,
-            system_instruction=system_instruction,
-            temperature=0.0,
-            max_tokens=1400,
-            json_mode=False,
-            agent="summarizer",
-        )
-        cleaned = re.sub(r"^```(?:markdown|md|text)?\s*|\s*```$", "", (raw or "").strip(), flags=re.I).strip()
+        with agent_inference_mode(target_mode):
+            raw = llm_client.generate(
+                prompt=prompt,
+                system_instruction=system_instruction,
+                temperature=0.0,
+                max_tokens=1400,
+                json_mode=False,
+                agent="summarizer",
+            )
+        cleaned = re.sub(r"^```(?:markdown|md|text|json)?\s*|\s*```$", "", (raw or "").strip(), flags=re.I).strip()
+        if cleaned.startswith("{") and ("approved_claim_ids" in cleaned or '"answer"' in cleaned):
+            return ""
+        if (source_lines or visual_lines) and (
+            "Không tìm thấy dữ liệu liên quan đến câu hỏi" in cleaned
+            or "Tài liệu đã chọn không chứa nội dung trả lời" in cleaned
+        ):
+            return ""
         # Strip any accidental raw citation brackets [99] that aren't in allowed ref_ids
         allowed_ids = {int(r["ref_id"]) for r in refs if isinstance(r.get("ref_id"), int)}
         cleaned = re.sub(
@@ -901,7 +922,7 @@ def draft_visual_answer(state: AgentState, mode: str | None = None) -> dict:
         blocks.append("\n\n".join(lines))
 
     # Include top retrieved body-text units ONLY on online multi-part (text + figure) queries
-    from core.config import get_run_settings as _get_settings
+    from core.config import agent_inference_mode, get_run_settings as _get_settings
 
     _eff_mode = (mode or _get_settings().get_inference_mode("summarizer") or "").lower()
     _is_online = _eff_mode not in {"", "cpu", "cpu_min", "cpu_max", "local_cpu"} and bool(
@@ -1499,7 +1520,7 @@ def _verify_figures_precision_llm(
     Strict online precision judge over shortlisted auto-attached figures.
     Returns filtered list of approved figures, or `None` when offline/unavailable (caller uses deterministic gate).
     """
-    from core.config import get_run_settings
+    from core.config import agent_inference_mode, get_run_settings
     from core.provider_router import is_gemini_permitted
     from utils.llm_client import llm_client
 
@@ -1701,7 +1722,7 @@ def add_vision_equation_evidence(state: AgentState, update: dict, mode: str) -> 
     `SourceUnit`s so broken PyMuPDF math glyphs (missing \\sum, \\prod, fraction bars) never
     corrupt mathematical answers. Strictly a no-op in local-only/offline modes.
     """
-    from core.config import get_run_settings
+    from core.config import agent_inference_mode, get_run_settings
 
     query = str(state.get("query") or "")
     if not is_math_equation_query(query):
@@ -1925,7 +1946,7 @@ def add_vision_scanned_page_evidence(state: AgentState, update: dict, mode: str)
     and in offline/local-only modes.
     """
     from agents.agent1_retrieval.tools.semantic_pipeline import extract_explicit_page_targets
-    from core.config import get_run_settings
+    from core.config import agent_inference_mode, get_run_settings
 
     if _resolve_vision_provider(get_run_settings().FIGURE_VISION_PROVIDER, mode) != "gemini":
         return update
