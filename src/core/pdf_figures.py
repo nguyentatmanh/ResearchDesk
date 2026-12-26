@@ -18,6 +18,14 @@ _CAPTION = re.compile(
     r"^\s*(?P<label>(?:fig(?:ure)?\.?|hình(?:\s+vẽ)?|biểu\s+đồ|sơ\s+đồ)"
     r"\s*(?:[A-Z]?\d+(?:[.-]\d+)*[a-z]?|[IVX]+))(?=\s|[:.()\-–—]|$)", re.I,
 )
+_CAPTION_BODY_PROSE_RE = re.compile(
+    r"^\s*(?:fig(?:ure)?\.?|hình(?:\s+vẽ)?|biểu\s+đồ|sơ\s+đồ)"
+    r"\s*(?:[A-Z]?\d+(?:[.-]\d+)*[a-z]?|[IVX]+)(?:\s*\([a-z0-9]+\))?"
+    r"\s+(?:shows?|presents?|illustrates?|depicts?|demonstrates?|compares?|displays?|"
+    r"summarizes?|indicates?|implies?|reports?|lists?|provides?|describes?|contains?|"
+    r"reveals?|highlights?|confirms?|explains?|is|are|was|were|can|also)\b",
+    re.I,
+)
 _FIGURE_ID = re.compile(r"fig-[0-9a-f]{24}-p([1-9]\d*)-f[1-9]\d*")
 
 
@@ -107,14 +115,18 @@ def _closest_caption(box, captions):
             continue
         below = location.y0 - box.y1
         above = box.y0 - location.y1
-        if below >= -3:
-            distance = max(0, below)
-        elif above >= -3:
-            distance = max(0, above) + 12  # scholarly captions are usually below the figure
+        if -3 <= below <= 65:
+            # Scholarly figure captions sit below their figure; in vertically stacked figures,
+            # never let the previous figure's bottom caption (sitting <2pt above this box) steal this figure.
+            key = (0, max(0.0, below))
+        elif -3 <= above <= 65:
+            key = (1, max(0.0, above))
+        elif 65 < below <= 78:
+            key = (2, below)
         else:
             continue
-        if distance <= 78 and (best is None or distance < best[0]):
-            best = distance, index
+        if best is None or key < best[0]:
+            best = key, index
     return best[1] if best is not None else None
 
 
@@ -243,7 +255,11 @@ def _page_figures(page, *, doc_sha256: str = "", page_no: int = 0):
                         ocr_blocks.append((r, t))
             if ocr_blocks:
                 blocks = ocr_blocks
-    captions = [(rect, text, match["label"]) for rect, text in blocks if (match := _CAPTION.match(text))]
+    captions = [
+        (rect, text, match["label"])
+        for rect, text in blocks
+        if (match := _CAPTION.match(text)) and not _CAPTION_BODY_PROSE_RE.match(text)
+    ]
     regions = []
     full_images = []
     for image in page.get_image_info():

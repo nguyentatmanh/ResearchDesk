@@ -14,6 +14,7 @@ from core.claim_semantics import (
 )
 from core.config import agent_inference_mode, get_run_settings
 from core.figure_reader import (
+    _recognize,
     _resolve_vision_provider,
     read_figure,
     read_page_equations_latex,
@@ -36,9 +37,30 @@ _FIG_NUM = r"[a-z]?\d+(?:[.-]\d+)*(?:[a-z])?"
 _NUMBERED = re.compile(rf"\b(?:fig(?:ure)?s?\.?|hinh|bieu do|so do)\s*(?:so\s*)?({_FIG_NUM})\b")
 _VISUAL_UNAMBIGUOUS = re.compile(
     r"\b(?:figures?|fig\.|plots?|charts?|diagrams?|graphs?|photographs?|"
+    r"heatmaps?|confusion\s+matri(?:x|ces)|spectrograms?|scatter\s*plots?|histograms?|"
+    r"box\s*plots?|violin\s*plots?|loss\s+curves?|roc\s+curves?|pair\s*plots?|trends?\s+graphs?|"
     r"bieu do|do thi|so do|hinh|anh minh hoa|buc anh|hinh chup|"
     r"cot nao|which (?:bar|column)|tallest bar|shortest bar|truc tung|truc hoanh)\b"
 )
+_IDENTIFY_FIGURE_RE = re.compile(
+    r"\b(?:which\s+(?:figure|fig\.?|plot|chart|graph|panel)|what\s+figure\s+number|"
+    r"hinh\s+nao|bieu\s+do\s+nao|so\s+do\s+nao)\b"
+)
+_VISUAL_TYPE_TERMS = frozenset({
+    "heatmap", "confusion", "matrix", "spectrogram", "scatter", "histogram", "boxplot",
+    "curve", "loss", "pair", "trend", "workflow", "architecture", "pipeline", "actual",
+    "predict", "combined", "sensitivity", "training", "validation", "test", "fnn", "gan",
+    "copula", "bootstrapping", "multivariate", "circumplex", "mel", "transition",
+})
+_FLOWCHART_CAPTION_TERMS = frozenset({"workflow", "architecture", "pipeline", "overview", "framework"})
+_FLOWCHART_QUERY_TERMS = frozenset({
+    "workflow", "architecture", "pipeline", "diagram", "flowchart", "module", "component",
+    "encoder", "decoder", "branch", "layer", "block", "stage", "verifier", "overview", "framework",
+})
+_PLOT_QUERY_TERMS = frozenset({
+    "heatmap", "plot", "curve", "actual", "predict", "dashed", "axis", "axes", "legend",
+    "confusion", "matrix", "spectrogram", "scatter", "histogram", "pair", "trend",
+})
 # Pure grammatical (domain-agnostic) visual anchoring for the ambiguous nouns `ảnh` (VI) and `image`/`picture` (EN):
 # triggers ONLY when anchored by a visual inspection verb or a deictic demonstrative / page-or-figure locator,
 # NEVER when `ảnh`/`image` merely appears inside an arbitrary domain noun phrase (e.g., medical imaging,
@@ -78,16 +100,84 @@ _GENERIC = set("""
 """.split())
 
 
+def _stem_word(word: str) -> str:
+    if len(word) < 5:
+        return word
+    if word.endswith("matrices"):
+        return word[:-8] + "matrix"
+    if word.endswith("ations"):
+        return word[:-6]
+    if word.endswith("tions"):
+        return word[:-4]
+    if word.endswith("tion"):
+        return word[:-3]
+    if word.endswith("ies"):
+        return word[:-3] + "y"
+    if word.endswith("ing") and len(word) >= 6:
+        return word[:-3]
+    if word.endswith("ed") and len(word) >= 5:
+        return word[:-2]
+    if word.endswith("es") and len(word) >= 6 and word[-3] in "sxzho":
+        return word[:-2]
+    if word.endswith("s") and not word.endswith("ss"):
+        return word[:-1]
+    return word
+
+
 def _tokens(text: str) -> set[str]:
     folded = _fold(text)
-    base = {word for word in re.findall(r"[a-z0-9]+", folded)
-            if len(word) >= 2 and not word.isdigit() and word not in _GENERIC}
+    raw_words = [
+        word for word in re.findall(r"[a-z0-9]+", folded)
+        if len(word) >= 2 and not word.isdigit() and word not in _GENERIC
+    ]
+    base = set(raw_words)
+    for word in raw_words:
+        stem = _stem_word(word)
+        if len(stem) >= 3 and stem not in _GENERIC:
+            base.add(stem)
     # Preserve single-letter math/matrix/panel identifiers (e.g. 'matrix A', 'ma tran B', '(a)')
     for m in re.finditer(r"\b(?:matrix|ma\s+tran|vector|block|khoi|nhanh)\s+([a-z])\b", folded):
         base.add(f"sym_{m.group(1)}")
     for m in re.finditer(r"(?<![a-z0-9])([A-Z])(?:\s*=|\s+and\s+[A-Z]\b)", text or ""):
         base.add(f"sym_{m.group(1).lower()}")
     return base
+
+
+def _quoted_plot_matches(query: str, ranked: list[dict]) -> list[dict]:
+    """Resolve a quoted plot title before unrelated caption keywords win."""
+    if not re.search(r"\b(?:plot|chart|graph|figure|bieu do|do thi|hinh)\b", query):
+        return []
+    # Apostrophes inside words (paper's, paper’s) are not opening quotes.
+    titles = re.findall(r"""(?<!\w)["'“‘]([^"'”’\n]{5,120})["'”’](?!\w)""", query)
+    if len(titles) != 1:
+        return []
+    words = re.findall(r"\w+", titles[0])
+    if len(words) < 3:
+        return []
+    phrase = re.compile(r"\b" + r"\W+".join(map(re.escape, words)) + r"\b")
+    matches = [f for f in ranked if any(
+        phrase.search(_fold(f.get(key) or "")) for key in ("caption", "embedded_text", "ocr_text")
+    )]
+    if matches:
+        return matches
+
+    # A raster title may be absent from every caption. Use bounded local OCR only,
+    # preferring figures sharing word stems (e.g. predicted / predictions).
+    stems = {w[:6] for w in words if len(w) >= 3}
+    def affinity(fig):
+        return len(stems & {w[:6] for w in re.findall(r"\w+", _fold(fig.get("caption") or ""))})
+
+    candidates = [f for f in ranked if f.get("source_path") and f.get("bbox")
+                  and f.get("page_no") and not f.get("ocr_text") and f.get("kind") != "scan"]
+    for fig in sorted(candidates, key=affinity, reverse=True)[:6]:
+        try:
+            png = _render_bbox_crop_png(fig["source_path"], fig["page_no"], fig["bbox"], dpi=155)
+            _, text = _recognize(png)
+        except (OSError, RuntimeError, ValueError, TypeError):
+            continue
+        if phrase.search(_fold(text)):
+            matches.append(fig)
+    return matches
 
 
 def _select(query: str, catalog: list[dict], *, planner_requires_figure: bool | None = None) -> dict:
@@ -139,6 +229,14 @@ def _select(query: str, catalog: list[dict], *, planner_requires_figure: bool | 
     terms = _tokens(query)
     translated = set().union(*(_tokens(t) for t in expand_bilingual_tokens(query, set())))
 
+    # Compute corpus-level IDF across this document's figure captions so rare distinctive visual nouns
+    # (e.g. "heatmap", "confusion", "pair") outweigh paper-wide title terms repeated across most captions.
+    n_figs = max(1, len(catalog))
+    cap_df: dict[str, int] = {}
+    for f in catalog:
+        for tok in _tokens(f.get("caption", "")):
+            cap_df[tok] = cap_df.get(tok, 0) + 1
+
     def scores(fig):
         caption = _tokens(fig.get("caption", ""))
         labels = _tokens(fig.get("embedded_text", ""))
@@ -153,8 +251,35 @@ def _select(query: str, catalog: list[dict], *, planner_requires_figure: bool | 
                 ocr_extra = set()
         all_labels = labels | ocr_extra
         title = _tokens(fig.get("doc_id", ""))
-        return (len(terms & title), 3 * len(terms & caption) + 2 * len(terms & all_labels)
-                + 2 * len(translated & caption) + len(translated & all_labels))
+        cap_overlap = terms & caption
+        # IDF-weighted caption match + strong bonus for distinctive visual-type terms (heatmap, confusion, pair, ...)
+        cap_score = sum(
+            (3.0 + (6.0 if tok in _VISUAL_TYPE_TERMS else 0.0)) * (1.0 + math.log((1.0 + n_figs) / (1.0 + cap_df.get(tok, 1))))
+            for tok in cap_overlap
+        )
+        # Keep raw visual-type cue matching even for generic words like "plot" / "graph" when distinguishing caption styles
+        raw_cap_fold = _fold(fig.get("caption", ""))
+        raw_style_bonus = sum(
+            2.5 for kw in ("plot", "heatmap", "confusion matrix", "spectrogram", "curve", "histogram", "scatter")
+            if kw in normalized and kw in raw_cap_fold
+        )
+        label_score = float(min(3, len(terms & all_labels)))
+        mismatch_penalty = (
+            -10.0
+            if (caption & _FLOWCHART_CAPTION_TERMS)
+            and bool(terms & _PLOT_QUERY_TERMS)
+            and not (terms & _FLOWCHART_QUERY_TERMS)
+            else 0.0
+        )
+        content_score = (
+            cap_score
+            + raw_style_bonus
+            + label_score
+            + 2.0 * len(translated & caption)
+            + float(min(2, len(translated & all_labels)))
+            + mismatch_penalty
+        )
+        return (len(terms & title), round(content_score, 3))
 
     ranked = sorted(catalog, key=lambda f: scores(f) if numbers else scores(f)[::-1], reverse=True)
     selected = []
@@ -171,16 +296,38 @@ def _select(query: str, catalog: list[dict], *, planner_requires_figure: bool | 
             selected.append(matches[0])
     elif explicit:
         hits = [f for f in ranked if scores(f)[1] > 0]
-        wants_multi = bool(re.search(r"\b(?:list|all|cac hinh|liet ke|nhung hinh|hinh nao|figures|charts|diagrams)\b", normalized))
-        if hits:
-            if not wants_multi and (len(hits) == 1 or scores(hits[0])[1] >= max(4, int(scores(hits[1])[1] * 1.5))):
+        is_identify_q = bool(_IDENTIFY_FIGURE_RE.search(visual_query))
+        distinct_visual_mentions = set(re.findall(
+            r"\b(?:heatmaps?|pair\s*plots?|trends?\s+graphs?|confusion\s+matri(?:x|ces)|"
+            r"spectrograms?|scatter\s*plots?|loss\s+curves?|histograms?|box\s*plots?)\b",
+            normalized,
+        ))
+        wants_multi = bool(
+            is_identify_q
+            or len(distinct_visual_mentions) >= 2
+            or re.search(r"\b(?:list|all|cac hinh|liet ke|nhung hinh|hinh nao|figures|charts|diagrams)\b", normalized)
+        )
+        title_matches = _quoted_plot_matches(normalized, ranked) if not wants_multi else []
+        if title_matches:
+            selected = title_matches
+            if len(selected) > 1:
+                status = "ambiguous"
+        elif hits:
+            unique_type_hits = []
+            if not wants_multi and len(distinct_visual_mentions) == 1:
+                vis_tok = next(iter(_tokens(next(iter(distinct_visual_mentions)))), "")
+                if vis_tok:
+                    unique_type_hits = [f for f in hits if vis_tok in _tokens(f.get("caption", ""))]
+            if len(unique_type_hits) == 1:
+                selected = unique_type_hits
+            elif not wants_multi and (len(hits) == 1 or scores(hits[0])[1] >= max(10.0, scores(hits[1])[1] * 1.5)):
                 selected = hits[:1]
             else:
-                selected = hits[:2]
+                selected = hits[:3]
         elif len(ranked) == 1:
             selected = ranked
         elif ranked and wants_multi:
-            selected = ranked[:3]
+            selected = ranked[:5 if is_identify_q else 3]
         else:
             status = "ambiguous" if ranked else "missing"
     else:
@@ -194,9 +341,10 @@ def _select(query: str, catalog: list[dict], *, planner_requires_figure: bool | 
     _sel_is_en = _detect_q_lang(query, default="vi") == "en"
     _fig_word = "figure" if _sel_is_en else "hình"
     _pg_word = "page" if _sel_is_en else "trang"
+    max_figs = 5 if (explicit and _IDENTIFY_FIGURE_RE.search(visual_query)) else 3
     return {
         "explicit": explicit, "status": status,
-        "figures": selected[:3] if status == "matched" else [],
+        "figures": selected[:max_figs] if status == "matched" else [],
         "choices": list(dict.fromkeys(f'{f.get("doc_id")} · {f.get("label") or _fig_word} · {_pg_word} {f["page_no"]}'
                                       for f in ranked))[:5] if status == "ambiguous" else [],
     }
@@ -1029,9 +1177,23 @@ def draft_visual_answer(state: AgentState, mode: str | None = None) -> dict:
                 if last_open >= 10:
                     prefix = prefix[:last_open].rstrip()
             final_answer = prefix
+    from eval.strict_metrics import is_strict_abstention
+
+    if context["status"] == "ambiguous":
+        ans_status = "CLARIFICATION_NEEDED"
+    elif context["status"] == "missing" or not context.get("figures"):
+        ans_status = "INSUFFICIENT_EVIDENCE"
+    elif synthesized and is_strict_abstention(synthesized) and not re.search(
+        r"\b(?:is|are|equals?|=|achieves?|reports?|shows?)\s+[\"'`(\[]?[A-Za-z0-9]",
+        re.sub(r"\b(?:not\s+(?:present|found|discernible|shown|available|visible)|does\s+not\s+(?:display|show|contain))\b.*", "", synthesized, flags=re.I | re.S),
+        flags=re.I,
+    ):
+        ans_status = "INSUFFICIENT_EVIDENCE"
+    else:
+        ans_status = "FIGURE_RESPONSE"
     return {
         "answer": final_answer, "claims": claims, "evidence_spans": spans,
-        "critic_action": "approve", "answer_status": "CLARIFICATION_NEEDED" if context["status"] == "ambiguous" else "FIGURE_RESPONSE",
+        "critic_action": "approve", "answer_status": ans_status,
         "reasoning_trace": [{"agent": "summarizer", "action": "summarized_figure_evidence", "natural_synthesis": bool(synthesized)}],
     }
 
