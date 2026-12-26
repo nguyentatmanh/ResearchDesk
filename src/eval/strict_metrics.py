@@ -342,8 +342,23 @@ def _normalize_doc_key(doc_id: Any) -> str:
     return key
 
 
+_INLINE_LATEX_MATH_RE = re.compile(r"\$([^$\n]+)\$")
+_DIGIT_MULT_RE = re.compile(r"(?<=\d)\s*(?:\\times|[×xX*])\s*(?=\d)")
+
+
+def _normalize_math_notation(text: str) -> str:
+    """Normalizes common LaTeX/Unicode math notations (e.g. `$(3\\times 3)$` <-> `3*3`, `\\%` <-> `%`)."""
+    s = normalize_pdf_ligatures(str(text or ""))
+    s = _INLINE_LATEX_MATH_RE.sub(r" \1 ", s)
+    s = s.replace(r"\%", "%").replace(r"\pm", "±").replace(r"\approx", "≈")
+    s = s.replace(r"\leq", "≤").replace(r"\le", "≤").replace(r"\geq", "≥").replace(r"\ge", "≥")
+    s = s.replace(r"\,", " ").replace(r"\;", " ").replace(r"\ ", " ")
+    s = _DIGIT_MULT_RE.sub("x", s)
+    return s
+
+
 def _keyword_match_variants(keyword: str) -> List[str]:
-    norm = " ".join(normalize_pdf_ligatures(str(keyword or "")).casefold().split())
+    norm = " ".join(_normalize_math_notation(keyword).casefold().split())
     if not norm:
         return []
     variants: List[str] = [norm]
@@ -383,7 +398,7 @@ def keyword_matches_text(keyword: str, text: str) -> bool:
     variants = _keyword_match_variants(keyword)
     if not variants:
         return False
-    norm_text = " ".join(normalize_pdf_ligatures(str(text or "")).casefold().split())
+    norm_text = " ".join(_normalize_math_notation(text).casefold().split())
     if not norm_text:
         return False
     for cand in variants:

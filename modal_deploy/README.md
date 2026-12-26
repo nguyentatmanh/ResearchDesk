@@ -61,6 +61,32 @@ python modal_deploy/smoke_test.py $env:REMOTE_INFERENCE_URL $env:REMOTE_INFERENC
 
 Thêm `--embedding-url $env:REMOTE_EMBEDDING_URL` để kiểm tra endpoint embedding riêng. Bỏ `--skip-generate` để thử sinh văn bản. Bài kiểm tra có thể khởi động các dịch vụ GPU.
 
+## Benchmark 60 câu qua WebApp
+
+Giải nén bộ 60 câu vào thư mục gốc của repo để có `output/pdf/modal-60`, rồi chạy PowerShell tại thư mục gốc. Dán URL giao diện ResearchDesk của bản triển khai khi được hỏi. Nếu WebApp có mật khẩu, script hiện ô nhập ẩn. Với bản dùng token quản trị, script đọc `RESEARCHDESK_BENCHMARK_ADMIN_TOKEN` trong môi trường.
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 modal_deploy\benchmark_web.py --admin
+```
+
+Mặc định script gửi 3 câu A1–A3, tải PDF theo từng câu và dùng lại PDF có cùng SHA-256. Lượt `hybrid` trên bản triển khai có thể phát sinh phí GPU và Gemini. Xem `summary.csv` và `summary.json` sau 3 câu để kiểm tra model, token Gemini vào/ra (đầu ra gồm cả token suy luận) và thời gian từng câu. Đối chiếu chi phí GPU trên Modal và provider khi quyết định chạy tiếp.
+
+Với WebApp triển khai ở chế độ public demo mặc định (giới hạn khách 10 câu Gemini và 5 lượt tải PDF mỗi ngày), hãy giữ `--admin` ngay từ lượt đầu và nhập `APP_ADMIN_TOKEN` khi được hỏi (hoặc đặt biến môi trường `RESEARCHDESK_BENCHMARK_ADMIN_TOKEN`). Nếu lỡ chạy quyền khách và chạm ngưỡng chuyển sang `qwen_fallback`, script sẽ hủy ngay lượt đó trước khi chạy xong và không ghi đè vào kết quả Gemini. Chế độ quản trị dùng hạn mức của tài khoản dịch vụ, có thể kết hợp với `--limit` và `--minutes` để chia nhỏ số lượt chạy.
+
+```powershell
+# Chạy toàn bộ tập. Các câu đã lưu trong cùng thư mục kết quả được bỏ qua.
+.\.venv\Scripts\python.exe -X utf8 modal_deploy\benchmark_web.py --admin --batch all
+
+# Chỉ chạy 48 câu mới, dừng gửi câu mới sau 30 phút.
+.\.venv\Scripts\python.exe -X utf8 modal_deploy\benchmark_web.py --admin --batch new --minutes 30
+```
+
+`--limit 6` giới hạn tối đa 6 câu mới trong một lần gọi. `--minutes` kiểm tra trước khi gửi câu mới, nên câu đang chạy vẫn được chờ đến khi có kết quả. Chạy lại cùng lệnh với cùng URL để tiếp tục. Lưu thêm một bản bằng `--output` khi chủ động muốn đo lại từ đầu, chẳng hạn sau khi đổi phiên bản hoặc model.
+
+`summary.csv` và từng tệp JSON được lưu trong `output/pdf/modal-60/results/`. `summary.json` tổng hợp trạng thái, độ trễ min/p50/p95/max, kết quả từ chối câu bẫy (`C1`, `C3`) và token Gemini vào/ra được báo. Tệp từng câu chứa câu trả lời đầy đủ, `verification_status`, nguồn trích và manifest. Cột `fact_hits` kiểm tra từ khóa, `abstained` kiểm tra phản hồi từ chối, và các cột `pages_*` đối chiếu tài liệu cùng trang trích dẫn. Đối chiếu đáp án gốc để chấm ý nghĩa và đúng vùng bằng chứng. Thời gian tính từ lúc gửi câu hỏi đến khi đọc được trạng thái cuối. Ô thời gian của câu phục hồi được để trống vì script đã bỏ lỡ thời điểm hoàn tất. Tệp `workspace.json` có thể chứa cookie của phiên khách, vì vậy chỉ chia sẻ báo cáo hoặc kết quả từng câu khi cần.
+
+Thêm `--dry-run --batch all` để kiểm tra tệp và danh sách PDF ngay trên máy. Chế độ dry run dừng trước bước kết nối WebApp.
+
 ## Quản lý ứng dụng
 
 [Script quản lý](toggle_cloud.ps1) hỗ trợ xem trạng thái, dừng và khởi động lại ứng dụng. Chọn lệnh tương ứng với thao tác cần thực hiện.
