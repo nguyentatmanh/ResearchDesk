@@ -258,6 +258,21 @@ _MASK_NON_NEGATION_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SUBGROUP_NEG_DESCRIPTOR_RE = re.compile(
+    r"(?:\b(?:farmers?|respondents?|users?|patients?|participants?|subjects?|individuals?|people|"
+    r"households?|firms?|workers?|students?|groups?|models?|systems?|methods?|those)\s+"
+    r"(?:who|that|which)\s+(?:do|does|did|have|has|had|are|is|were|was)\s+not\b|"
+    r"\b(?:for|among|in|of|under|by)\s+['\"`]?(?:no|none)['\"`]?\s+(?:respondents?|group|category|column|arm|cohort|users?|farmers?)\b|"
+    r"['\"`]no['\"`]\s+(?:respondents?|group|category|column)\b|"
+    r"(?:những\s+)?(?:người|nông\s+dân|hộ|nhóm|bệnh\s+nhân|đối\s+tượng)\s+không\s+(?:sử\s+dụng|dùng|tham\s+gia)\b)",
+    re.IGNORECASE,
+)
+
+_BINARY_NO_COLUMN_SOURCE_RE = re.compile(
+    r"(?:\|\s*no\s*\||(?:\byes\b[^\n]{0,40}\bno\b|\bno\b[^\n]{0,40}\byes\b)|\bnon-[a-z]{3,}\b)",
+    re.IGNORECASE,
+)
+
 _CONTRASTIVE_REFUTATION_RE = re.compile(
     r"(?:,\s*|;\s*|\s+)(?:"
     r"(?:chứ\s+)?không\s+phải(?:\s+là)?|"
@@ -943,6 +958,17 @@ _CHANGE = {
     "down": r"decreas(?:e[ds]?|ing)|reduc(?:e[ds]?|ing)|fell|dropped|giảm",
 }
 _CAUSE = re.compile(r"\b(?:causes?|caused|causal(?:ity)?|leads? to|led to|results? in|gây ra|dẫn đến|nhân quả|nguyên nhân)\b", re.I)
+_ARITHMETIC_OP_CUE_RE = re.compile(
+    r"\b(?:multiply(?:ing)?|multiplied|add(?:ing)?|added|subtract(?:ing)?|subtracted|"
+    r"divid(?:e|ing|ed)|sum(?:ming)?|averag(?:e|ing)|minus|plus|times|product|difference|"
+    r"quotient|mean|nhân|cộng|trừ|chia|tổng|hiệu|tích|thương|trung\s+bình)\b",
+    re.IGNORECASE,
+)
+_ARITHMETIC_RESULTS_IN_RE = re.compile(
+    r"\bresults?\s+in\s+(?:a\s+(?:difference|sum|total|product|quotient|mean|average|value|result)\s+of\s+)?"
+    r"[−+-]?\d+(?:[.,]\d+)?(?:\s*(?:pp|điểm\s+phần\s+trăm))?(?:\s*[.,;)]|\s*$)",
+    re.IGNORECASE,
+)
 
 
 def dataset_splits(text: str) -> set[str]:
@@ -1133,7 +1159,14 @@ def validate_support(claim: str, source: str) -> tuple[bool, str, str]:
     splits = dataset_splits(claim)
     metrics = _tags(claim, _BINDING_METRICS)
     changes = _tags(claim, _CHANGE)
-    causal = _CAUSE.search(claim) and not has_clause_negation(claim)
+    has_arith_op = bool(_ARITHMETIC_OP_CUE_RE.search(claim))
+    causal = (
+        any(
+            not (has_arith_op and _ARITHMETIC_RESULTS_IN_RE.match(claim, m.start()))
+            for m in _CAUSE.finditer(claim)
+        )
+        and not has_clause_negation(claim)
+    )
     has_named_subj = bool(re.search(r"\b(?:model|mô\s+hình|method|phương\s+pháp)\s+[A-Za-z0-9][\w-]*\b", claim, re.I))
     if not (splits or metrics or changes or causal or has_named_subj):
         return True, "SUPPORT", "ok"
@@ -1406,6 +1439,19 @@ def check_sentence_entailment_guards(
             source_text,
             re.I,
         )
+    ):
+        has_aligned_polarity_sent = True
+
+    # Binary Yes/No survey table columns (`| Variable | Yes | No |`): allow subgroup-negation phrasing
+    # (`farmers who do not adopt ... is 450`) ONLY when `source_text` explicitly has a binary `No`/`Yes-No`/`Non-...`
+    # table column or category label, AND no matrix-clause negation exists outside the subgroup descriptor.
+    # Affirmative prose without a `No` column (`Farmers who use tractors pay 450`) STILL triggers `CONTRADICT`!
+    if (
+        not has_aligned_polarity_sent
+        and claim_neg
+        and _SUBGROUP_NEG_DESCRIPTOR_RE.search(effective_claim)
+        and not has_clause_negation(_SUBGROUP_NEG_DESCRIPTOR_RE.sub(" ", effective_claim))
+        and _BINARY_NO_COLUMN_SOURCE_RE.search(source_text)
     ):
         has_aligned_polarity_sent = True
 
@@ -1994,6 +2040,46 @@ def _has_self_contradictory_numeric_direction(
     return False
 
 
+_LABEL_BOUND_NUM_RE = re.compile(
+    r"\b(?:reviewer|table|tab\.?|figure|fig\.?|block|stage|section|sec\.?|model|group|row|step|"
+    r"layer|algorithm|experiment|case|sample|version|trial|run|bảng|hình|mục|bước|nhóm)\s+"
+    r"([+-]?\d+(?:[.,]\d+)?)\b",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_DIFF_RESULT_RE = re.compile(
+    r"(?:\b(?:difference|gap|margin|hiệu(?:\s+số)?|chênh\s+lệch)\s+(?:of|is|=|là|bằng)\s*|"
+    r"\bresults?\s+in\s+(?:a\s+)?(?:difference|gap|margin)\s+of\s*|"
+    r"=\s*)"
+    r"([−+-]?\d+(?:[.,]\d+)?)\s*(%|điểm\s+phần\s+trăm|percentage\s+points?|pp\b)?",
+    re.IGNORECASE,
+)
+
+
+def _extract_label_bound_values(text: str) -> list[float]:
+    vals: list[float] = []
+    for m in _LABEL_BOUND_NUM_RE.finditer(text or ""):
+        try:
+            vals.append(float(m.group(1).replace(",", ".")))
+        except ValueError:
+            pass
+    return vals
+
+
+def _extract_explicit_diff_results(text: str) -> list[tuple[float, str, str]]:
+    out: list[tuple[float, str, str]] = []
+    for m in _EXPLICIT_DIFF_RESULT_RE.finditer(text or ""):
+        raw_num = m.group(1).replace("−", "-")
+        try:
+            val = float(raw_num.replace(",", "."))
+        except ValueError:
+            continue
+        raw_u = (m.group(2) or "").strip()
+        unit = canonicalize_unit_strict(raw_u) if raw_u else ""
+        out.append((val, unit, raw_num))
+    return out
+
+
 def _infer_grounded_difference_derivation(
     claim_text: str,
     sources: Sequence[Mapping[str, Any]],
@@ -2001,8 +2087,8 @@ def _infer_grounded_difference_derivation(
     """
     Deterministically infers one or more subtraction differences (`multi_diff`) when `claim_text`
     explicitly cites both grounded same-unit operands from `sources` and computes their difference(s)
-    (e.g., `143.7 vs 141.0 -> +2.7`, `2061 vs 2029 -> 32`, `1.38 - 0.48 = 0.90` and `1.03 - 0.48 = 0.55`,
-    or `21.40% - 10.61% = 10.79 pp` and `17.61% - 10.61% = 7.00 pp`).
+    (e.g., `143.7 vs 141.0 -> +2.7`, `2061 vs 2029 -> 32`, `10 - 10 = 0`, `9 - 8 = 1`, `9 - 10 = -1`,
+    `1.38 - 0.48 = 0.90` and `1.03 - 0.48 = 0.55`, or `21.40% - 10.61% = 10.79 pp`).
     Strictly enforces:
       - `%` operands MUST yield `pp` (`điểm phần trăm`), NEVER bare `%`.
       - Non-`%` operands MUST yield the exact same unit (`""` for scores/ratings/ratios, `ms`, etc.).
@@ -2033,8 +2119,38 @@ def _infer_grounded_difference_derivation(
         else:
             derived_cands.append((qv, qu, qraw))
 
+    # When a small integer difference (e.g. `difference of 1` in `9 - 8 = 1`) happens to also appear
+    # elsewhere in `sources` (e.g. `Reviewer 1`), recover it ONLY from explicit difference-result phrasing.
+    if not derived_cands:
+        explicit_diffs = _extract_explicit_diff_results(claim_text)
+        if explicit_diffs:
+            remaining_ops = list(grounded_ops)
+            recovered: list[tuple[float, str, str]] = []
+            for ev, eu, eraw in explicit_diffs:
+                for idx_r, (gv, gu) in enumerate(remaining_ops):
+                    if gu == eu and math.isclose(gv, ev, abs_tol=1e-4):
+                        remaining_ops.pop(idx_r)
+                        recovered.append((ev, eu, eraw))
+                        break
+            if recovered and len(remaining_ops) >= 2:
+                grounded_ops = remaining_ops
+                derived_cands = recovered
+
     if len(grounded_ops) < 2 or not (1 <= len(derived_cands) <= 4):
         return None
+
+    # Exclude structural label indices (e.g. `Reviewer 2`, `Table 1`, `Block 4`) from candidate operands
+    # when at least two non-label grounded operands remain.
+    label_vals = _extract_label_bound_values(claim_text)
+    if label_vals:
+        filtered_ops = list(grounded_ops)
+        for lv in label_vals:
+            for idx_l, (gv, gu) in enumerate(filtered_ops):
+                if not gu and math.isclose(gv, lv, abs_tol=1e-6):
+                    filtered_ops.pop(idx_l)
+                    break
+        if len(filtered_ops) >= 2:
+            grounded_ops = filtered_ops
 
     bindings = extract_entity_quantity_bindings(all_src_text)
     matched_derivs: list[dict[str, Any]] = []
@@ -2048,16 +2164,32 @@ def _infer_grounded_difference_derivation(
                     continue
                 a_val, a_u = grounded_ops[i]
                 b_val, b_u = grounded_ops[j]
-                if a_u != b_u or a_val <= b_val or math.isclose(a_val, b_val, abs_tol=1e-9):
+                if a_u != b_u:
                     continue
+                if math.isclose(tv, 0.0, abs_tol=1e-9):
+                    if not math.isclose(a_val, b_val, abs_tol=1e-9):
+                        continue
+                    diff = 0.0
+                elif tv < 0:
+                    if a_val >= b_val:
+                        continue
+                    diff = a_val - b_val
+                else:
+                    if a_val <= b_val or math.isclose(a_val, b_val, abs_tol=1e-9):
+                        continue
+                    diff = a_val - b_val
                 if _operands_have_conflicting_splits(a_val, b_val, bindings):
                     continue
                 req_unit = "pp" if a_u == "%" else a_u
                 if tu != req_unit:
                     continue
-                diff = a_val - b_val
                 tol = max(0.05, abs(diff) * 1e-3)
-                if math.isclose(diff, abs(tv), abs_tol=tol):
+                cmp_ok = (
+                    math.isclose(diff, tv, abs_tol=tol)
+                    if tv <= 0
+                    else math.isclose(diff, abs(tv), abs_tol=tol)
+                )
+                if cmp_ok:
                     found_sub = {
                         "op": "diff_pp" if a_u == "%" else "sub",
                         "operands": [
@@ -2091,9 +2223,711 @@ def _infer_grounded_difference_derivation(
     }
 
 
+_MEAN_CUE_RE = re.compile(
+    r"\b(?:mean|average|avg\.?|arithmetic\s+mean|trung\s+bình(?:\s+cộng)?)\b",
+    re.IGNORECASE,
+)
+_MUL_CUE_RE = re.compile(
+    r"(?:\b(?:multiply(?:ing)?|multiplied|product|times|nhân|tích)\b|[×*])",
+    re.IGNORECASE,
+)
+_ADD_CUE_RE = re.compile(
+    r"(?:\b(?:add(?:ing)?|added|plus|sum|total|cộng|tổng)\b|\+)",
+    re.IGNORECASE,
+)
+_SUB_CUE_RE = re.compile(
+    r"\b(?:subtract(?:ing)?|subtracted|minus|difference|less|trừ|hiệu(?:\s+số)?|chênh\s+lệch)\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_pm_uncertainties(text: str) -> str:
+    """Removes trailing `± std` uncertainty values so table cells like `45.63±6.22` yield `45.63`."""
+    return re.sub(r"[±]\s*\d+(?:[.,]\d+)?%?", " ", text or "")
+
+
+def _collect_source_ids(sources: Sequence[Mapping[str, Any]]) -> list[str]:
+    return list(
+        dict.fromkeys(
+            str(src.get("id") or src.get("source_unit_id") or src.get("unit_id") or "")
+            for src in sources
+            if isinstance(src, Mapping) and (src.get("id") or src.get("source_unit_id") or src.get("unit_id"))
+        )
+    )
+
+
+_COUNT_WORD_TO_INT: dict[str, int] = {
+    "two": 2, "both": 2, "hai": 2, "cả hai": 2,
+    "three": 3, "ba": 3,
+    "four": 4, "bốn": 4, "tư": 4,
+    "five": 5, "năm": 5,
+    "six": 6, "sáu": 6,
+    "seven": 7, "bảy": 7,
+    "eight": 8, "tám": 8,
+    "nine": 9, "chín": 9,
+    "ten": 10, "mười": 10,
+    "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15,
+    "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19, "twenty": 20,
+}
+
+_GROUP_NOUN_RE = (
+    r"(?:reviewers?|evaluators?|annotators?|raters?|experts?|models?|methods?|systems?|"
+    r"baselines?|runs?|trials?|datasets?|groups?|samples?|folds?|seeds?|subjects?|participants?|"
+    r"chuyên\s+gia|người\s+đánh\s+giá|mô\s+hình|phương\s+pháp|nhóm|tập\s+dữ\s+liệu)"
+)
+
+_EXPECTED_GROUP_COUNT_RE = re.compile(
+    r"\b(?:all|across(?:\s+all)?|of(?:\s+the)?|for(?:\s+all)?|among(?:\s+all)?|cả|tất\s+cả|trên\s+cả)\s+"
+    r"(?:the\s+)?(\d{1,2}|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|"
+    r"hai|ba|bốn|năm|sáu|bảy|tám|chín|mười)\s+"
+    + _GROUP_NOUN_RE
+    + r"\b|\b(both)\s+"
+    + _GROUP_NOUN_RE
+    + r"\b",
+    re.IGNORECASE,
+)
+
+_UNIVERSAL_GROUP_CUE_RE = re.compile(
+    r"\b(?:all|across\s+all|every|tất\s+cả|toàn\s+bộ|cả)\b",
+    re.IGNORECASE,
+)
+
+_GENERIC_METRIC_COL_RE = re.compile(
+    r"\b(aro-?val|arousal|valence|gesture|accuracy|accuracies|precision|recall|f1(?:-?score)?|"
+    r"bleu|rouge|wer|cer|per|auc|rmse|mae|mse|r2|r\^2|sharpe|latency|memory|size|param(?:eter)?s?|"
+    r"time|cost|loss|logicality|storytelling|readability|throughput|flops|macs)\b",
+    re.IGNORECASE,
+)
+
+_TABLE_TAG_RE = re.compile(r"\b(?:table|tab\.?|bảng)\s*([IVX]+|\d+)\b", re.IGNORECASE)
+
+
+def _strip_label_bound_spans(text: str) -> str:
+    """Removes structural index labels (`Block 4`, `Table 1`, `Reviewer 2`) by span without deleting measured values."""
+    return _LABEL_BOUND_NUM_RE.sub(" ", text or "")
+
+
+def _extract_expected_group_count(claim_text: str) -> Optional[int]:
+    """Extracts an explicitly stated item count from `claim_text` (e.g. `all seven reviewers` -> 7, `both models` -> 2)."""
+    m = _EXPECTED_GROUP_COUNT_RE.search(claim_text or "")
+    if not m:
+        return None
+    raw = (m.group(1) or m.group(2) or "").strip().lower()
+    if raw.isdigit():
+        val = int(raw)
+        return val if 2 <= val <= 50 else None
+    return _COUNT_WORD_TO_INT.get(raw)
+
+
+def _count_distinct_source_group_rows(claim_text: str, sources: Sequence[Mapping[str, Any]]) -> int:
+    """Counts distinct indexed group rows in `sources` (e.g. `Reviewer 1`..`Reviewer 7` -> 7) when claim asks over all items."""
+    c_low = (claim_text or "").lower()
+    all_src = "\n".join(
+        str(src.get("quote") or src.get("text") or src.get("content") or "")
+        for src in sources
+        if isinstance(src, Mapping)
+    )
+    for plural_re, row_re in (
+        (r"\b(?:reviewers?|chuyên\s+gia|người\s+đánh\s+giá)\b", r"\b(?:reviewer|chuyên\s+gia)\s*(\d+)\b"),
+        (r"\b(?:folds?)\b", r"\bfold\s*(\d+)\b"),
+        (r"\b(?:trials?|runs?)\b", r"\b(?:trial|run)\s*(\d+)\b"),
+        (r"\b(?:groups?|nhóm)\b", r"\b(?:group|nhóm)\s*([A-Z0-9]+)\b"),
+    ):
+        if re.search(plural_re, c_low):
+            ids = {m.group(1).lower() for m in re.finditer(row_re, all_src, re.IGNORECASE)}
+            if len(ids) >= 2:
+                return len(ids)
+    return 0
+
+
+def _extract_claim_subject_entities(text: str) -> list[str]:
+    """Extracts distinct named model/method/entity identifiers (e.g. `MobileNetV2`, `MTRCNN`) from a text span."""
+    ent_tokens: list[str] = []
+    seen_e: set[str] = set()
+    _skip = frozenset({
+        "table", "figure", "section", "model", "models", "method", "methods", "mean", "average",
+        "difference", "accuracy", "accuracies", "score", "scores", "the", "and", "from", "between",
+        "aro-val", "arousal", "valence", "gesture", "param", "params", "size", "latency", "memory",
+        "logicality", "storytelling", "readability", "reviewer", "reviewers", "across", "all",
+    })
+    for m in re.finditer(r"\b([A-Z][A-Za-z0-9_-]{2,})\b", text or ""):
+        tok = m.group(1)
+        tl = tok.lower()
+        if tl in _skip or tl in seen_e or re.fullmatch(r"[IVX]+", tok):
+            continue
+        if any(ch.isupper() for ch in tok[1:]) or any(ch.isdigit() for ch in tok) or tok.isupper():
+            seen_e.add(tl)
+            ent_tokens.append(tok)
+    return ent_tokens
+
+
+def _extract_metric_column_tags(text: str) -> set[str]:
+    """Extracts canonical metric/column qualifiers (`aro-val`, `gesture`, `size`, `accuracy`, etc.) from text."""
+    tags: set[str] = set()
+    for m in _GENERIC_METRIC_COL_RE.finditer(text or ""):
+        raw = m.group(1).lower().replace("accuracies", "accuracy")
+        if raw == "aroval":
+            raw = "aro-val"
+        tags.add(raw)
+    # Capture specific hyphenated/capitalized qualifier right before `accuracy`/`score` (e.g. `Top-1 accuracy`)
+    for m in re.finditer(r"\b([A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+)\s+(?:accurac(?:y|ies)|scores?|metric|values?)\b", text or "", re.IGNORECASE):
+        tags.add(m.group(1).lower())
+    return tags
+
+
+def _extract_table_tags(text: str) -> set[str]:
+    return {m.group(1).lower() for m in _TABLE_TAG_RE.finditer(text or "")}
+
+
+def _extract_indexed_entity_key(text: str) -> str:
+    """Extracts an indexed entity label (e.g. `reviewer:4`) from a claim for deduplicating group items."""
+    m = re.search(r"\b(reviewer|model|group|fold|trial|run|chuyên\s+gia|nhóm)\s+([A-Za-z0-9]+)\b", text or "", re.IGNORECASE)
+    if m:
+        return f"{m.group(1).lower()}:{m.group(2).lower()}"
+    return ""
+
+
+def _parse_ordered_mul_expr(claim_text: str) -> Optional[tuple[str, list[tuple[float, str]]]]:
+    """
+    Strictly parses an explicit ORDERED multiplication / multiply-add / multiply-subtract expression
+    from `claim_text` so operands can NEVER be freely permuted (`2 * 16 + 3` can never match `16 * 3 + 2 = 50`).
+    Returns `(op_name, [(val, unit), ...])` where for `mul_add`/`mul_sub`, `operands[0] * operands[1] ± operands[2]`.
+    """
+    cleaned = _strip_label_bound_spans(claim_text)
+
+    def _to_f(s: str) -> Optional[float]:
+        try:
+            return float(s.replace("−", "-").replace(",", "."))
+        except ValueError:
+            return None
+
+    def _to_u(u: Optional[str]) -> str:
+        return canonicalize_unit_strict(u) if u else ""
+
+    # 1. Explicit symbolic `a * b + c` or `a × b - c`
+    m_sym = re.search(
+        r"(?<![A-Za-z0-9_.])([−+-]?\d+(?:[.,]\d+)?)\s*(%|ms|s|mb|gb)?\s*[*×⋅]\s*"
+        r"([−+-]?\d+(?:[.,]\d+)?)\s*(%|ms|s|mb|gb)?\s*([+−-])\s*"
+        r"([−+-]?\d+(?:[.,]\d+)?)\s*(%|ms|s|mb|gb)?(?![A-Za-z0-9_.])",
+        cleaned,
+        re.IGNORECASE,
+    )
+    if m_sym:
+        a, b, c = _to_f(m_sym.group(1)), _to_f(m_sym.group(3)), _to_f(m_sym.group(6))
+        if a is not None and b is not None and c is not None:
+            op_name = "mul_add" if m_sym.group(5) == "+" else "mul_sub"
+            return op_name, [(a, _to_u(m_sym.group(2))), (b, _to_u(m_sym.group(4))), (c, _to_u(m_sym.group(7)))]
+
+    # 2. Explicit EN prose: `multiply(ing) ... <a> ... by ... <b> ... (and|then) (add(ing)|plus|subtract(ing)|minus) ... <c>`
+    m_en = re.search(
+        r"\b(?:multiply(?:ing)?|multiplied)\b[^.,;]{0,90}?(?<![A-Za-z0-9_.])([−+-]?\d+(?:[.,]\d+)?)\s*(%|ms|s|mb|gb)?\b"
+        r"[^.,;]{0,40}?\bby\b[^.,;]{0,90}?(?<![A-Za-z0-9_.])([−+-]?\d+(?:[.,]\d+)?)\s*(%|ms|s|mb|gb)?\b"
+        r"[^.,;]{0,40}?\b(?:(?:and|then)\s+)?(add(?:ing)?|added|plus|subtract(?:ing)?|subtracted|minus)\b"
+        r"[^.,;]{0,90}?(?<![A-Za-z0-9_.])([−+-]?\d+(?:[.,]\d+)?)\s*(%|ms|s|mb|gb)?\b",
+        cleaned,
+        re.IGNORECASE,
+    )
+    if m_en:
+        a, b, c = _to_f(m_en.group(1)), _to_f(m_en.group(3)), _to_f(m_en.group(6))
+        if a is not None and b is not None and c is not None:
+            op_w = m_en.group(5).lower()
+            op_name = "mul_add" if op_w.startswith(("add", "plus")) else "mul_sub"
+            return op_name, [(a, _to_u(m_en.group(2))), (b, _to_u(m_en.group(4))), (c, _to_u(m_en.group(7)))]
+
+    # 3. Explicit VI prose: `nhân ... <a> ... với/cho ... <b> ... (rồi/và) (cộng|trừ) ... <c>`
+    m_vi = re.search(
+        r"\bnhân\b[^.,;]{0,90}?(?<![A-Za-z0-9_.])([−+-]?\d+(?:[.,]\d+)?)\s*(%|ms|s|mb|gb)?\b"
+        r"[^.,;]{0,40}?\b(?:với|cho)\b[^.,;]{0,90}?(?<![A-Za-z0-9_.])([−+-]?\d+(?:[.,]\d+)?)\s*(%|ms|s|mb|gb)?\b"
+        r"[^.,;]{0,40}?\b(?:(?:rồi|và|sau\s+đó)\s+)?(cộng|trừ)\b"
+        r"[^.,;]{0,90}?(?<![A-Za-z0-9_.])([−+-]?\d+(?:[.,]\d+)?)\s*(%|ms|s|mb|gb)?\b",
+        cleaned,
+        re.IGNORECASE,
+    )
+    if m_vi:
+        a, b, c = _to_f(m_vi.group(1)), _to_f(m_vi.group(3)), _to_f(m_vi.group(6))
+        if a is not None and b is not None and c is not None:
+            op_name = "mul_add" if m_vi.group(5).lower() == "cộng" else "mul_sub"
+            return op_name, [(a, _to_u(m_vi.group(2))), (b, _to_u(m_vi.group(4))), (c, _to_u(m_vi.group(7)))]
+
+    # 4. Pure ordered multiplication (only when NO add/sub cue is present)
+    if not _ADD_CUE_RE.search(cleaned) and not _SUB_CUE_RE.search(cleaned):
+        for pat in (
+            r"(?<![A-Za-z0-9_.])([−+-]?\d+(?:[.,]\d+)?)\s*(%|ms|s|mb|gb)?\s*[*×⋅]\s*([−+-]?\d+(?:[.,]\d+)?)\s*(%|ms|s|mb|gb)?(?![A-Za-z0-9_.])",
+            r"\b(?:multiply(?:ing)?|multiplied)\b[^.,;]{0,80}?(?<![A-Za-z0-9_.])([−+-]?\d+(?:[.,]\d+)?)\s*(%|ms|s|mb|gb)?\b[^.,;]{0,40}?\bby\b[^.,;]{0,80}?(?<![A-Za-z0-9_.])([−+-]?\d+(?:[.,]\d+)?)\s*(%|ms|s|mb|gb)?\b",
+            r"\b(?:product\s+of|tích\s+(?:của|giữa))\b[^.,;]{0,60}?(?<![A-Za-z0-9_.])([−+-]?\d+(?:[.,]\d+)?)\s*(%|ms|s|mb|gb)?\b[^.,;]{0,40}?\b(?:and|và)\b[^.,;]{0,60}?(?<![A-Za-z0-9_.])([−+-]?\d+(?:[.,]\d+)?)\s*(%|ms|s|mb|gb)?\b",
+        ):
+            m_m = re.search(pat, cleaned, re.IGNORECASE)
+            if m_m:
+                a, b = _to_f(m_m.group(1)), _to_f(m_m.group(3))
+                if a is not None and b is not None:
+                    return "mul", [(a, _to_u(m_m.group(2))), (b, _to_u(m_m.group(4)))]
+
+    return None
+
+
+def _extract_prior_claim_numeric_facts(
+    prior_claims: Sequence[Mapping[str, Any]] | None,
+    sources: Sequence[Mapping[str, Any]],
+) -> tuple[list[tuple[str, float, str, list[str]]], list[tuple[float, float, str, str]]]:
+    """
+    Extracts verified single-measurement facts `(claim_text, value, unit, evidence_ids)` and
+    verified difference pairs `(a, b, unit, entity_key)` from already-verified claims in the same batch.
+    Strictly ignores any non-SUPPORT claim so unverified values can never enter a derivation.
+    """
+    scalar_facts: list[tuple[str, float, str, list[str]]] = []
+    diff_pairs: list[tuple[float, float, str, str]] = []
+    if not prior_claims:
+        return scalar_facts, diff_pairs
+    all_src_text = "\n".join(
+        str(src.get("quote") or src.get("text") or src.get("content") or "")
+        for src in sources
+        if isinstance(src, Mapping)
+    )
+    src_qs = extract_structured_quantities(all_src_text)
+    src_has_pct = bool(_EXPLICIT_PCT_METRIC_TAG_RE.search(all_src_text))
+    for pc in prior_claims:
+        if not isinstance(pc, Mapping):
+            continue
+        if str(pc.get("status") or "").upper() not in {"SUPPORT", "SUPPORTED"}:
+            continue
+        ptxt = str(pc.get("text") or pc.get("claim_text") or "").strip()
+        if not ptxt:
+            continue
+        p_ev = [str(e) for e in (pc.get("evidence_ids") or []) if isinstance(e, str) and e]
+        p_ent_key = _extract_indexed_entity_key(ptxt)
+        p_deriv = pc.get("derivation")
+        if isinstance(p_deriv, Mapping):
+            dop = str(p_deriv.get("op") or "").lower()
+            if dop == "multi_diff":
+                for sub in p_deriv.get("derivations") or []:
+                    s_ops = sub.get("operands") or []
+                    if len(s_ops) == 2:
+                        try:
+                            diff_pairs.append((
+                                float(s_ops[0]["value"]),
+                                float(s_ops[1]["value"]),
+                                canonicalize_unit_strict(s_ops[0].get("unit")),
+                                p_ent_key,
+                            ))
+                        except (KeyError, TypeError, ValueError):
+                            pass
+                continue
+            elif dop in {"sub", "diff", "diff_pp"}:
+                s_ops = p_deriv.get("operands") or []
+                if len(s_ops) == 2:
+                    try:
+                        diff_pairs.append((
+                            float(s_ops[0]["value"]),
+                            float(s_ops[1]["value"]),
+                            canonicalize_unit_strict(s_ops[0].get("unit")),
+                            p_ent_key,
+                        ))
+                    except (KeyError, TypeError, ValueError):
+                        pass
+                continue
+        # Single-measurement verified claim (skip structural label numbers like `Table 1`, `Reviewer 2`)
+        p_cleaned = _strip_label_bound_spans(ptxt)
+        p_qs = extract_structured_quantities(p_cleaned)
+        grounded_rem = [
+            (qv, qu) for qv, qu, _ in p_qs
+            if _quantity_grounded_in_source(qv, qu, src_qs, src_has_pct_metric=src_has_pct)
+        ]
+        if len(grounded_rem) == 1:
+            scalar_facts.append((ptxt, grounded_rem[0][0], grounded_rem[0][1], p_ev))
+    return scalar_facts, diff_pairs
+
+
+def _extract_header_bound_table_values(
+    sources: Sequence[Mapping[str, Any]],
+    entities: Sequence[str],
+    col_tags: set[str],
+) -> list[tuple[str, float, str, str]]:
+    """
+    Strictly extracts `(entity, value, unit, source_id)` ONLY from structured Markdown pipe tables
+    whose column header explicitly matches `col_tags` (e.g. `Aro-Val` -> exact column index).
+    NEVER scans arbitrary columns or guesses columns on headerless flat lines.
+    """
+    if not col_tags:
+        return []
+    # Require at least one specific column tag (not just generic `"accuracy"` when a specific header exists)
+    specific_tags = {t for t in col_tags if t not in {"accuracy", "score", "value", "values"}}
+    match_tags = specific_tags or col_tags
+
+    out: list[tuple[str, float, str, str]] = []
+    for src in sources:
+        if not isinstance(src, Mapping):
+            continue
+        sid = str(src.get("id") or src.get("source_unit_id") or src.get("unit_id") or "")
+        raw_txt = str(src.get("quote") or src.get("text") or src.get("content") or "")
+        pipe_lines = [ln.strip() for ln in raw_txt.splitlines() if ln.strip().startswith("|") and ln.strip().endswith("|")]
+        if len(pipe_lines) < 3:
+            continue
+        # Locate separator line `| --- | --- |`
+        sep_idx = next((idx for idx, ln in enumerate(pipe_lines) if re.fullmatch(r"[\|\s:\-]+", ln)), -1)
+        if sep_idx < 1:
+            continue
+        hdr_cells = [c.strip() for c in pipe_lines[sep_idx - 1].strip("|").split("|")]
+        matched_cols = [
+            ci for ci, hdr in enumerate(hdr_cells)
+            if any(re.search(rf"(?<![a-z0-9]){re.escape(tg)}(?![a-z0-9])", hdr.lower()) for tg in match_tags)
+        ]
+        if len(matched_cols) != 1:
+            continue
+        target_col = matched_cols[0]
+        hdr_unit_m = re.search(r"[\(\[]\s*(%|s|ms|mb|gb|kb|tb|hz|khz|mhz|ghz|db|km|m|cm|mm|kg|g|mg|usd)\s*[\)\]]", hdr_cells[target_col], re.IGNORECASE)
+        hdr_unit = canonicalize_unit_strict(hdr_unit_m.group(1)) if hdr_unit_m else ""
+        data_rows = [
+            [c.strip() for c in ln.strip("|").split("|")]
+            for ln in pipe_lines[sep_idx + 1 :]
+            if not re.fullmatch(r"[\|\s:\-]+", ln)
+        ]
+        if entities:
+            for ent in entities:
+                ent_re = re.compile(rf"(?<![A-Za-z0-9]){re.escape(ent)}(?![A-Za-z0-9])", re.IGNORECASE)
+                for row_cells in data_rows:
+                    if target_col >= len(row_cells):
+                        continue
+                    if any(ent_re.search(c) for c in row_cells):
+                        cell_clean = _strip_pm_uncertainties(row_cells[target_col])
+                        c_qs = extract_structured_quantities(cell_clean)
+                        if len(c_qs) == 1:
+                            val, u, _ = c_qs[0]
+                            out.append((ent, val, u or hdr_unit, sid))
+                            break
+        elif len(data_rows) == 1 and target_col < len(data_rows[0]):
+            cell_clean = _strip_pm_uncertainties(data_rows[0][target_col])
+            c_qs = extract_structured_quantities(cell_clean)
+            if len(c_qs) == 1:
+                val, u, _ = c_qs[0]
+                out.append(("", val, u or hdr_unit, sid))
+    return out
+
+
+def _facts_compatible_with_col_and_table(
+    fact_text: str,
+    req_col_tags: set[str],
+    req_table_tags: set[str],
+) -> bool:
+    """Checks that a verified prior fact matches requested column/metric & table tags with zero cross-column leakage."""
+    f_cols = _extract_metric_column_tags(fact_text)
+    f_tables = _extract_table_tags(fact_text)
+    if req_table_tags and f_tables and not (req_table_tags & f_tables):
+        return False
+    req_spec = {t for t in req_col_tags if t not in {"accuracy", "score", "value", "values"}}
+    f_spec = {t for t in f_cols if t not in {"accuracy", "score", "value", "values"}}
+    if req_spec and f_spec and not req_spec.issubset(f_spec):
+        return False
+    if req_spec and not f_spec:
+        return False
+    return True
+
+
+def _named_mean_inputs(
+    text: str, sources: Sequence[Mapping[str, Any]], scalar_facts, *, subtract: bool,
+) -> list[tuple[float, str]] | None:
+    """Resolve each named operand independently of the proposed values and result.
+
+    None denotes a generic mean. An empty list denotes a named mean lacking proof.
+    """
+    marker = _MEAN_CUE_RE.search(text)
+    before = text[:marker.start()] if subtract and marker else ""
+    tail = text[len(before):]
+    entities = _extract_claim_subject_entities(tail)
+    columns = _extract_metric_column_tags(tail) or _extract_metric_column_tags(text)
+    if len(entities) < 2 or not columns:
+        return None
+
+    def resolve(clause, names, tags, pool):
+        tables = _extract_table_tags(clause)
+        relevant = []
+        for src in pool:
+            src_text = str(src.get("quote") or src.get("text") or src.get("content") or "")
+            labels = _extract_table_tags(src_text)
+            if not tables or not labels or labels <= tables:
+                relevant.append(src)
+        rows = _extract_header_bound_table_values(relevant, names, tags)
+        if rows:
+            # Incomplete or conflicting table evidence must not be patched with another column.
+            if sorted(row[0] for row in rows) != sorted(names or [""]):
+                return [], set()
+            return [(v, u) for _, v, u, _ in rows], {sid for _, _, _, sid in rows}
+        vals = []
+        for name in names or [""]:
+            matches = [
+                (v, unit) for fact, v, unit, _ in scalar_facts
+                if (not name or re.search(rf"(?<!\w){re.escape(name)}(?!\w)", fact, re.I))
+                and _facts_compatible_with_col_and_table(fact, tags, tables)
+                and (not tables or _extract_table_tags(fact) == tables)
+            ]
+            if len(matches) != 1:
+                return [], set()
+            vals.extend(matches)
+        return vals, set()
+
+    mean, ids = resolve(tail, entities, columns, sources)
+    if not mean or not subtract:
+        return mean
+    rest = [src for src in sources if str(src.get("id") or src.get("source_unit_id") or src.get("unit_id") or "") not in ids]
+    base, _ = resolve(before, _extract_claim_subject_entities(before),
+                      _extract_metric_column_tags(before) or columns, rest)
+    return base + mean if len(base) == 1 else []
+
+
+_REVIEWER_ROW = re.compile(r"(?:reviewer|chuyên\s+gia|người\s+đánh\s+giá)\s*(\d+)", re.I)
+
+
+def _reviewer_pairs_match(context: str, source_text: str, pairs: list[tuple[float, float]]) -> bool:
+    """Match the multiset of scores, preserving identical pairs from different reviewers."""
+    if not re.search(r"\b(?:reviewers?|chuyên\s+gia|người\s+đánh\s+giá)\b", context, re.I):
+        return True
+    metrics = list(dict.fromkeys(m.group().casefold() for m in _GENERIC_METRIC_COL_RE.finditer(context)))
+    if len(metrics) != 2:
+        return False
+    columns = None
+    rows = {}
+    for line in source_text.splitlines():
+        cells = [cell.strip().casefold() for cell in line.strip().strip("|").split("|")]
+        if all(metric in cells for metric in metrics):
+            columns = [cells.index(metric) for metric in metrics]
+            continue
+        row = _REVIEWER_ROW.fullmatch(cells[0])
+        if not row:
+            continue
+        if not columns or max(columns) >= len(cells):
+            return False
+        values = [extract_structured_quantities(cells[i]) for i in columns]
+        if any(len(v) != 1 for v in values):
+            return False
+        pair = (values[0][0][0], values[1][0][0])
+        key = int(row[1])
+        if rows.setdefault(key, pair) != pair:
+            return False
+    return sorted(rows.values()) == sorted(pairs)
+
+
+def _dimension_role_error(context: str, source: str, values: list[float]) -> str:
+    """Check labeled range, T × F and block-repeat operands against their own cells."""
+    path = re.search(r"\b(fast|slow)\s+(?:path\s+)?([tf])\s+dimension\b", context, re.I)
+    repeat = re.search(r"\bblock\s+(\d+)\s+(?:repeat count|repetitions?)\b", context, re.I)
+    if not path and not repeat:
+        return ""
+    checks = []
+    if repeat:
+        # The architecture table flattens each path to "kernel × kernel, channels repeats".
+        cells = re.findall(rf"\bBlock\s+{repeat[1]}\s*\|\s*([^|\n]+)", source, re.I)
+        counts = {float(n) for cell in cells for n in re.findall(r"\d+\s*[×x]\s*\d+\s*,\s*\d+\s+(\d+)\b", cell)}
+        checks.append((counts, values[2]))
+    if path:
+        block = re.search(r"\bafter\s+block\s+(\d+)\b", context, re.I)
+        segments = re.findall(rf"\bBlock\s+{block[1]}\b(.*?)(?=\bBlock\s+\d+\b|$)", source, re.I | re.S) if block else [source]
+        axis = 0 if path[2].lower() == "t" else 1
+        dims = {float(size[axis]) for seg in segments for size in re.findall(
+            rf"\b{path[1]}\s*:\s*(\d+)\s*[×x]\s*(\d+)", seg, re.I)}
+        checks.append((dims, values[1]))
+    limit = re.search(r"\b(maximum|minimum)\s+(?:band\s+pass\s+)?bandwidth fraction\b", context, re.I)
+    if limit:
+        idx = 1 if limit[1].lower() == "maximum" else 0
+        bounds = re.findall(r"bandwidth fraction\s+(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)", source, re.I)
+        checks.append(({float(pair[idx]) for pair in bounds}, values[0]))
+    if any(len(found) == 1 and value not in found for found, value in checks):
+        return "operand_role_mismatch"
+    return "" if all(len(found) == 1 for found, _ in checks) else "operand_role_unresolved"
+
+
+
+def _infer_grounded_arithmetic_derivation(
+    claim_text: str,
+    sources: Sequence[Mapping[str, Any]],
+    *,
+    prior_claims: Sequence[Mapping[str, Any]] | None = None,
+) -> Optional[dict[str, Any]]:
+    """
+    Deterministically infers fail-closed arithmetic derivations beyond simple subtraction/ratio:
+      1. Ordered `mul_add` (`a * b + c`), `mul_sub` (`a * b - c`), `mul` (`a * b`), `sum` (`sum(all_ops)`)
+         from explicit ordered expressions in `claim_text` (NEVER freely permuting operands!).
+      2. `mean_of_diffs` (`mean(a_i - b_i)`) from verified prior difference claims ONLY when the
+         exact required item count is satisfied (e.g. all 7 distinct reviewers -> 7 pairs, NEVER 2 of 7!).
+      3. `mean` (`sum(ops) / k`) and `diff_from_mean` (`x - mean(y_1, ..., y_k)`) ONLY from:
+         (a) explicit operands stated in `claim_text`,
+         (b) verified prior scalar claims matching every named entity + metric/column + table tag, or
+         (c) header-bound Markdown pipe table columns matching the exact requested metric/column label.
+    NEVER scans arbitrary columns or guesses operands from headerless tables.
+    """
+    if not claim_text or not sources:
+        return None
+    has_mean = bool(_MEAN_CUE_RE.search(claim_text))
+    has_mul = bool(_MUL_CUE_RE.search(claim_text))
+    has_add = bool(_ADD_CUE_RE.search(claim_text))
+    has_sub = bool(_SUB_CUE_RE.search(claim_text))
+    if not (has_mean or has_mul or has_add):
+        return None
+
+    all_src_text = "\n".join(
+        str(src.get("quote") or src.get("text") or src.get("content") or "")
+        for src in sources
+        if isinstance(src, Mapping)
+    )
+    src_qs = extract_structured_quantities(all_src_text)
+    if not src_qs:
+        return None
+    src_has_pct = bool(_EXPLICIT_PCT_METRIC_TAG_RE.search(all_src_text))
+    claim_qs = extract_structured_quantities(claim_text)
+    if not claim_qs:
+        return None
+
+    grounded_ops: list[tuple[float, str]] = []
+    derived_cands: list[tuple[float, str, str]] = []
+    for qv, qu, qraw in claim_qs:
+        if _quantity_grounded_in_source(qv, qu, src_qs, src_has_pct_metric=src_has_pct):
+            grounded_ops.append((qv, qu))
+        else:
+            derived_cands.append((qv, qu, qraw))
+
+    used_sids = _collect_source_ids(sources)
+    cleaned_claim_for_ops = _strip_label_bound_spans(claim_text)
+    non_label_ops = [
+        (qv, qu) for qv, qu, _ in extract_structured_quantities(cleaned_claim_for_ops)
+        if _quantity_grounded_in_source(qv, qu, src_qs, src_has_pct_metric=src_has_pct)
+    ]
+
+    # 1. Strictly ordered `mul_add` / `mul_sub` / `mul` / `sum` (NEVER permute operands!)
+    if len(derived_cands) == 1 and (has_mul or (has_add and not has_mean)):
+        tv, tu, _ = derived_cands[0]
+        tol = max(0.05, abs(tv) * 1e-3)
+        if has_mul:
+            parsed_mul = _parse_ordered_mul_expr(claim_text)
+            if parsed_mul is None:
+                return None
+            op_name, ordered_ops = parsed_mul
+            if not all(
+                u == tu and _quantity_grounded_in_source(v, u, src_qs, src_has_pct_metric=src_has_pct)
+                for v, u in ordered_ops
+            ):
+                return None
+            if op_name == "mul_add":
+                comp = ordered_ops[0][0] * ordered_ops[1][0] + ordered_ops[2][0]
+            elif op_name == "mul_sub":
+                comp = ordered_ops[0][0] * ordered_ops[1][0] - ordered_ops[2][0]
+            else:
+                comp = ordered_ops[0][0] * ordered_ops[1][0]
+            if math.isclose(comp, tv, abs_tol=tol):
+                return {
+                    "op": op_name,
+                    "operands": [{"value": v, "unit": u} for v, u in ordered_ops],
+                    "expected_unit": tu,
+                    "tolerance": tol,
+                    "used_source_ids": used_sids,
+                }
+            return None
+        if has_add and not has_mul and not has_sub:
+            same_u_ops = [(v, u) for v, u in non_label_ops if u == tu]
+            if len(same_u_ops) >= 2 and math.isclose(sum(v for v, _ in same_u_ops), tv, abs_tol=tol):
+                return {
+                    "op": "sum",
+                    "operands": [{"value": v, "unit": u} for v, u in same_u_ops],
+                    "expected_unit": tu,
+                    "tolerance": tol,
+                    "used_source_ids": used_sids,
+                }
+
+    # 2. `mean_of_diffs`, `diff_from_mean`, and `mean`
+    if has_mean:
+        target_cand: tuple[float, str, str] | None = derived_cands[0] if len(derived_cands) == 1 else None
+        if target_cand is None and not derived_cands:
+            m_res = re.search(
+                r"(?:\b(?:is|equals?|là|bằng)\s*|=\s*)([−+-]?\d+(?:[.,]\d+)?)\s*(%|điểm\s+phần\s+trăm|percentage\s+points?|pp\b)?(?:\s*[.,;)]|\s*$)",
+                claim_text,
+                re.IGNORECASE,
+            )
+            if m_res:
+                try:
+                    rv = float(m_res.group(1).replace("−", "-").replace(",", "."))
+                    ru = canonicalize_unit_strict(m_res.group(2)) if m_res.group(2) else ""
+                    target_cand = (rv, ru, m_res.group(1))
+                except ValueError:
+                    target_cand = None
+        if target_cand is None:
+            return None
+        tv, tu, _ = target_cand
+        tol_tight = min(0.05, max(0.015, abs(tv) * 1e-3))
+
+        expected_n = _extract_expected_group_count(claim_text)
+        src_row_n = _count_distinct_source_group_rows(claim_text, sources)
+        scalar_facts, raw_diff_pairs = _extract_prior_claim_numeric_facts(prior_claims, sources)
+
+        # Deduplicate diff_pairs by indexed entity key when present so repeated claims can't inflate count
+        seen_ent_keys: set[str] = set()
+        diff_pairs: list[tuple[float, float, str]] = []
+        for a, b, u, ekey in raw_diff_pairs:
+            if ekey:
+                if ekey in seen_ent_keys:
+                    continue
+                seen_ent_keys.add(ekey)
+            diff_pairs.append((a, b, u))
+
+        # 2a. `mean_of_diffs` (strictly enforces complete item count: e.g. all 7 reviewers -> MUST have 7 pairs!)
+        if has_sub and len(diff_pairs) >= 2:
+            count_ok = True
+            if expected_n is not None and len(diff_pairs) != expected_n:
+                count_ok = False
+            elif expected_n is None and _UNIVERSAL_GROUP_CUE_RE.search(claim_text) and src_row_n >= 2 and len(diff_pairs) < src_row_n:
+                count_ok = False
+            pair_units = {u for _, _, u in diff_pairs}
+            if count_ok and len(pair_units) == 1:
+                pu = next(iter(pair_units))
+                req_u = "pp" if pu == "%" else pu
+                mean_d = sum(a - b for a, b, _ in diff_pairs) / len(diff_pairs)
+                if tu == req_u and math.isclose(mean_d, tv, abs_tol=tol_tight):
+                    return {
+                        "op": "mean_of_diffs",
+                        "pairs": [
+                            [{"value": a, "unit": u}, {"value": b, "unit": u}]
+                            for a, b, u in diff_pairs
+                        ],
+                        "expected_unit": req_u,
+                        "tolerance": 0.05,
+                        "used_source_ids": used_sids,
+                    }
+
+        # A named mean must be bound even when the answer supplies its own numbers.
+        named = _named_mean_inputs(claim_text, sources, scalar_facts, subtract=has_sub)
+        if named is not None:
+            if not named or len({u for _, u in named}) != 1:
+                return None
+            base_unit = named[0][1]
+            required = "pp" if has_sub and base_unit == "%" else base_unit
+            if tu != required:
+                return None
+            operands = named
+        elif not has_sub:
+            operands = [(v, u) for v, u in non_label_ops if u == tu]
+        else:
+            return None
+        tail = operands[1:] if has_sub else operands
+        if len(tail) < 2 or (expected_n is not None and len(tail) != expected_n):
+            return None
+        mean = sum(v for v, _ in tail) / len(tail)
+        result = operands[0][0] - mean if has_sub else mean
+        if math.isclose(result, tv, abs_tol=tol_tight) or (
+            has_sub and math.isclose(abs(result), abs(tv), abs_tol=tol_tight)
+        ):
+            return {
+                "op": "diff_from_mean" if has_sub else "mean",
+                "operands": [{"value": v, "unit": u} for v, u in operands],
+                "expected_unit": tu,
+                "tolerance": 0.05,
+                "used_source_ids": used_sids,
+            }
+
+    return None
+
+
 def infer_and_bind_derived_claim(
     claim_text: str,
     sources: Sequence[Mapping[str, Any]],
+    *,
+    prior_claims: Sequence[Mapping[str, Any]] | None = None,
 ) -> Optional[dict[str, Any]]:
     """
     Attempts to bind an implicit comparative difference, relative-change, or multiplicative ratio claim
@@ -2167,13 +3001,19 @@ def infer_and_bind_derived_claim(
                 return multi_spec
             return single_spec
 
-    return _infer_grounded_difference_derivation(claim_text, sources)
+    diff_spec = _infer_grounded_difference_derivation(claim_text, sources)
+    if diff_spec is not None:
+        return diff_spec
+    return _infer_grounded_arithmetic_derivation(claim_text, sources, prior_claims=prior_claims)
 
 
 def verify_derived_claim(
     claim_text: str,
     derivation: Mapping[str, Any],
     sources: Sequence[Mapping[str, Any]],
+    *,
+    query: str = "",
+    prior_claims: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
     Deterministically verifies a `derived_claim` against linked `SourceUnit`s or `EvidenceSpan`s:
@@ -2200,6 +3040,14 @@ def verify_derived_claim(
             if _v1 > 0:
                 max_tol = max(0.05, (_v0 / _v1) * 0.025)
         except (KeyError, TypeError, ValueError):
+            max_tol = 0.05
+    elif op in {"mul_add", "mul_sub", "mul", "sum", "mean", "diff_from_mean"} and operands:
+        try:
+            _mag = max(abs(float(o["value"])) for o in operands)
+            if op in {"mul_add", "mul_sub", "mul"}:
+                _mag = max(_mag, abs(float(operands[0]["value"]) * float(operands[1]["value"])))
+            max_tol = max(0.05, _mag * 2e-3)
+        except (KeyError, TypeError, ValueError, IndexError):
             max_tol = 0.05
     if not math.isfinite(tolerance) or not 0 <= tolerance <= max_tol:
         return {"passed": False, "reason": "invalid_tolerance"}
@@ -2281,6 +3129,13 @@ def verify_derived_claim(
             matched_flags[hit_idx] = True
 
         if not all(matched_flags):
+            for ev_val, ev_u, _ in _extract_explicit_diff_results(claim_text):
+                for t_idx, (t_val, t_unit, t_tol) in enumerate(verified_targets):
+                    if not matched_flags[t_idx] and ev_u == t_unit and math.isclose(abs(ev_val), t_val, abs_tol=t_tol):
+                        matched_flags[t_idx] = True
+                        break
+
+        if not all(matched_flags):
             return {"passed": False, "reason": "derived_value_missing_in_claim"}
 
         used_sids_m = [
@@ -2301,6 +3156,73 @@ def verify_derived_claim(
             "computed_values": [round(t[0], 4) for t in verified_targets],
             "expected_unit": verified_targets[0][1],
             "used_source_ids": list(dict.fromkeys(used_sids_m)),
+        }
+
+    if op == "mean_of_diffs":
+        raw_pairs = [p for p in (derivation.get("pairs") or []) if isinstance(p, Sequence) and len(p) == 2]
+        if len(raw_pairs) < 2 or len(raw_pairs) > 50:
+            return {"passed": False, "reason": "invalid_mean_of_diffs_spec"}
+        group_context = f"{query} {claim_text}"
+        expected_n_md = _extract_expected_group_count(group_context)
+        if expected_n_md is not None and len(raw_pairs) != expected_n_md:
+            return {"passed": False, "reason": f"incomplete_operand_count:{len(raw_pairs)}_expected_{expected_n_md}"}
+        src_row_n_md = _count_distinct_source_group_rows(group_context, sources)
+        if expected_n_md is None and _UNIVERSAL_GROUP_CUE_RE.search(group_context) and src_row_n_md >= 2 and len(raw_pairs) < src_row_n_md:
+            return {"passed": False, "reason": f"incomplete_operand_count:{len(raw_pairs)}_expected_{src_row_n_md}"}
+        all_text_md = "\n".join(
+            str(src.get("quote") or src.get("text") or src.get("content") or "")
+            for src in sources
+            if isinstance(src, Mapping)
+        )
+        if not all_text_md.strip():
+            return {"passed": False, "reason": "empty_source_text"}
+        src_qs_md = extract_structured_quantities(all_text_md)
+        src_has_pct_md = bool(_EXPLICIT_PCT_METRIC_TAG_RE.search(all_text_md))
+        diffs_md: list[float] = []
+        score_pairs: list[tuple[float, float]] = []
+        pair_units_md: set[str] = set()
+        for pair_item in raw_pairs:
+            try:
+                va = float(pair_item[0]["value"])
+                vb = float(pair_item[1]["value"])
+            except (KeyError, TypeError, ValueError):
+                return {"passed": False, "reason": "invalid_operand_value"}
+            ua = canonicalize_unit_strict(pair_item[0].get("unit"))
+            ub = canonicalize_unit_strict(pair_item[1].get("unit"))
+            if ua != ub:
+                return {"passed": False, "reason": f"incompatible_units:{[ua, ub]}"}
+            if not _quantity_grounded_in_source(va, ua, src_qs_md, src_has_pct_metric=src_has_pct_md):
+                return {"passed": False, "reason": f"operand_value_missing:{va}{ua}"}
+            if not _quantity_grounded_in_source(vb, ub, src_qs_md, src_has_pct_metric=src_has_pct_md):
+                return {"passed": False, "reason": f"operand_value_missing:{vb}{ub}"}
+            score_pairs.append((va, vb))
+            diffs_md.append(va - vb)
+            pair_units_md.add(ua)
+        if not _reviewer_pairs_match(group_context, all_text_md, score_pairs):
+            return {"passed": False, "reason": "reviewer_row_mismatch"}
+        if len(pair_units_md) > 1:
+            return {"passed": False, "reason": f"incompatible_units:{sorted(pair_units_md)}"}
+        base_u_md = next(iter(pair_units_md))
+        expected_u_md = "pp" if base_u_md == "%" else base_u_md
+        computed_md = sum(diffs_md) / len(diffs_md)
+        matched_md = False
+        for qv, qu, raw_str in extract_structured_quantities(claim_text):
+            if math.isclose(qv, computed_md, abs_tol=tolerance) and (not expected_u_md or qu == expected_u_md):
+                matched_md = True
+                continue
+            if not qu and math.isclose(qv, float(len(raw_pairs)), abs_tol=1e-6):
+                continue
+            if not _quantity_grounded_in_source(qv, qu, src_qs_md, src_has_pct_metric=src_has_pct_md):
+                return {"passed": False, "reason": f"ungrounded_extra_number:{raw_str}{qu}"}
+        if not matched_md:
+            return {"passed": False, "reason": f"derived_value_missing_in_claim:{round(computed_md, 4)}_{expected_u_md}"}
+        used_sids_md = [str(s) for s in (derivation.get("used_source_ids") or []) if isinstance(s, str) and s] or _collect_source_ids(sources)
+        return {
+            "passed": True,
+            "reason": "verified_mean_of_diffs_derived_claim",
+            "computed_value": round(computed_md, 4),
+            "expected_unit": expected_u_md,
+            "used_source_ids": list(dict.fromkeys(used_sids_md)),
         }
 
     if not operands or (len(operands) < 2 and op != "mean"):
@@ -2411,6 +3333,22 @@ def verify_derived_claim(
         operand_vals.append(val)
         operand_units.append(unit)
 
+    if op in {"mean", "diff_from_mean"}:
+        facts, _ = _extract_prior_claim_numeric_facts(prior_claims, sources)
+        subtract = op == "diff_from_mean"
+        expected = _named_mean_inputs(claim_text, sources, facts, subtract=subtract)
+        if expected is None and _MEAN_CUE_RE.search(query):
+            expected = _named_mean_inputs(query, sources, facts, subtract=subtract)
+        if expected is not None:
+            if expected != list(zip(operand_vals, operand_units)):
+                return {"passed": False, "reason": "mean_column_mismatch"}
+            # A correct result cannot excuse a wrong pair of inputs in the prose.
+            prefix = re.split(r"\b(?:is|equals?|là|bằng)\b|=", claim_text, flags=re.I)[0]
+            if prefix != claim_text:
+                inline = [v for v, _, _ in extract_structured_quantities(_strip_label_bound_spans(prefix))]
+                if inline and inline != operand_vals:
+                    return {"passed": False, "reason": "mean_column_mismatch"}
+
     if op in {"diff_pp", "pp_diff"}:
         if any(u != "%" for u in operand_units):
             return {"passed": False, "reason": "diff_pp_requires_percent_operands"}
@@ -2441,8 +3379,51 @@ def verify_derived_claim(
         computed = operand_vals[0] / operand_vals[1]
         expected_unit = canonicalize_unit_strict(derivation.get("expected_unit") or derivation.get("unit"))
     elif op == "mean":
+        expected_n_mean = _extract_expected_group_count(query) or _extract_expected_group_count(claim_text)
+        if expected_n_mean is not None and len(operand_vals) != expected_n_mean:
+            return {"passed": False, "reason": f"incomplete_operand_count:{len(operand_vals)}_expected_{expected_n_mean}"}
         computed = sum(operand_vals) / len(operand_vals)
         expected_unit = canonicalize_unit_strict(derivation.get("expected_unit") or derivation.get("unit")) or (operand_units[0] if operand_units else "")
+    elif op == "diff_from_mean":
+        if len(operand_vals) < 3:
+            return {"passed": False, "reason": "insufficient_operands"}
+        if len(set(operand_units)) > 1:
+            return {"passed": False, "reason": f"incompatible_units:{operand_units}"}
+        mean_tail = sum(operand_vals[1:]) / len(operand_vals[1:])
+        computed = operand_vals[0] - mean_tail
+        if operand_units[0] == "%" and not derivation.get("expected_unit"):
+            expected_unit = "pp"
+        else:
+            expected_unit = canonicalize_unit_strict(derivation.get("expected_unit") or derivation.get("unit")) or operand_units[0]
+    elif op in {"mul_add", "mul_sub"}:
+        if len(operand_vals) != 3:
+            return {"passed": False, "reason": "insufficient_operands"}
+        if len(set(operand_units)) > 1:
+            return {"passed": False, "reason": f"incompatible_units:{operand_units}"}
+        parsed_ord = _parse_ordered_mul_expr(claim_text)
+        if parsed_ord is not None:
+            p_op, p_ops = parsed_ord
+            if (
+                p_op != op
+                or len(p_ops) != 3
+                or not math.isclose(p_ops[2][0], operand_vals[2], abs_tol=1e-4)
+                or not (
+                    (math.isclose(p_ops[0][0], operand_vals[0], abs_tol=1e-4) and math.isclose(p_ops[1][0], operand_vals[1], abs_tol=1e-4))
+                    or (math.isclose(p_ops[0][0], operand_vals[1], abs_tol=1e-4) and math.isclose(p_ops[1][0], operand_vals[0], abs_tol=1e-4))
+                )
+            ):
+                return {"passed": False, "reason": "operand_order_mismatch"}
+        role_values = [v for v, _ in parsed_ord[1]] if parsed_ord else operand_vals
+        role_error = _dimension_role_error(f"{claim_text} {query}", all_text, role_values)
+        if role_error:
+            return {"passed": False, "reason": role_error}
+        computed = (operand_vals[0] * operand_vals[1]) + (operand_vals[2] if op == "mul_add" else -operand_vals[2])
+        expected_unit = canonicalize_unit_strict(derivation.get("expected_unit") or derivation.get("unit")) or operand_units[0]
+    elif op == "mul":
+        if len(set(operand_units)) > 1:
+            return {"passed": False, "reason": f"incompatible_units:{operand_units}"}
+        computed = math.prod(operand_vals)
+        expected_unit = canonicalize_unit_strict(derivation.get("expected_unit") or derivation.get("unit")) or operand_units[0]
     else:
         return {"passed": False, "reason": f"unsupported_op:{op}"}
 
@@ -2460,7 +3441,10 @@ def verify_derived_claim(
     # Bare numbers can inherit a percent unit from a verified table header.
     allowed_source_quantities.extend((v, u, str(v)) for v, u in zip(operand_vals, operand_units))
 
-    expected_cmp = abs(computed) if computed < 0 and _LESS_REL_RE.search(claim_text) else computed
+    symmetric_diff_claim = op == "diff_from_mean" and bool(
+        re.search(r"\b(?:difference\s+between|chênh\s+lệch\s+giữa|hiệu\s+giữa)\b", claim_text, re.I)
+    )
+    expected_cmp = abs(computed) if computed < 0 and (_LESS_REL_RE.search(claim_text) or symmetric_diff_claim) else computed
     for qv, qu, raw_str in claim_quantities:
         q_cands = [qv]
         if re.match(r"^[1-9]\d{0,2}\.\d{3}$", raw_str):
@@ -2471,6 +3455,8 @@ def verify_derived_claim(
             if expected_unit and qu != expected_unit:
                 return {"passed": False, "reason": f"derived_unit_mismatch:{qu or 'none'}_expected_{expected_unit}"}
             matched_derived = True
+            continue
+        if op == "mean" and not qu and math.isclose(qv, float(len(operand_vals)), abs_tol=1e-6):
             continue
         # Any OTHER number appearing in the claim must exist directly in the cited sources (no extra fabricated numbers!)
         if not any(

@@ -381,6 +381,13 @@ def _numeric_literals(text: str, *, for_source: bool = False) -> set[str]:
                 if len(parts) >= 2 and all(re.match(r"^[−+-]?\d+(?:\.\d+)?$", p) for p in parts):
                     for p in parts:
                         plain_tokens.add(p)
+        # Support spaced slash tuples in PDF tables (`0.2 / 4` <-> `0.2/4`, `-15 / 5` <-> `-15/5`)
+        for sl_m in re.finditer(
+            r"(?<!\w)([−+-]?\d+(?:[.,]\d+)?(?:\s*/\s*[−+-]?\d+(?:[.,]\d+)?)+)(?!\w)",
+            without_scripts,
+        ):
+            if " " in sl_m.group(1) or "\t" in sl_m.group(1):
+                plain_tokens.add(_canonical_num_str(sl_m.group(1)))
         # Support ISO/APS space-grouped thousands (`203 000` <-> `203,000` / `203000`)
         for sp_m in re.finditer(r"(?<!\d)(\d{1,3}(?:[ \u00a0\u2009]\d{3})+)(?!\d)", without_scripts):
             plain_tokens.add(re.sub(r"[ \u00a0\u2009]+", "", sp_m.group(1)))
@@ -552,6 +559,40 @@ def _link_ids(item: dict[str, Any]) -> list[str]:
     return [link for link in links if isinstance(link, str) and link]
 
 
+def _table_span_for_math(span: dict[str, Any], parent: dict[str, Any]) -> dict[str, Any]:
+    """Supply column labels only for whole rows of one provenance-checked table."""
+    quote = evidence_quote(span)
+    if not quote.lstrip().startswith("|"):
+        return span
+
+    def cells(line: str) -> tuple[str, ...]:
+        line = line.strip()
+        if not (line.startswith("|") and line.endswith("|")):
+            return ()
+        return tuple(_normalized(c) for c in line[1:-1].split("|"))
+
+    rows = [cells(line) for line in quote.strip().splitlines()]
+    if not rows or not all(rows):
+        return span
+    lines = evidence_quote(parent).splitlines()
+    parsed = [cells(line) for line in lines]
+    matches = [i for i, row in enumerate(parsed) if row == rows[0] and parsed[i:i + len(rows)] == rows]
+    if len(matches) != 1:
+        return span
+    width = len(rows[0])
+    for i in range(matches[0] - 1, 0, -1):
+        if len(parsed[i]) != width:
+            break
+        if not all(re.fullmatch(r":?-{3,}:?", col) for col in parsed[i]):
+            continue
+        header = lines[i - 1]
+        # A malformed PDF header can itself contain flattened, uncited data.
+        if len(parsed[i - 1]) != width or extract_structured_quantities(header):
+            break
+        return {**span, "quote": "\n".join((header, lines[i], quote))}
+    return span
+
+
 def audit_claim_citations(state: AgentState) -> dict[str, Any]:
     """
     Resolve explicit claim links, verify numeric literals & math scripts within cited quotes,
@@ -585,7 +626,9 @@ def audit_claim_citations(state: AgentState) -> dict[str, Any]:
             if isinstance(v, str) and v.strip():
                 alias_owners[v.strip()].add(pos)
     claims = {}
-    for pos, claim_id, check in verified:
+    pending = {}
+    math_spans = {}
+    for _, claim_id, check in verified:
         text = _normalized(claim_text(check))
         status_raw = str(check.get("status", "")).lower()
         if not text or counts[claim_id] != 1 or status_raw not in {"", "support", "supported"}:
@@ -722,24 +765,6 @@ def audit_claim_citations(state: AgentState) -> dict[str, Any]:
             or check.get("claim_type") == "derived_claim"
             or (matched_summary_claim or {}).get("claim_type") == "derived_claim"
         )
-        derived_audit_info: dict[str, Any] | None = None
-
-        if cited_spans and (is_explicit_derived or missing_values):
-            candidate_deriv = (
-                derivation_spec
-                if isinstance(derivation_spec, dict)
-                else infer_and_bind_derived_claim(text, cited_spans)
-            )
-            if isinstance(candidate_deriv, dict):
-                d_res = verify_derived_claim(text, candidate_deriv, cited_spans)
-                derived_audit_info = d_res
-                if d_res.get("passed"):
-                    # Only clear the derived number itself; any script mismatch like _2 vs ^2 still blocks!
-                    script_missing = [mv for mv in missing_values if mv.startswith(("^", "_"))]
-                    missing_values = script_missing
-                elif is_explicit_derived and not missing_values:
-                    missing_values = [str(d_res.get("reason") or "invalid_derivation")]
-
         status = "verified"
         conflict_reason = ""
         if not evidence_ids or missing_link:
@@ -750,8 +775,14 @@ def audit_claim_citations(state: AgentState) -> dict[str, Any]:
             if not sem_ok or not math_ok:
                 status = "semantic_or_math_conflict"
                 conflict_reason = (sem_reason if not sem_ok else math_reason) or status
-            elif missing_values:
+            elif is_explicit_derived or missing_values:
+                # Defer arithmetic until every direct fact has passed the same audit.
                 status = "missing_numeric_evidence"
+                for span in cited_spans:
+                    eid = span["id"]
+                    if eid not in math_spans:
+                        math_spans[eid] = _table_span_for_math(span, units_by_span[eid][0])
+                pending[claim_id] = (text, derivation_spec, evidence_ids)
 
         entry: dict[str, Any] = {
             "status": status,
@@ -760,11 +791,40 @@ def audit_claim_citations(state: AgentState) -> dict[str, Any]:
         }
         if conflict_reason:
             entry["reason"] = conflict_reason
-        if derived_audit_info is not None and derived_audit_info.get("passed") and status == "verified":
-            entry["claim_type"] = "derived_claim"
-            entry["computed_value"] = derived_audit_info.get("computed_value")
-            entry["expected_unit"] = derived_audit_info.get("expected_unit")
         claims[claim_id] = entry
+
+    # Each pass can use only completed facts backed by the same citations.
+    # A dependency cycle cannot certify itself. Keep the original publication order.
+    while pending:
+        ready = [(c, set(claims[cid]["evidence_ids"])) for _, cid, c in verified
+                 if claims.get(cid, {}).get("status") == "verified"]
+        resolved = []
+        for cid, (text, spec, ids) in pending.items():
+            prior = [c for c, links in ready if links and links.issubset(ids)]
+            sources = [math_spans[eid] for eid in ids]
+            candidate = spec if isinstance(spec, dict) else infer_and_bind_derived_claim(
+                text, sources, prior_claims=prior,
+            )
+            result = verify_derived_claim(
+                text, candidate, sources, query=str(state.get("query") or ""), prior_claims=prior,
+            ) if isinstance(candidate, dict) else {}
+            entry = claims[cid]
+            if not result.get("passed"):
+                if not entry["missing_values"]:
+                    entry["missing_values"] = [result.get("reason") or "invalid_derivation"]
+                continue
+            scripts = [mv for mv in entry["missing_values"] if mv.startswith(("^", "_"))]
+            if scripts:
+                entry["missing_values"] = scripts
+                continue
+            entry.update(status="verified", evidence_ids=ids, missing_values=[],
+                         claim_type="derived_claim", computed_value=result.get("computed_value"),
+                         expected_unit=result.get("expected_unit"))
+            resolved.append(cid)
+        if not resolved:
+            break
+        for cid in resolved:
+            del pending[cid]
 
     return {"claims": claims, "unverified_evidence_count": unverified_count, "references": []}
 

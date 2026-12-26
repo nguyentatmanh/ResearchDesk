@@ -24,6 +24,76 @@ def test_checked_claim_uses_exact_span_id(source_state):
     assert audit["unverified_evidence_count"] == 0
 
 
+def test_split_reviewer_rows_keep_exact_citations_through_publication():
+    from core.verifier import review_claims
+    from modes.cpu_min.writer import CPUMinWriterAgent
+
+    scores = [(10, 10), (9, 8), (9, 8), (9, 7), (10, 7), (9, 10), (9.5, 8.5)]
+    rows = [f"| Reviewer {i} | 10 | {a} | {b} |" for i, (a, b) in enumerate(scores, 1)]
+    header = "| Reviewer | Accuracy | Logicality | Storytelling |\n| --- | --- | --- | --- |"
+    unit = SourceUnit("table", "\n".join([header, *rows]), "reviews.pdf", 6).to_dict()
+    spans = [EvidenceSpan(f"ev_{i}", row, "table", "reviews.pdf", 6).to_dict()
+             for i, row in enumerate(rows, 1)]
+    ids = [sp["id"] for sp in spans]
+    pairs = [[{"value": a}, {"value": b}] for a, b in scores]
+    text = "Across all seven reviewers, the average of (Logicality minus Storytelling) scores is 1."
+    claim = {"id": "avg", "text": text, "evidence_ids": ids,
+             "derivation": {"op": "mean_of_diffs", "pairs": pairs}}
+    state = {"query": "Across all seven reviewers, what is the average of (Logicality minus Storytelling) scores?",
+             "answer": text, "answer_language": "en", "source_units": [unit],
+             "evidence_spans": spans, "claims": [claim]}
+
+    def rejecting_reviewer(batch):
+        return [{"claim_id": p["claim_id"], "status": "NOT_ENOUGH_INFO", "quote": p["evidence"],
+                 "confidence": 0.1, "rationale": "offline"} for p in batch]
+
+    for reviewer in (None, rejecting_reviewer):
+        merged = {**state, **review_claims(state, reviewer)}
+        result = audit_claim_citations(merged)["claims"]["avg"]
+        assert result["computed_value"] == 1 and result["evidence_ids"] == ids
+        published = write_with_citation_audit(merged, CPUMinWriterAgent().run)
+        assert text in published["answer"]
+        assert published["verified_claims"][0]["evidence_ids"] == ids
+        assert [sp["quote"] for sp in spans] == rows
+
+    # Omitting rows must not be repaired from the full parent table.
+    for changes in [
+        {"evidence_ids": ids[3:5]},
+        {"derivation": {"op": "mean_of_diffs", "pairs": [pairs[1]] * 7}},
+        {"evidence_ids": ids[:-1] + [ids[0]]},
+    ]:
+        forced = {**claim, "status": "SUPPORT", **changes}
+        result = audit_claim_citations({**state, "verified_claims": [forced]})["claims"]["avg"]
+        assert result["status"] == "missing_numeric_evidence"
+        assert result["evidence_ids"] == []
+
+
+def test_aggregate_uses_only_audited_facts_independent_of_publication_order():
+    texts = ["MobileNetV2 Aro-Val accuracy 45.63.", "MTRCNN Aro-Val accuracy 54.73.",
+             "Table I Aro-Val accuracy 53.93."]
+    state = {
+        "source_units": [SourceUnit(f"u{i}", t, "model.pdf", 4).to_dict() for i, t in enumerate(texts)],
+        "evidence_spans": [EvidenceSpan(f"e{i}", t, f"u{i}", "model.pdf", 4).to_dict()
+                           for i, t in enumerate(texts)],
+    }
+    facts = [{"id": f"f{i}", "text": t, "status": "SUPPORT", "evidence_ids": [f"e{i}"]}
+             for i, t in enumerate(texts)]
+    mean = {"id": "mean", "text": "The mean of MobileNetV2 and MTRCNN Aro-Val accuracies is 50.18.",
+            "status": "SUPPORT", "evidence_ids": ["e0", "e1"], "claim_type": "derived_claim"}
+    diff = {"id": "diff", "text": "The difference between the Table I Aro-Val accuracy and the mean "
+            "of MobileNetV2 and MTRCNN Aro-Val accuracies is 3.75.", "status": "SUPPORT",
+            "evidence_ids": ["e0", "e1", "e2"], "derivation": {"op": "diff_from_mean",
+            "operands": [{"value": v} for v in (53.93, 45.63, 54.73)]}}
+    for order in [[diff, mean, *facts], [*facts, mean, diff]]:
+        checks = audit_claim_citations({**state, "verified_claims": order})["claims"]
+        assert list(checks) == [item["id"] for item in order]
+        assert checks["mean"]["computed_value"] == 50.18
+        assert checks["diff"]["computed_value"] == 3.75
+    bad = {**facts[0], "evidence_ids": ["missing"]}
+    checks = audit_claim_citations({**state, "verified_claims": [mean, diff, bad, *facts[1:]]})["claims"]
+    assert checks["mean"]["status"] == checks["diff"]["status"] == "missing_numeric_evidence"
+
+
 @pytest.mark.parametrize("mutation", [
     {"page_no": 1, "context_hash": ""},
     {"doc_id": "different-paper", "context_hash": ""},
