@@ -521,12 +521,22 @@ def _matches_controlled_tech_term(
     """
     if _has_phrase_in_sources_or_docs(term, source_units, doc_l, doc_unaccent, query_has_accents):
         return True
+    if "-" in term:
+        if _has_phrase_in_sources_or_docs(term.replace("-", " "), source_units, doc_l, doc_unaccent, query_has_accents):
+            return True
     if matched_lang_pairs:
         term_pairs = extract_directed_language_pairs(term)
         if term_pairs and all(p in matched_lang_pairs for p in term_pairs):
             return True
     all_lower = [doc_l, *_iter_active_cached_doc_texts(source_units, lowercase=True)]
     tl = term.lower()
+    # Narrow PDF math/symbol subscript flattening (e.g. `x_i` <-> `xi`, `e_ji` <-> `eji`, `LP_E` <-> `lpe`):
+    # PyMuPDF flattens LaTeX subscripts without underscores, while real fabricated entities never match.
+    if re.fullmatch(r"[A-Za-z]{1,3}_[A-Za-z0-9]{1,3}", term):
+        collapsed_sub = tl.replace("_", "")
+        sub_pat = re.compile(rf"(?<![a-z0-9]){re.escape(collapsed_sub)}(?![a-z0-9])")
+        if any(sub_pat.search(txt) for txt in all_lower):
+            return True
     if tl in {"dot-product", "dot_product"}:
         dot_pat = re.compile(r"\b(?:dot[\s-]*product|inner[\s-]*product)\b|q\s*k\s*\^\s*t|q\s*[·⋅]\s*k", re.IGNORECASE)
         if any(dot_pat.search(txt) for txt in all_lower):
@@ -690,7 +700,7 @@ def _has_phrase(phrase: str, doc_lower: str, doc_unaccented: str, query_has_acce
     """Matches a phrase or technical token with word boundary and multi-whitespace guards (treating '_' as separator)."""
     if not phrase:
         return False
-    words = phrase.lower().strip().split()
+    words = [w for w in re.split(r"[\s_]+", phrase.lower().strip()) if w]
     if not words:
         return False
     p_c = r"[\s_]+".join(re.escape(w) for w in words)
@@ -897,7 +907,7 @@ def check_out_of_domain(query: str, source_units: list[dict[str, Any]]) -> Tuple
                 or "_" in t
                 or any(c.isupper() for c in t[1:])
                 or is_letter_alphanum_code
-                or ("-" in t and (not is_cross_lingual or any(c.isupper() or c.isdigit() for c in t[1:])))
+                or ("-" in t and any(c.isupper() or c.isdigit() for c in t[1:]))
             ):
                 qualified = True
         elif (
@@ -905,7 +915,7 @@ def check_out_of_domain(query: str, source_units: list[dict[str, Any]]) -> Tuple
             or any(c.isupper() for c in t[1:])
             or "_" in t
             or is_letter_alphanum_code
-            or ("-" in t and (not is_cross_lingual or has_upper_or_digit))
+            or ("-" in t and has_upper_or_digit)
         ):
             qualified = True
         if qualified and t.lower() not in seen_tech_lower:
