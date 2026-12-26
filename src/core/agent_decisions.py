@@ -1116,12 +1116,16 @@ def make_role_specialist_planner_fn(
             "\"reason\": str, \"proposed_tasks\": [{\"objective\": str, \"target_role\": str, \"target_query\": str, "
             "\"target_doc_id\": str|null, \"priority\": int}]}. Never invent URLs or documents outside document_scope."
         )
+        # TaskProposal generation is workflow routing/planning (not claim verification), so route
+        # under `agent="supervisor"` rather than `agent="fact_checker"` to avoid triggering
+        # STRICT_LOCAL_ROLES and waking a 32B ReasoningWorker GPU just to format a 320-token routing JSON.
+        planner_agent = "supervisor" if clean_role == "fact_checker" else clean_role
         ctx = agent_inference_mode(norm_mode) if norm_mode else nullcontext()
         with ctx:
             return llm_client.generate_json(
                 prompt=f"Context:\n{context_json}\n\nReturn JSON TaskProposal:",
                 system_instruction=system_prompt,
-                agent=clean_role,
+                agent=planner_agent,
                 max_tokens=320,
                 temperature=0.0,
             )

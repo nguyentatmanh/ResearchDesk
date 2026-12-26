@@ -1265,6 +1265,7 @@ def build_specialist_fastapi_app(gateway: Any) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=503, detail=f"ReasoningWorker error: {type(exc).__name__}: {exc}") from exc
         response.headers["X-Research-Model"] = model_id
+        response.headers["X-Research-Adapter"] = str(req.adapter or "none")
         if rev:
             response.headers["X-Research-Revision"] = rev
         response.headers["X-Research-Input-Tokens"] = str(in_toks)

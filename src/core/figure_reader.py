@@ -399,7 +399,6 @@ def _gemini_vision_candidates(run_cfg, *, include_preview: bool = True) -> list[
         getattr(run_cfg, "FALLBACK_LLM_MODEL", ""),
         "gemini-2.5-flash",
         "gemini-2.5-flash-lite",
-        "gemini-3.5-flash",
         "gemini-3.5-flash-lite",
     ]
     if include_preview:
@@ -454,7 +453,7 @@ def _vision(png: bytes, question: str, provider: str) -> tuple[str, str] | tuple
             if "vision" not in capabilities.json().get("capabilities", []):
                 return "", ""
             response = metered_post(client.post, base + "/api/chat", provider="ollama", operation="figure_vision",
-                                    protocol="ollama", json={
+                                    protocol="ollama", model=model, json={
                 "model": model, "stream": False, "format": "json", "options": {"temperature": 0, "num_predict": 800},
                 "messages": [{"role": "user", "content": prompt, "images": [image_data]}],
             })
@@ -498,7 +497,7 @@ def _vision(png: bytes, question: str, provider: str) -> tuple[str, str] | tuple
             response = metered_post(
                 httpx.post,
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                provider="gemini", operation="figure_vision", protocol="gemini",
+                provider="gemini", operation="figure_vision", protocol="gemini", model=model,
                 headers={"x-goog-api-key": active_key}, timeout=40,
                 json={
                     "contents": [{"parts": [
@@ -512,7 +511,7 @@ def _vision(png: bytes, question: str, provider: str) -> tuple[str, str] | tuple
                 response = metered_post(
                     httpx.post,
                     f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                    provider="gemini", operation="figure_vision", protocol="gemini",
+                    provider="gemini", operation="figure_vision", protocol="gemini", model=model,
                     headers={"x-goog-api-key": active_key}, timeout=40,
                     json={
                         "contents": [{"parts": [
@@ -677,7 +676,7 @@ def read_page_equations_latex(png: bytes, question: str, mode: str = "cpu_min") 
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                 provider="gemini",
                 operation="equation_vision",
-                protocol="gemini",
+                protocol="gemini", model=model,
                 headers={"x-goog-api-key": active_key},
                 timeout=req_timeout,
                 json={
@@ -695,7 +694,7 @@ def read_page_equations_latex(png: bytes, question: str, mode: str = "cpu_min") 
                     f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                     provider="gemini",
                     operation="equation_vision",
-                    protocol="gemini",
+                    protocol="gemini", model=model,
                     headers={"x-goog-api-key": active_key},
                     timeout=req_timeout,
                     json={
@@ -812,7 +811,7 @@ def read_scanned_page_vision(png: bytes, question: str, mode: str = "cpu_min") -
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                 provider="gemini",
                 operation="scan_page_vision",
-                protocol="gemini",
+                protocol="gemini", model=model,
                 headers={"x-goog-api-key": active_key},
                 timeout=req_timeout,
                 json={
@@ -830,7 +829,7 @@ def read_scanned_page_vision(png: bytes, question: str, mode: str = "cpu_min") -
                     f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                     provider="gemini",
                     operation="scan_page_vision",
-                    protocol="gemini",
+                    protocol="gemini", model=model,
                     headers={"x-goog-api-key": active_key},
                     timeout=req_timeout,
                     json={
@@ -940,7 +939,7 @@ def read_table_vision(png: bytes, question: str, mode: str = "hybrid") -> list[d
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                 provider="gemini",
                 operation="table_vision",
-                protocol="gemini",
+                protocol="gemini", model=model,
                 headers={"x-goog-api-key": active_key},
                 timeout=req_timeout,
                 json={
@@ -958,7 +957,7 @@ def read_table_vision(png: bytes, question: str, mode: str = "hybrid") -> list[d
                     f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                     provider="gemini",
                     operation="table_vision",
-                    protocol="gemini",
+                    protocol="gemini", model=model,
                     headers={"x-goog-api-key": active_key},
                     timeout=req_timeout,
                     json={

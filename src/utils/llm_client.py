@@ -438,6 +438,8 @@ class UnifiedLLMClient:
         operation: str,
         protocol: str,
         timeout: float,
+        model: str | None = None,
+        caller: str | None = None,
         **kwargs: Any,
     ) -> httpx.Response:
         """Unified deadline-aware, cooperatively cancellable HTTP POST gateway for all LLM providers."""
@@ -451,6 +453,8 @@ class UnifiedLLMClient:
                 provider=provider,
                 operation=operation,
                 protocol=protocol,
+                model=model,
+                caller=caller,
                 timeout=req_timeout,
                 **kwargs,
             )
@@ -461,7 +465,14 @@ class UnifiedLLMClient:
             raise
 
     def _post_worker(
-        self, base_url: str, endpoint: str, payload: dict[str, Any], timeout: float, adapter: str | None,
+        self,
+        base_url: str,
+        endpoint: str,
+        payload: dict[str, Any],
+        timeout: float,
+        adapter: str | None,
+        *,
+        caller: str | None = None,
     ) -> httpx.Response:
         headers = self._worker_headers()
         kwargs: dict[str, Any] = {"json": payload}
@@ -474,6 +485,8 @@ class UnifiedLLMClient:
                 operation=endpoint,
                 protocol="openai" if endpoint == "v1/chat/completions" else "worker",
                 timeout=timeout,
+                model=str(payload.get("model") or "") or None,
+                caller=caller,
                 **kwargs,
             )
         except TaskCancelledError:
@@ -679,7 +692,6 @@ class UnifiedLLMClient:
             "gemini-2.5-flash",
             "gemini-2.5-flash-lite",
             "gemini-3.5-flash-lite",
-            "gemini-3.5-flash",
         ]
         candidate_models: list[str] = []
         for m in raw_candidates:
@@ -794,6 +806,7 @@ class UnifiedLLMClient:
                             operation="generateContent",
                             protocol="gemini",
                             timeout=35.0,
+                            model=model,
                             json=payload,
                             headers=headers,
                         )

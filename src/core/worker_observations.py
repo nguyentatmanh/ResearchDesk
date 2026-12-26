@@ -84,6 +84,9 @@ def _read_worker_headers(event: dict[str, Any], headers: httpx.Headers) -> None:
     if component == "verifier":
         if adapter is not None:
             return
+    elif component == "none":
+        if adapter not in {None, "none"}:
+            return
     elif adapter not in {component, "none"}:
         return
     event["model"] = model

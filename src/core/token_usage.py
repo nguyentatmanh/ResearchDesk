@@ -59,8 +59,13 @@ class RunTokenLedger:
             if self._failure is not None:
                 raise TokenBudgetStop(self._failure)
 
-    def _observe(self, provider, operation, response, protocol):
+    def _observe(self, provider, operation, response, protocol, *, model: str | None = None, caller: str | None = None):
         usage = _reported_usage(response, protocol) if response is not None else None
+        resolved_model = (model or "").strip() if isinstance(model, str) else ""
+        if not resolved_model and response is not None:
+            hdr_model = response.headers.get("X-Research-Model")
+            if isinstance(hdr_model, str) and hdr_model.strip():
+                resolved_model = hdr_model.strip()
         with self._lock:
             if self._closed:
                 raise RuntimeError("Research run has ended.")
@@ -69,6 +74,10 @@ class RunTokenLedger:
                 "status": "reported" if usage else "unreported",
                 "http_status": response.status_code if response is not None else None,
             }
+            if resolved_model:
+                event["model"] = resolved_model
+            if isinstance(caller, str) and caller.strip():
+                event["caller"] = caller.strip()
             if usage:
                 event.update(usage)
                 self._total += usage["total_tokens"]
@@ -81,16 +90,16 @@ class RunTokenLedger:
                 if self._failure is not None:
                     raise TokenBudgetStop(self._failure)
 
-    def post(self, send, url, *, provider, operation, protocol, **kwargs):
+    def post(self, send, url, *, provider, operation, protocol, model: str | None = None, caller: str | None = None, **kwargs):
         # Only budgeted runs serialize calls. Two concurrent calls cannot both spend the same balance.
         with self._provider_gate if self.limit is not None else nullcontext():
             self._before_call()
             try:
                 response = send(url, **kwargs)
             except httpx.RequestError:
-                self._observe(provider, operation, None, protocol)
+                self._observe(provider, operation, None, protocol, model=model, caller=caller)
                 raise
-            self._observe(provider, operation, response, protocol)
+            self._observe(provider, operation, response, protocol, model=model, caller=caller)
             return response
 
 
@@ -107,11 +116,11 @@ def capture_token_usage(limit: int | None):
         _active_usage.reset(token)
 
 
-def metered_post(send, url, *, provider, operation, protocol, **kwargs):
+def metered_post(send, url, *, provider, operation, protocol, model: str | None = None, caller: str | None = None, **kwargs):
     ledger = _active_usage.get()
     if ledger is None:
         return send(url, **kwargs)
-    return ledger.post(send, url, provider=provider, operation=operation, protocol=protocol, **kwargs)
+    return ledger.post(send, url, provider=provider, operation=operation, protocol=protocol, model=model, caller=caller, **kwargs)
 
 
 def _count(value):
