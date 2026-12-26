@@ -45,7 +45,8 @@ class MemoryRingBufferHandler(logging.Handler):
             msg = record.getMessage()
             exc_text = ""
             if record.exc_info:
-                exc_text = self.formatException(record.exc_info)
+                formatter = self.formatter or logging.Formatter()
+                exc_text = formatter.formatException(record.exc_info)
             elif record.exc_text:
                 exc_text = str(record.exc_text)
 

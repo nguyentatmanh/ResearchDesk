@@ -75,3 +75,40 @@ def test_reader_stops_on_strong_conflict(tmp_path):
     doc.write_bytes(b"current")
     unit = dict(doc_id="A", source_path=str(doc), document_sha256="a"*64)
     assert resolve_covered_pdf_paths([str(doc)], [unit]) == set()
+
+
+def test_evidence_store_upgrades_raw_retrieval_chunk_to_reader_cleaned_unit():
+    raw_table = "Table 6: Performance\n| Gross Profit |  |  |\n| --- | --- | --- |"
+    raw_chunk = dict(
+        id="doc_1_Maize_p14_t1",
+        doc_id="doc_1_Maize",
+        page_no=14,
+        text=raw_table,
+        unit_type="table",
+        extraction_method="table_booktabs",
+    )
+    cleaned_units, *_ = build_source_units_from_docs(
+        [raw_chunk],
+        text_cleaner=lambda s: " ".join(s.split()),
+    )
+    assert len(cleaned_units) == 1
+    cleaned_dict = cleaned_units[0].to_dict()
+    assert cleaned_dict["text"] != raw_table
+    assert cleaned_dict["text_raw"] == raw_table
+
+    # Pre-Reader retrieval DAG snapshot followed by Reader SourceUnit snapshot must upgrade cleanly
+    store = EvidenceStore()
+    store.add_source_units([raw_chunk])
+    store.add_source_units([cleaned_dict])
+    assert store.sources["doc_1_Maize_p14_t1"]["text"] == cleaned_dict["text"]
+    assert store.sources["doc_1_Maize_p14_t1"]["context_hash"] == cleaned_dict["context_hash"]
+    assert store.sources["doc_1_Maize_p14_t1"]["provenance"][0]["context_hash"] == cleaned_dict["context_hash"]
+
+    # Re-observing the raw chunk must preserve the Reader-normalized SourceUnit
+    store.add_source_units([raw_chunk])
+    assert store.sources["doc_1_Maize_p14_t1"]["text"] == cleaned_dict["text"]
+
+    # Two conflicting non-raw rewrites sharing the same ID must still fail closed
+    with pytest.raises(ValueError, match="Conflicting source unit ID"):
+        store.add_source_units([{**cleaned_dict, "text": "Table 6: tampered", "context_hash": ""}])
+

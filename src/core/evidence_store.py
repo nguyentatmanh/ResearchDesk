@@ -100,9 +100,28 @@ class EvidenceStore:
                 added += 1
             else:
                 previous = self.sources[uid]
-                if (previous.get("occurrence_id") != record["occurrence_id"] or previous["text"] != full_text
-                        or previous["context_hash"] != ctx_hash):
-                    raise ValueError(f"Conflicting source unit ID: {uid}")
+                same_occurrence = (
+                    previous.get("occurrence_id") == record["occurrence_id"]
+                    and previous.get("text_raw") == record.get("text_raw")
+                )
+                exact_match = (
+                    previous.get("occurrence_id") == record["occurrence_id"]
+                    and previous["text"] == full_text
+                    and previous["context_hash"] == ctx_hash
+                )
+                prev_is_raw = previous["text"] == previous.get("text_raw")
+                curr_is_raw = full_text == record.get("text_raw")
+                incoming_prov = record["provenance"]
+                if not exact_match:
+                    if same_occurrence and prev_is_raw and not curr_is_raw:
+                        # Upgrade pre-Reader raw retrieval chunk to Reader-normalized SourceUnit for the exact same occurrence
+                        incoming_prov = list(previous.get("provenance") or [])
+                        self.sources[uid] = dict(record)
+                    elif same_occurrence and curr_is_raw and not prev_is_raw:
+                        # Preserve Reader-normalized SourceUnit if a raw retrieval chunk for the same occurrence re-appears
+                        pass
+                    else:
+                        raise ValueError(f"Conflicting source unit ID: {uid}")
                 # Merge any newly discovered multi-PDF provenance entries
                 existing_prov = list(self.sources[uid].get("provenance") or [])
                 seen = {
@@ -110,7 +129,7 @@ class EvidenceStore:
                     for p in existing_prov
                     if isinstance(p, Mapping)
                 }
-                for p in record["provenance"]:
+                for p in incoming_prov:
                     if isinstance(p, Mapping):
                         sig = (p.get("occurrence_id") or make_occurrence_id(p), p.get("unit_id") or p.get("source_unit_id"))
                         if sig not in seen:

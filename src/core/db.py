@@ -482,6 +482,8 @@ def save_document(
 
         "uploaded_at": now,
 
+        "metadata": meta_dict,
+
         "owner_id": eff_owner,
 
     }
