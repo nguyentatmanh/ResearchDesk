@@ -22,7 +22,7 @@ import httpx
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_PACK = ROOT / "output" / "pdf" / "modal-60"
+DEFAULT_PACK = ROOT / "output" / "benchmark"
 BATCH_GROUPS = {"pilot": "A", "new": "DEFGHIJK", "all": "ABCDEFGHIJK"}
 TERMINAL = {"completed", "failed", "cancelled"}
 SUMMARY_FIELDS = (
