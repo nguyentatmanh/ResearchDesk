@@ -10,9 +10,9 @@
 [![Docker GHCR](https://github.com/nguyentatmanh/ResearchDesk/actions/workflows/publish-docker.yml/badge.svg)](https://github.com/nguyentatmanh/ResearchDesk/pkgs/container/researchdesk)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](LICENSE)
-[![Live Demo](https://img.shields.io/badge/Live%20Demo-Modal%20Cloud-2563EB?logo=vercel&logoColor=white)](https://nguyentatmanh--researchdesk.us-east.modal.run)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-Modal%20Cloud-2563EB)](https://nguyentatmanh--researchdesk.us-east.modal.run)
 
-[Dùng thử trực tuyến](https://nguyentatmanh--researchdesk.us-east.modal.run) · [Kiến trúc hệ thống](#architecture) · [Kết quả Benchmark](#benchmarks) · [Chạy nhanh](#quick-start) · [Triển khai Modal Cloud](#modal-deploy)
+[Dùng thử trực tuyến](https://nguyentatmanh--researchdesk.us-east.modal.run) · [Kiến trúc hệ thống](#architecture) · [Kết quả Benchmark](#benchmarks) · [Chạy nhanh](#quick-start) · [Triển khai Modal Cloud](#modal-deploy) · [Hạn chế & Khó khăn](#limitations)
 
 </div>
 
@@ -78,7 +78,7 @@ flowchart TB
 | **Agent 0 — Scout** | API công khai **ArXiv + OpenAlex** | Tự động tìm và nạp thêm bài báo học thuật (`Auto-Scout`) | Dự phòng qua Gemini Academic Explorer |
 | **Agent 1 — Retrieval** | **Modal GPU L4 #1 & #2** (`STRICT_LOCAL_ROLES`) | `Qwen/Qwen3-Embedding-8B` (BF16, 4096 chiều) + `Qwen/Qwen3-Reranker-4B` LoRA (`07_reranker_qwen3`, BF16) | Hợp nhất SQLite FTS5 + BM25 + RRF trên CPU |
 | **Agent 2 — Reader** | **PyMuPDF CPU** + **Gemini Vision chọn lọc** | Bóc tách chuẩn văn bản 2 cột/bảng thường trên CPU; gọi Vision *chỉ khi* cần đọc hình vẽ, công thức LaTeX, trang scan hoặc bảng bị lỗi | Lưu cache theo mã băm SHA-256 ảnh trang; dự phòng Tesseract OCR |
-| **Agent 3 — Summarizer** | **Gemini API** (`gemini-2.5-flash` / xoay vòng đa key) | Tổng hợp ngữ cảnh dài kèm bộ phê bình nội bộ (`Inner Critic`) | Tự động chuyển sang `Qwen3-32B-bnb-4bit` trên Modal L4 #3 |
+| **Agent 3 — Summarizer** | **Gemini API** *(cấu hình qua `DEFAULT_LLM_MODEL`, mặc định `gemini-2.5-flash` trên Modal WebApp / xoay vòng đa key)* | Tổng hợp ngữ cảnh dài kèm bộ phê bình nội bộ (`Inner Critic`) | Tự động chuyển sang `Qwen3-32B-bnb-4bit` trên Modal L4 #3 |
 | **Agent 4 — Fact-Checker** | **Modal GPU L4 #2 & #3** (`STRICT_LOCAL_ROLES`, không dùng Gemini) | **Vòng 1:** `XLM-RoBERTa-large-XNLI` fine-tune (`04_agent4_fact_checker`, FP16)<br>**Vòng 2:** Trọng tài chéo `Qwen3-32B` (batch) cho Anh↔Việt, bảng biểu & toán học | Bộ kiểm tra xác định số liệu, ngày tháng và ràng buộc thực thể |
 | **Agent 5 — Writer** | **Gemini API** + **Citation Audit trên CPU** | Biên soạn báo cáo Markdown/KaTeX chuẩn học thuật kèm `[1]–[N]` | Hậu kiểm nguyên văn ranh giới từ và tọa độ trang/bounding-box |
 
@@ -98,7 +98,22 @@ Toàn bộ chỉ số dưới đây được ghi nhận trực tiếp trong [`mo
 | **Fact-Checker NLI** | `joeddav/xlm-roberta-large-xnli` (`04_agent4_fact_checker`) | `FP16` | **ViFact Macro-F1 = `0.9058`** · SciFact `0.6594` · **Cổng M0 `60/60` đạt & `60/60` bắt bẫy** · `0` lỗi `CONTRADICT → SUPPORT` |
 | **Trọng tài chéo** | `unsloth/Qwen3-32B-bnb-4bit` | `NF4 + BF16 compute` | Thẩm định chéo Vòng 2 & dự phòng khi hết quota Gemini |
 
-### Kiểm chứng toàn hệ thống
+### Thực nghiệm End-to-End trên SciEGQA-Bench (60 câu · Hybrid)
+
+Đánh giá trực tiếp trên **57 câu phân tầng cân bằng** trích từ bộ benchmark công khai **[SciEGQA-Bench](https://arxiv.org/abs/2511.15090)** (*ACM SIGKDD 2027 Datasets & Benchmarks Track*, 11 bài báo PDF khoa học đa lĩnh vực: `19 SPSR`, `19 SPMR`, `19 MPMR`) kết hợp **3 câu đối chứng tiếng Việt** (`2` câu không có đáp án chống bịa đặt, `1` câu so sánh đa tài liệu), chạy qua [`modal_deploy/benchmark_web.py`](modal_deploy/benchmark_web.py) ở chế độ `hybrid` (`gemini-3.5-flash-lite` + cụm 3 GPU L4 Modal):
+
+| Chỉ số đánh giá | Kết quả | Ghi chú phân tích |
+| :--- | :---: | :--- |
+| **Hoàn thành kỹ thuật** | **`60/60` (`100%`)** | Không lỗi crash/timeout toàn lượt (`59,2` phút tổng) |
+| **Fact Recall** *(khớp từ khóa tự động)* | **`64,6%`** (`84/130`) | `SPSR 71,1%` · `SPMR 72,1%` · `MPMR 45,9%` · Đa tài liệu `80,0%` (`4/5`) |
+| **Khớp đủ từ khóa & đúng trang nguồn** | **`41,4%`** (`24/58`) | Gồm `13 SUPPORTED`, `8 PARTIAL_EVIDENCE`, `3 CONTRADICTED` *(nhánh Figure)* |
+| **Citation F1** *(Recall / Precision)* | **`69,4%`** | Recall `65,4%` (`51/78`) · Precision `73,9%` (`51/69`) |
+| **Từ chối câu không có đáp án** | **`2/2` (`100%`)** | Từ chối cứng trên câu có đáp án: `9/58` (`15,5%`) |
+| **Độ trễ (`p50` / `p95`) & GPU nặng** | **`46,5s` / `122,2s`** | `Qwen3-32B` chỉ kích hoạt `27` lượt trên `17` câu (`100%` leo thang NLI/toán) |
+
+> **Quy tắc chấm & điểm cần cải thiện:** Chỉ chấm trên **phần trả lời chính** (loại bỏ *Audit Ledger*, danh mục nguồn và nhận định bị bác bỏ); không cộng điểm khi hệ thống từ chối. Kết quả cho thấy hệ thống mạnh trên truy vấn 1 trang và đa phương thức cùng trang (`SPSR`/`SPMR`), nhưng còn yếu ở nhóm suy luận chéo nhiều trang ghép **Figure + Table** (`MPMR`: `15,8%` đủ đồng thời từ khóa và trang nguồn).
+
+### Kiểm chứng cơ chế & hồi quy nội bộ
 
 - **Cổng hồi quy cơ chế M0 (`src/eval/m0_regression_gate.py`):** Vượt qua `60/60` trích dẫn hợp lệ và chặn `60/60` câu bẫy đối kháng (`0` lỗi hạ cấp `CONTRADICT → SUPPORT`).
 - **Bộ kiểm thử PDF khó (`docs/benchmarks/real_llm_eval/v2_baseline/benchmark_6groups_report.md`):** Đạt `100%` độ chính xác trên thứ tự đọc 2 cột, bóc tách ô bảng đa tầng tiêu đề, nối bảng qua trang, khôi phục công thức và đọc biểu đồ/sơ đồ (`EvidenceUnit` schema completeness = `1.0`).
@@ -123,14 +138,18 @@ docker run -d \
   -p 8000:8000 \
   -e GEMINI_API_KEY="your_gemini_api_key" \
   -e EXECUTION_MODE="gemini" \
+  -e APP_DEV_MODE="true" \
   ghcr.io/nguyentatmanh/researchdesk:latest
 ```
+
+> Với môi trường không phải `localhost`, bỏ `APP_DEV_MODE="true"` và thay bằng `-e APP_AUTH_PASSWORD="mat_khau_cua_ban"` (hoặc bật `-e APP_PUBLIC_DEMO_MODE="true"`).
 
 Hoặc chạy bằng Docker Compose (tự gắn volume lưu SQLite và tài liệu PDF):
 
 ```bash
 cp .env.example .env
-# Điền GEMINI_API_KEY (và REMOTE_INFERENCE_URL nếu dùng GPU Modal) vào .env
+# Điền GEMINI_API_KEY, đặt APP_DEV_MODE=true (hoặc APP_AUTH_PASSWORD)
+# và bổ sung REMOTE_INFERENCE_URL nếu dùng cụm GPU Modal
 docker compose up -d --build
 ```
 
@@ -154,6 +173,8 @@ pip install --upgrade pip
 pip install -r requirements.txt
 
 cp .env.example .env
+# Mở .env: điền GEMINI_API_KEY và đặt APP_DEV_MODE=true (cho localhost không mật khẩu)
+# hoặc đặt APP_AUTH_PASSWORD để bật màn hình đăng nhập
 python src/main.py --serve --port 8000
 ```
 
@@ -168,27 +189,32 @@ python src/main.py --pdf path/to/paper.pdf --query "Tóm tắt đóng góp chín
 <a id="modal-deploy"></a>
 ## Triển khai Modal Serverless (Zero-Idle-Burn)
 
-Hệ thống tách thành 2 ứng dụng độc lập trên Modal (`modal_deploy/modal_server.py` cho cụm 3 GPU L4 và `modal_deploy/modal_web.py` cho WebApp CPU kèm Volume v2 bền vững):
+Hệ thống tách thành 2 ứng dụng độc lập trên Modal (`modal_deploy/modal_server.py` cho cụm 3 GPU L4 và `modal_deploy/modal_web.py` cho WebApp CPU kèm Volume v2 bền vững). Xem hướng dẫn chi tiết và cách chạy benchmark tự động tại [`modal_deploy/README.md`](modal_deploy/README.md):
 
 ```powershell
-# 1. Thiết lập Modal Secret tương tác (Gemini keys, token bảo vệ GPU, hạn mức, cấu hình Hybrid)
+# 1. Tải gói trọng số fine-tune lên Modal Volume (multi-agent-rag-weights)
+.\modal_deploy\upload_weights.ps1
+
+# 2. Tạo Modal Secret ban đầu (Gemini keys, REMOTE_INFERENCE_TOKEN, cấu hình Hybrid)
 .\modal_deploy\setup_secrets.ps1
 
-# 2. Triển khai cụm GPU chuyên biệt (3 container L4, tự ngủ min_containers=0)
+# 3. Triển khai cụm GPU chuyên biệt (3 container L4, tự ngủ min_containers=0)
 python -m modal deploy modal_deploy/modal_server.py
 
-# 3. Triển khai WebApp CPU (2 core / 4GB RAM + Modal Volume v2 lưu trữ)
+# 4. Cập nhật 2 URL GPU vừa cấp vào Secret rồi triển khai WebApp CPU (2 core / 4GB RAM + Volume v2)
+.\modal_deploy\setup_secrets.ps1
 python -m modal deploy modal_deploy/modal_web.py
 
-# 4. (Tùy chọn) Kiểm tra nhanh toàn bộ endpoint GPU và dấu vân tay trọng số
-python modal_deploy/smoke_test.py
+# 5. (Tùy chọn) Kiểm tra nhanh toàn bộ endpoint GPU và dấu vân tay trọng số
+python modal_deploy/smoke_test.py <MODAL_GATEWAY_URL> <REMOTE_INFERENCE_TOKEN> --skip-generate
 ```
 
-Tạm tắt hoặc bật lại dịch vụ bất cứ lúc nào mà vẫn giữ nguyên dữ liệu:
+Tạm tắt hoặc bật lại dịch vụ bất cứ lúc nào mà vẫn giữ nguyên dữ liệu trên Volume:
 
 ```powershell
-.\modal_deploy\toggle_cloud.ps1 -Action stop   # Dừng dịch vụ ($0 khi không dùng)
-.\modal_deploy\toggle_cloud.ps1 -Action start  # Triển khai lại nhanh
+.\modal_deploy\toggle_cloud.ps1 status  # Xem trạng thái ứng dụng
+.\modal_deploy\toggle_cloud.ps1 stop    # Dừng dịch vụ ($0 khi không dùng)
+.\modal_deploy\toggle_cloud.ps1 start   # Triển khai lại nhanh
 ```
 
 ---
@@ -201,11 +227,18 @@ Mọi commit và pull request đều được kiểm tra tự động qua [`.git
 # Kiểm tra cú pháp Python toàn dự án
 python -m compileall -q src kaggle modal_deploy
 
-# Chạy bộ unit & contract tests (880+ bài kiểm thử)
+# Chạy bộ unit & contract tests (Linux/macOS — 1.180+ bài kiểm thử Python)
 PYTHONPATH=src:. PYTHON_DOTENV_DISABLED=1 python -m pytest src/tests -q -m "not integration"
 
 # Chạy kiểm thử hợp đồng diễn hoạt Motion UI V2 (Node.js)
 node --test src/tests/motion/session.test.cjs src/tests/motion/playback.test.cjs
+```
+
+Trên Windows PowerShell, đặt biến môi trường trước khi chạy `pytest`:
+
+```powershell
+$env:PYTHONPATH = "src;."; $env:PYTHON_DOTENV_DISABLED = "1"
+python -m pytest src/tests -q -m "not integration"
 ```
 
 ---
@@ -215,7 +248,7 @@ node --test src/tests/motion/session.test.cjs src/tests/motion/playback.test.cjs
 ```text
 ResearchDesk/
 ├── .github/workflows/       # Workflow CI kiểm thử, đẩy Docker lên GHCR & deploy Modal
-├── modal_deploy/            # Server GPU Triple-L4, WebApp CPU, model_registry.json & script vận hành
+├── modal_deploy/            # Server GPU Triple-L4, WebApp CPU, benchmark_web.py, model_registry.json & script vận hành
 ├── kaggle/                  # Gateway & notebook huấn luyện/chạy worker trên Kaggle Dual T4
 ├── docs/benchmarks/         # Báo cáo đánh giá blind holdout, đối chứng 6 nhóm & baseline 25 câu
 ├── src/
@@ -223,10 +256,10 @@ ResearchDesk/
 │   ├── api/                 # FastAPI backend, cookie HMAC, chống spam 6 lớp, sessions & SSE stream
 │   ├── core/                # LangGraph StateGraph, supervisor hub, verifier NLI, PDF ingest & Vision
 │   ├── modes/               # 6 chế độ cô lập (hybrid, gemini, gpu_finetune, gpu_max, cpu_max, cpu_min)
-│   ├── eval/                # Cổng hồi quy M0, theo dõi MLOps & xuất tập dữ liệu phản hồi
-│   ├── utils/               # Client đa key Gemini/Modal, SymPy solver, JSON repair & xử lý song ngữ
+│   ├── eval/                # Cổng hồi quy M0, strict metrics, theo dõi MLOps & xuất dữ liệu phản hồi
+│   ├── utils/               # Client đa key Gemini/Modal, Domain Guard, SymPy solver, JSON repair & song ngữ
 │   ├── web/                 # Giao diện ResearchDesk PWA thuần HTML/CSS/JS, PDF.js & Motion Studio V2
-│   └── tests/               # 880+ kiểm thử Python và kiểm thử Motion UI xác định trên Node.js
+│   └── tests/               # 1.180+ kiểm thử Python và kiểm thử Motion UI xác định trên Node.js
 ├── Dockerfile               # Đóng gói container sản xuất (Python 3.11 + Tesseract Anh/Việt)
 ├── docker-compose.yml       # Cấu hình chạy trọn bộ cục bộ qua Docker Compose
 └── requirements.txt         # Danh sách thư viện phụ thuộc
@@ -240,6 +273,28 @@ ResearchDesk/
 - **Bảo vệ 6 lớp chống spam & chống bào GPU (`src/api/quota.py`):** Giới hạn đa định danh băm SHA-256 có salt (IP + subnet `/24` hoặc `/64` + cookie phiên + `X-Device-Id`), giới hạn cứng số lượt fallback `Qwen3-32B`, chặn gửi dồn & gửi trùng trong 15 giây, giới hạn đồng thời, cooldown dùng chung cho `/api/remote/warmup` và cầu dao tổng theo ngày.
 - **Bảo mật BYOK:** Gemini API Key cá nhân người dùng nhập (`X-Gemini-Api-Key`) chỉ lưu tại `localStorage` của trình duyệt và dùng tạm trên bộ nhớ từng request — không bao giờ ghi vào SQLite hay log máy chủ.
 - **Bảo vệ API quản trị & chống SSRF:** Các endpoint thay đổi cấu hình hệ thống, xóa cache, chẩn đoán hoặc đổi URL GPU đều yêu cầu `APP_ADMIN_TOKEN`.
+
+---
+
+<a id="limitations"></a>
+## Hạn chế & Khó khăn trong quá trình phát triển
+
+Trong quá trình xây dựng, huấn luyện và triển khai thực tế, hệ thống đối mặt với một số thách thức kỹ thuật và giới hạn tài nguyên cần lưu ý:
+
+- **Ràng buộc phần cứng khi Fine-tune (`LoRA` / `QLoRA` / `NLI`):**
+  - Do giới hạn VRAM trên môi trường GPU phổ thông (Kaggle Dual T4 `2×16 GB` và Modal `L4 24 GB`), các mô hình phải lượng tử hóa 4-bit (`NF4` / `QLoRA`), giới hạn độ dài ngữ cảnh đầu vào và tách thành nhiều adapter chuyên biệt thay vì fine-tune toàn tham số trên mô hình cỡ lớn.
+  - Mô hình NLI Vòng 1 (`XLM-RoBERTa-large`) đạt điểm cao trên tiếng Việt (`ViFact Macro-F1 = 0.9058`), nhưng độ bao phủ trên lập luận khoa học phức tạp tiếng Anh (`SciFact = 0.6594`) vẫn còn hạn chế — buộc hệ thống phải kết hợp thêm vòng trọng tài `Qwen3-32B` và bộ quy tắc đối soát số liệu/đơn vị xác định.
+- **Giới hạn hạn mức & độ ổn định của Gemini API Key:**
+  - Vì mỗi truy vấn đa tác tử cần trung bình **~4,7 lượt gọi Gemini thành công** (tổng hợp, đọc hình ảnh `figure_vision`, đọc công thức, viết báo cáo và vòng lặp sửa lỗi), API key cá nhân rất dễ chạm trần giới hạn request theo phút/ngày (**RPM/RPD**) khi chạy số lượng lớn — đòi hỏi cơ chế xoay vòng nhiều key, BYOK và fallback sang `Qwen3-32B`.
+  - Độ ổn định phụ thuộc hạ tầng API bên ngoài: riêng lượt benchmark 60 câu ghi nhận **28 lỗi HTTP** phải thử lại (chủ yếu là `22` lỗi quá tải `503` từ phía Google và `2` lỗi `404` trên một số model fallback cho nhánh đọc ảnh).
+- **Chi phí GPU Modal & độ trễ khởi động nguội (*Cold Start*):**
+  - Kiến trúc `min_containers=0` (scale-to-zero) giúp không tốn tiền khi rảnh, nhưng đổi lại mỗi khi container GPU bị ngủ đông sẽ phát sinh thời gian nạp lại trọng số `4B–32B` từ Volume vào VRAM. Kết hợp với quy trình kiểm chứng nhiều bước, độ trễ trung vị ở mức `p50 = 46,5s` (`p95 = 122,2s`) — phù hợp cho tác vụ phân tích sâu hơn là hỏi-đáp tức thì dưới vài giây.
+  - Chi phí ước tính tham khảo cho 1 lượt benchmark 60 câu vào khoảng `~1,5–2,3 USD` GPU Modal (3 container L4 trong ~59 phút) và `~0,33–0,35 USD` Gemini API *(cần đối chiếu hóa đơn billing thực tế)*. Do ràng buộc ngân sách GPU và hạn mức RPD, thực nghiệm hiện thực hiện trên mẫu phân tầng 60 câu thay vì toàn bộ 1.623 câu của `SciEGQA-Bench`.
+- **Trích xuất bảng PDF phức tạp & suy luận đa trang (`MPMR`):**
+  - Các bảng khoa học có ô gộp nhiều dòng, mất đường kẻ hoặc bị gộp thành một dòng khi bóc tách PDF vẫn có thể làm Fact Checker/Citation Audit từ chối nhầm ở các câu tính toán nhiều bước hoặc phủ định theo cột.
+  - Nhóm câu hỏi cần ghép chéo **biểu đồ (Figure) ở một trang với bảng số liệu (Table) ở trang khác** (`MPMR`) hiện vẫn là điểm yếu lớn nhất (`15,8%` khớp đồng thời từ khóa và trang nguồn).
+- **Phạm vi đánh giá hiện tại:**
+  - Bộ benchmark 60 câu chạy qua FastAPI local nối cụm GPU Modal + Gemini (chưa đo trọn vẹn trên container WebApp Linux của Modal), và chỉ số `Fact Recall = 64,6%` mới là khớp từ khóa tự động trên phần trả lời chính — chưa thay thế hoàn toàn việc thẩm định ngữ nghĩa thủ công.
 
 ---
 
